@@ -131,11 +131,11 @@ describe("Settings: Purposes has its own section, Target Status is added", () =>
 });
 
 describe("a Target Status write refreshes both screens that show it", () => {
-  it("revalidates /targets and /settings from add and from re-scope", () => {
+  it("revalidates /targets and /settings from add, re-scope and delete", () => {
     const targets = targetActions.match(/revalidatePath\("\/targets"\)/g) ?? [];
     const settings = targetActions.match(/revalidatePath\("\/settings"\)/g) ?? [];
-    expect(targets).toHaveLength(2);
-    expect(settings).toHaveLength(2);
+    expect(targets).toHaveLength(3);
+    expect(settings).toHaveLength(3);
   });
 });
 

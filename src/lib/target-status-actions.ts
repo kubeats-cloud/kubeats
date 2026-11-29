@@ -5,6 +5,7 @@ import { requireAdmin, type AdminGate } from "@/lib/admin";
 import { logError, toFriendlyMessage } from "@/lib/errors";
 import {
   targetStatusCampusSchema,
+  targetStatusNameSchema,
   targetStatusSchema,
 } from "@/lib/validation/target-statuses";
 import type { AdminState } from "@/lib/admin-form-state";
@@ -12,6 +13,8 @@ import type { AdminState } from "@/lib/admin-form-state";
 const UNIQUE_VIOLATION = "23505";
 const FOREIGN_KEY_VIOLATION = "23503";
 const CHOOSE_LISTED_CAMPUS = "Choose one of the listed campuses.";
+const TARGET_STATUS_HAS_VALUES =
+  "This target status has saved weekly values and cannot be deleted.";
 
 function denied(error: string): AdminState {
   return { error, fieldErrors: {} };
@@ -153,5 +156,36 @@ export async function setTargetStatusCampus(
       parsed.data.campus_id === null
         ? `“${parsed.data.name}” is visible to every campus again.`
         : `“${parsed.data.name}” is now scoped to one campus.`,
+  };
+}
+
+/** Permanently remove an unused target status. The RESTRICT FK decides use. */
+export async function deleteTargetStatus(name: string): Promise<AdminState> {
+  const gate = await requireAdmin();
+  if (!gate.ok) return denied(gate.error);
+
+  const parsed = targetStatusNameSchema.safeParse(name);
+  if (!parsed.success) {
+    return denied(parsed.error.issues[0]?.message ?? "That status could not be identified.");
+  }
+
+  const { error } = await gate.supabase
+    .from("target_statuses")
+    .delete()
+    .eq("name", parsed.data);
+
+  if (error) {
+    logError("target-statuses:delete", error);
+    if (error.code === FOREIGN_KEY_VIOLATION) return denied(TARGET_STATUS_HAS_VALUES);
+    return denied("We could not delete that target status. Please try again.");
+  }
+
+  revalidatePath("/targets");
+  revalidatePath("/settings");
+  return {
+    error: null,
+    fieldErrors: {},
+    ok: true,
+    message: `Deleted “${parsed.data}”.`,
   };
 }

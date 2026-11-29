@@ -11,6 +11,13 @@ import { nameLooksValid } from "@/lib/validation/admin";
  */
 const MAX_LENGTH = 80;
 
+export const targetStatusNameSchema = z
+  .string()
+  .trim()
+  .min(1, "A status name is required.")
+  .max(MAX_LENGTH, "That name is too long.")
+  .refine((v) => nameLooksValid(v, MAX_LENGTH), "That name needs some letters.");
+
 /**
  * Which campus a target status belongs to, or every campus (migration 0066).
  *
@@ -41,12 +48,7 @@ const campusIdField = z
   );
 
 export const targetStatusSchema = z.object({
-  name: z
-    .string()
-    .trim()
-    .min(1, "A status name is required.")
-    .max(MAX_LENGTH, "That name is too long.")
-    .refine((v) => nameLooksValid(v, MAX_LENGTH), "That name needs some letters."),
+  name: targetStatusNameSchema,
   campus_id: campusIdField,
 });
 

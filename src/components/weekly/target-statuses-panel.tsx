@@ -1,7 +1,7 @@
 "use client";
 
 import { useActionState, useRef, useState, useTransition } from "react";
-import { PlusIcon } from "lucide-react";
+import { PlusIcon, Trash2Icon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -16,7 +16,11 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { EmptyState } from "@/components/states";
 import { FormNotice } from "@/components/form-notice";
-import { addTargetStatus, setTargetStatusCampus } from "@/lib/target-status-actions";
+import {
+  addTargetStatus,
+  deleteTargetStatus,
+  setTargetStatusCampus,
+} from "@/lib/target-status-actions";
 import { EMPTY_ADMIN_STATE, type AdminState } from "@/lib/admin-form-state";
 import { campusLabel, type Campus } from "@/lib/campus-display";
 import type { TargetStatusRow } from "@/lib/target-statuses";
@@ -63,6 +67,9 @@ export function TargetStatusesPanel({
   const [campusEditState, setCampusEditState] = useState<
     (AdminState & { name?: string }) | null
   >(null);
+  const [confirmingDelete, setConfirmingDelete] = useState<string | null>(null);
+  const [deleting, startDeleting] = useTransition();
+  const [deleteState, setDeleteState] = useState<AdminState | null>(null);
 
   /** The label an admin already knows: the campus's own, or "All campuses". */
   function campusLabelFor(id: string | null): string {
@@ -168,34 +175,82 @@ export function TargetStatusesPanel({
               >
                 <Badge variant="secondary">{row.name}</Badge>
                 {canAdd ? (
-                  // Re-scope this one row — the edit half. Changes campus_id
-                  // alone; the name is never sent.
-                  <Select
-                    value={row.campusId ?? ALL_CAMPUSES}
-                    disabled={campusEditing}
-                    onValueChange={(value) => {
-                      const nextCampusId = value === ALL_CAMPUSES ? null : value;
-                      startCampusEditing(async () => {
-                        const result = await setTargetStatusCampus(row.name, nextCampusId);
-                        setCampusEditState({ ...result, name: row.name });
-                      });
-                    }}
-                  >
-                    <SelectTrigger
-                      className="h-7 w-auto min-w-[8rem] text-xs"
-                      aria-label={`Campus for ${row.name}`}
+                  <>
+                    <Select
+                      value={row.campusId ?? ALL_CAMPUSES}
+                      disabled={campusEditing || deleting}
+                      onValueChange={(value) => {
+                        const nextCampusId = value === ALL_CAMPUSES ? null : value;
+                        startCampusEditing(async () => {
+                          const result = await setTargetStatusCampus(row.name, nextCampusId);
+                          setCampusEditState({ ...result, name: row.name });
+                        });
+                      }}
                     >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value={ALL_CAMPUSES}>All campuses</SelectItem>
-                      {campuses.map((campus) => (
-                        <SelectItem key={campus.id} value={campus.id}>
-                          {campusLabel(campus)}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                      <SelectTrigger
+                        className="h-7 w-auto min-w-[8rem] text-xs"
+                        aria-label={`Campus for ${row.name}`}
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value={ALL_CAMPUSES}>All campuses</SelectItem>
+                        {campuses.map((campus) => (
+                          <SelectItem key={campus.id} value={campus.id}>
+                            {campusLabel(campus)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+
+                    {confirmingDelete === row.name ? (
+                      <div
+                        className="flex items-center gap-1"
+                        role="group"
+                        aria-label={`Confirm delete ${row.name}`}
+                      >
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          className="h-7 px-2 text-xs"
+                          disabled={deleting}
+                          onClick={() =>
+                            startDeleting(async () => {
+                              const result = await deleteTargetStatus(row.name);
+                              setDeleteState(result);
+                              if (result.ok) setConfirmingDelete(null);
+                            })
+                          }
+                        >
+                          {deleting ? "Deleting…" : "Delete"}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          className="h-7 px-2 text-xs"
+                          disabled={deleting}
+                          onClick={() => setConfirmingDelete(null)}
+                        >
+                          Cancel
+                        </Button>
+                      </div>
+                    ) : (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        className="text-danger hover:text-danger h-7 px-2 text-xs"
+                        disabled={deleting}
+                        onClick={() => {
+                          setDeleteState(null);
+                          setConfirmingDelete(row.name);
+                        }}
+                        aria-label={`Delete ${row.name}`}
+                      >
+                        <Trash2Icon className="size-3.5" aria-hidden />
+                        Delete
+                      </Button>
+                    )}
+                  </>
                 ) : (
                   // A rep has no control to change this, so a plain label is
                   // enough — "a column or label" either way.
@@ -215,6 +270,15 @@ export function TargetStatusesPanel({
             className="bg-success-subtle text-success-subtle-foreground rounded-md px-3 py-2 text-sm"
           >
             {campusEditState.message}
+          </p>
+        )}
+        {deleteState?.error && <FormNotice message={deleteState.error} />}
+        {deleteState?.ok && deleteState.message && (
+          <p
+            role="status"
+            className="bg-success-subtle text-success-subtle-foreground rounded-md px-3 py-2 text-sm"
+          >
+            {deleteState.message}
           </p>
         )}
       </CardContent>
