@@ -119,7 +119,7 @@ export default async function SettingsPage() {
           vocabulary a rep picks from on the Daily Plan, and the header should
           say what the card is for, not where its table happens to live. */}
       <SectionTitle className="mt-8">Add a Purpose</SectionTitle>
-      <PurposesPanel purposes={purposes} />
+      <PurposesPanel purposes={purposes} campuses={campuses} />
 
       <SectionTitle className="mt-8">Locations</SectionTitle>
       <LocationsPanel tree={tree} />

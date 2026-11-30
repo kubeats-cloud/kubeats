@@ -26,6 +26,7 @@ import { activityLabelFor, listedFollowUpCount } from "@/lib/validation/visit";
 import { formatDate, todayISO } from "@/lib/dates";
 import { getFollowUpCardModel } from "@/lib/follow-up-cards";
 import { auditHref } from '@/lib/audit-pagination';
+import { listPurposesForMembers } from "@/lib/purpose-availability";
 
 export const metadata = { title: "Pending" };
 
@@ -98,7 +99,7 @@ export default async function PendingPage(props: PageProps<"/pending">) {
     getOpenFollowUps(user.id, first(searchParams.page), {owner:first(searchParams.owner)}),
     // Staff have no half-finished visits of their own: neither role logs any.
     staff ? Promise.resolve([]) : getUnreportedVisits(user.id),
-    listPurposes(),
+    staff ? Promise.resolve([]) : listPurposes(),
     staff
       ? Promise.resolve({ ok: true as const, tasks: [] })
       : listFollowUpTasks(user.id, todayISO()),
@@ -114,6 +115,12 @@ export default async function PendingPage(props: PageProps<"/pending">) {
     // Admin #4 / Rep #6 — one model, RLS-scoped, no filter of its own.
     getFollowUpCardModel(),
   ]);
+  const purposesByOwner =
+    staff && result.ok
+      ? await listPurposesForMembers(
+          result.items.flatMap((item) => (item.owner ? [item.owner] : [])),
+        )
+      : {};
 
   const dueTasks = tasks.ok ? tasks.tasks : [];
   const entries = plan.ok ? plan.entries : [];
@@ -265,6 +272,7 @@ export default async function PendingPage(props: PageProps<"/pending">) {
           key={result.page}
           items={result.items}
           purposes={purposes}
+          purposesByOwner={purposesByOwner}
           catalogue={catalogue}
           callCatalogue={callCatalogue}
           // D10 — staff have no campus and do not do field visits, so a

@@ -23,6 +23,7 @@ import {
   memberUpdateSchema,
   newMemberSchema,
   purposeSchema,
+  purposeCampusSchema,
   purposeUpdateSchema,
   reassignSchema,
   callStatusCampusSchema,
@@ -676,15 +677,34 @@ export async function addPurpose(
     };
   }
 
+  const scope = purposeCampusSchema.safeParse({
+    is_global: textOf(formData, "is_global") === "true",
+    campus_ids: formData.getAll("campus_ids").map(String),
+  });
+  if (!scope.success) {
+    return {
+      error: CHECK_FIELDS,
+      fieldErrors: fieldErrorsFrom(scope.error),
+    };
+  }
+
   // Both travel with the row from stage 2 on. `activity` is what stage 3 reads
   // instead of the Activity selector; `lifecycle` is what tells "Fix a session"
   // from "Complete a session", which map to the same activity and to opposite
   // ends of the weekly metrics.
-  const { error } = await gate.supabase.from("purposes").insert({
-    label: parsed.data.label,
-    activity: parsed.data.activity,
-    lifecycle: parsed.data.lifecycle,
-  });
+  const { data: created, error } = await gate.supabase
+    .from("purposes")
+    .insert({
+      label: parsed.data.label,
+      activity: parsed.data.activity,
+      lifecycle: parsed.data.lifecycle,
+      is_global: true,
+      // Keep the valid-but-temporary global row out of every creation picker
+      // until the prescribed scope RPC has committed.
+      is_active: false,
+    })
+    .select("id")
+    .single();
 
   if (error) {
     logError("admin:purpose-add", error);
@@ -694,6 +714,30 @@ export async function addPurpose(
     return denied(toFriendlyMessage(error, "We could not add that purpose."));
   }
 
+
+  const { error: scopeError } = await gate.supabase.rpc("set_purpose_campuses", {
+    p_purpose_id: created.id,
+    p_is_global: scope.data.is_global,
+    p_campus_ids: scope.data.campus_ids,
+  });
+  if (scopeError) {
+    logError("admin:purpose-campus-create", scopeError);
+    // The new row is still global and has no historical references. Remove it
+    // so a failed scope save cannot masquerade as a successful global create.
+    await gate.supabase.from("purposes").delete().eq("id", created.id);
+    return denied(toFriendlyMessage(scopeError, "We could not save that purpose's campuses."));
+  }
+
+  const { error: activateError } = await gate.supabase
+    .from("purposes")
+    .update({ is_active: true })
+    .eq("id", created.id);
+  if (activateError) {
+    logError("admin:purpose-activate-create", activateError);
+    await gate.supabase.from("purposes").delete().eq("id", created.id);
+    return denied(toFriendlyMessage(activateError, "We could not finish adding that purpose."));
+  }
+
   revalidatePath("/settings");
   revalidatePath("/");
   return {
@@ -701,6 +745,51 @@ export async function addPurpose(
     fieldErrors: {},
     ok: true,
     message: `Added “${parsed.data.label}”.`,
+  };
+}
+
+export async function setPurposeCampuses(
+  id: string,
+  isGlobal: boolean,
+  campusIds: string[],
+): Promise<AdminState> {
+  const gate = await requireAdmin();
+  if (!gate.ok) return denied(gate.error);
+
+  const purpose = purposeUpdateSchema.safeParse({ id });
+  const scope = purposeCampusSchema.safeParse({
+    is_global: isGlobal,
+    campus_ids: campusIds,
+  });
+  if (!purpose.success || !scope.success) {
+    return denied(
+      scope.success
+        ? "That purpose could not be identified."
+        : (scope.error.issues[0]?.message ?? "Choose valid campuses."),
+    );
+  }
+
+  const { error } = await gate.supabase.rpc("set_purpose_campuses", {
+    p_purpose_id: purpose.data.id,
+    p_is_global: scope.data.is_global,
+    p_campus_ids: scope.data.campus_ids,
+  });
+  if (error) {
+    logError("admin:purpose-campus", error);
+    return denied(toFriendlyMessage(error, "We could not save those campuses."));
+  }
+
+  revalidatePath("/settings");
+  revalidatePath("/");
+  revalidatePath("/assign");
+  revalidatePath("/pending");
+  return {
+    error: null,
+    fieldErrors: {},
+    ok: true,
+    message: scope.data.is_global
+      ? "Available at all campuses."
+      : "Purpose campuses updated.",
   };
 }
 

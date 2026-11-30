@@ -5,6 +5,7 @@ import { createClient } from "@/lib/supabase/server";
 import { logError } from "@/lib/errors";
 import { instituteNameFrom } from "@/lib/institute-scope";
 import { todayISO } from "@/lib/dates";
+import { campusIdForMember, listPurposesForCampus } from "@/lib/purpose-availability";
 
 
 /*
@@ -77,23 +78,17 @@ export interface PurposeOption {
  */
 export async function listPurposes(): Promise<PurposeOption[]> {
   const supabase = await createClient();
-  const { data, error } = await supabase
-    .from("purposes")
-    .select("id, label, activity, lifecycle, requires_note, is_active")
-    .eq("is_active", true)
-    .order("label");
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return [];
 
+  const { campusId, error } = await campusIdForMember(supabase, user.id);
   if (error) {
-    logError("visits:purposes", error);
+    logError("visits:purpose-campus", error);
     return [];
   }
-  return (data ?? []).map((p) => ({
-    id: p.id,
-    label: p.label,
-    activity: p.activity,
-    lifecycle: p.lifecycle,
-    requiresNote: p.requires_note ?? false,
-  }));
+  return listPurposesForCampus(campusId);
 }
 
 /**

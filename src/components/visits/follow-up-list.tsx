@@ -56,6 +56,7 @@ import { useActionState } from "react";
 export function FollowUpList({
   items,
   purposes,
+  purposesByOwner = {},
   catalogue,
   callCatalogue,
   readOnly,
@@ -64,6 +65,8 @@ export function FollowUpList({
   items: FollowUp[];
   /** Offered when starting a follow-up. Empty for an admin, who cannot. */
   purposes: PurposeOption[];
+  /** Staff assignment options, keyed by the institute owner's member id. */
+  purposesByOwner?: Record<string, PurposeOption[]>;
   catalogue: StatusCatalogue;
   /**
    * The CALL vocabulary (0070). A follow-up can be owed because a CALL left
@@ -233,7 +236,7 @@ export function FollowUpList({
                 open === item.instituteId ? (
                   <AssignFollowUp
                     item={item}
-                    purposes={purposes}
+                    purposes={item.owner ? (purposesByOwner[item.owner] ?? []) : []}
                     today={today}
                     onCancel={() => setOpen(null)}
                   />

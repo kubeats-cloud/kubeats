@@ -10,7 +10,8 @@ import { AssignVisit } from "@/components/dashboard/assign-visit";
 import { requireStaff } from "@/lib/admin";
 import { listAssignments } from "@/lib/admin-workspace";
 import { listReps } from "@/lib/closing-report";
-import { listInstitutesForPicker, listPurposes, todayISO } from "@/lib/visits";
+import { listInstitutesForPicker, todayISO } from "@/lib/visits";
+import { listPurposesForMembers } from "@/lib/purpose-availability";
 
 export const metadata = { title: "Assign" };
 
@@ -33,12 +34,12 @@ export default async function AssignPage() {
     );
   }
 
-  const [reps, institutes, purposes, assignments] = await Promise.all([
+  const [reps, institutes, assignments] = await Promise.all([
     listReps(),
     listInstitutesForPicker(),
-    listPurposes(),
     listAssignments(),
   ]);
+  const purposesByRep = await listPurposesForMembers(reps.map((rep) => rep.id));
 
   return (
     <>
@@ -53,7 +54,7 @@ export default async function AssignPage() {
           <AssignVisit
             reps={reps.filter((rep) => rep.id !== gate.user.id)}
             institutes={institutes}
-            purposes={purposes}
+            purposesByRep={purposesByRep}
             today={todayISO()}
             alwaysOpen
           />

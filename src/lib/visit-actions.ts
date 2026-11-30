@@ -23,6 +23,10 @@ import {
   visitFieldErrors,
 } from "@/lib/validation/visit";
 import { listStatusCatalogue } from "@/lib/statuses";
+import {
+  campusIdForMember,
+  resolveAvailablePurpose,
+} from "@/lib/purpose-availability";
 
 
 async function requireUser() {
@@ -100,12 +104,19 @@ export async function addToDailyPlan(
    * `is_active` is part of the match: a retired purpose stays readable for the
    * plans that already reference it, and cannot be used for a new one.
    */
-  const { data: purposeRow, error: purposeError } = await supabase
-    .from("purposes")
-    .select("id, label, requires_note")
-    .eq("label", parsed.data.purpose)
-    .eq("is_active", true)
-    .maybeSingle();
+  const memberCampus = await campusIdForMember(supabase, user.id);
+  if (memberCampus.error) {
+    logError("plan:member-campus", memberCampus.error);
+    return {
+      error: "We could not confirm your campus. Please try again.",
+      fieldErrors: {},
+    };
+  }
+  const { row: purposeRow, error: purposeError } = await resolveAvailablePurpose(
+    supabase,
+    parsed.data.purpose,
+    memberCampus.campusId,
+  );
 
   if (purposeError) {
     logError("plan:purpose-lookup", purposeError);
@@ -116,7 +127,7 @@ export async function addToDailyPlan(
   }
   if (!purposeRow) {
     return {
-      error: "That purpose is no longer available. Pick another one.",
+      error: "That purpose is not available for your campus. Pick another one.",
       fieldErrors: {},
     };
   }
@@ -255,12 +266,19 @@ export async function assignVisit(
    * label alone would hand them a planned visit the app cannot turn into an
    * activity. Same lookup, same reasons, as the rep's own path above.
    */
-  const { data: purposeRow, error: purposeError } = await gate.supabase
-    .from("purposes")
-    .select("id, label")
-    .eq("label", input.purpose)
-    .eq("is_active", true)
-    .maybeSingle();
+  const memberCampus = await campusIdForMember(gate.supabase, input.member);
+  if (memberCampus.error) {
+    logError("plan:assign-member-campus", memberCampus.error);
+    return {
+      error: "We could not confirm that rep's campus. Please try again.",
+      fieldErrors: {},
+    };
+  }
+  const { row: purposeRow, error: purposeError } = await resolveAvailablePurpose(
+    gate.supabase,
+    input.purpose,
+    memberCampus.campusId,
+  );
 
   if (purposeError) {
     logError("plan:assign-purpose-lookup", purposeError);
@@ -271,7 +289,7 @@ export async function assignVisit(
   }
   if (!purposeRow) {
     return {
-      error: "That purpose is no longer available. Pick another one.",
+      error: "That purpose is not available for that rep's campus. Pick another one.",
       fieldErrors: {},
     };
   }
@@ -434,12 +452,19 @@ export async function startFollowUp(
   // Resolved server-side and never trusted from the form, for the same reason
   // addToDailyPlan does it: the purpose decides the activity, and therefore
   // which weekly metric this visit will feed.
-  const { data: purposeRow, error: purposeError } = await supabase
-    .from("purposes")
-    .select("id, label, requires_note")
-    .eq("label", parsed.data.purpose)
-    .eq("is_active", true)
-    .maybeSingle();
+  const memberCampus = await campusIdForMember(supabase, user.id);
+  if (memberCampus.error) {
+    logError("plan:follow-up-member-campus", memberCampus.error);
+    return {
+      error: "We could not confirm the plan owner's campus. Please try again.",
+      fieldErrors: {},
+    };
+  }
+  const { row: purposeRow, error: purposeError } = await resolveAvailablePurpose(
+    supabase,
+    parsed.data.purpose,
+    memberCampus.campusId,
+  );
 
   if (purposeError) {
     logError("plan:follow-up-purpose", purposeError);
@@ -450,7 +475,7 @@ export async function startFollowUp(
   }
   if (!purposeRow) {
     return {
-      error: "That purpose is no longer available. Pick another one.",
+      error: "That purpose is not available for your campus. Pick another one.",
       fieldErrors: {},
     };
   }
@@ -722,12 +747,19 @@ export async function addManyToDailyPlan(
 
   // Resolved server-side and never trusted from the form — the purpose decides
   // the activity, and therefore which weekly metric this work feeds.
-  const { data: purposeRow, error: purposeError } = await supabase
-    .from("purposes")
-    .select("id, label")
-    .eq("label", parsed.data.purpose)
-    .eq("is_active", true)
-    .maybeSingle();
+  const memberCampus = await campusIdForMember(supabase, user.id);
+  if (memberCampus.error) {
+    logError("plan:batch-member-campus", memberCampus.error);
+    return {
+      error: "We could not confirm your campus. Please try again.",
+      fieldErrors: {},
+    };
+  }
+  const { row: purposeRow, error: purposeError } = await resolveAvailablePurpose(
+    supabase,
+    parsed.data.purpose,
+    memberCampus.campusId,
+  );
 
   if (purposeError) {
     logError("plan:batch-purpose", purposeError);
@@ -737,7 +769,7 @@ export async function addManyToDailyPlan(
     };
   }
   if (!purposeRow) {
-    return { error: "That purpose is no longer available. Pick another one.", fieldErrors: {} };
+    return { error: "That purpose is not available for your campus. Pick another one.", fieldErrors: {} };
   }
 
   const today = todayISO();

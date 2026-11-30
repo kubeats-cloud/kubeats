@@ -255,6 +255,8 @@ export interface PurposeRow {
    * `listPurposes()` in visits.ts is where the filtering actually happens.
    */
   isActive: boolean;
+  isGlobal: boolean;
+  campusIds: string[];
 }
 
 /**
@@ -269,7 +271,7 @@ export async function listPurposeRows(): Promise<PurposeRow[]> {
   const supabase = await createClient();
   const { data, error } = await supabase
     .from("purposes")
-    .select("id, label, activity, lifecycle, is_active")
+    .select("id, label, activity, lifecycle, is_active, is_global, purpose_campuses(campus_id)")
     .order("is_active", { ascending: false })
     .order("label");
 
@@ -285,6 +287,13 @@ export async function listPurposeRows(): Promise<PurposeRow[]> {
     // Defaulted like every other nullable read here, so a page rendered against
     // a database without 0025 shows the list rather than an empty panel.
     isActive: row.is_active ?? true,
+    isGlobal: row.is_global ?? true,
+    campusIds: (Array.isArray(row.purpose_campuses)
+      ? row.purpose_campuses
+      : row.purpose_campuses
+        ? [row.purpose_campuses]
+        : []
+    ).map((link) => link.campus_id),
   }));
 }
 

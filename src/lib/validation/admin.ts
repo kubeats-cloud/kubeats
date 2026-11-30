@@ -115,6 +115,22 @@ export const purposeUpdateSchema = z.object({
   id: z.uuid("That purpose could not be identified."),
 });
 
+/** The RPC applies this whole scope atomically; a local shape check gives the UI useful errors. */
+export const purposeCampusSchema = z
+  .object({
+    is_global: z.boolean(),
+    campus_ids: z.array(z.uuid("A selected campus could not be identified.")),
+  })
+  .superRefine((value, ctx) => {
+    if (!value.is_global && value.campus_ids.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["campus_ids"],
+        message: "Choose at least one campus, or choose All campuses.",
+      });
+    }
+  });
+
 /**
  * Which campus a status belongs to, or every campus.
  *

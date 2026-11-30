@@ -1,7 +1,7 @@
 "use client";
 
 import { useActionState, useState, useTransition } from "react";
-import { PlusIcon, RotateCcwIcon } from "lucide-react";
+import { PlusIcon, RotateCcwIcon, SaveIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -16,12 +16,17 @@ import {
 } from "@/components/ui/select";
 import { CollapsibleSection } from "@/components/activity/collapsible-section";
 import { EmptyState } from "@/components/states";
-import { addPurpose, setPurposeActive } from "@/lib/admin-actions";
+import {
+  addPurpose,
+  setPurposeActive,
+  setPurposeCampuses,
+} from "@/lib/admin-actions";
 import { EMPTY_ADMIN_STATE, type AdminState } from "@/lib/admin-form-state";
 import {
   fieldErrorsFrom,
   PURPOSE_LIFECYCLES,
   purposeSchema,
+  purposeCampusSchema,
 } from "@/lib/validation/admin";
 import {
   ACTIVITIES,
@@ -30,6 +35,8 @@ import {
 } from "@/lib/validation/visit";
 import type { PurposeRow } from "@/lib/admin";
 import { CHECK_FIELDS, FormNotice } from "@/components/form-notice";
+import { CampusMultiSelect } from "@/components/settings/campus-multi-select";
+import { campusLabel, type Campus } from "@/lib/campus-display";
 
 /**
  * How many purposes stay visible before the rest fold away.
@@ -39,6 +46,52 @@ import { CHECK_FIELDS, FormNotice } from "@/components/form-notice";
  * opening it to use, not to read.
  */
 const PURPOSES_PREVIEW = 3;
+
+function PurposeCampusEditor({
+  purpose,
+  campuses,
+}: {
+  purpose: PurposeRow;
+  campuses: Campus[];
+}) {
+  const [isGlobal, setIsGlobal] = useState(purpose.isGlobal);
+  const [campusIds, setCampusIds] = useState(purpose.campusIds);
+  const [state, setState] = useState<AdminState | null>(null);
+  const [saving, startSaving] = useTransition();
+
+  return (
+    <div className="space-y-2">
+      <CampusMultiSelect
+        campuses={campuses}
+        isGlobal={isGlobal}
+        campusIds={campusIds}
+        inputNames={false}
+        disabled={saving}
+        onChange={(next) => {
+          setIsGlobal(next.isGlobal);
+          setCampusIds(next.campusIds);
+          setState(null);
+        }}
+      />
+      <Button
+        type="button"
+        variant="outline"
+        className="h-9"
+        disabled={saving || (!isGlobal && campusIds.length === 0)}
+        onClick={() => startSaving(async () => {
+          setState(await setPurposeCampuses(purpose.id, isGlobal, campusIds));
+        })}
+      >
+        <SaveIcon className="size-4" aria-hidden />
+        {saving ? "Saving…" : "Save campuses"}
+      </Button>
+      {state?.error && <FormNotice message={state.error} />}
+      {state?.ok && state.message && (
+        <p role="status" className="text-success text-xs">{state.message}</p>
+      )}
+    </div>
+  );
+}
 
 /**
  * The purposes a rep picks from when planning today's visits — and, as of
@@ -73,7 +126,13 @@ const PURPOSES_PREVIEW = 3;
  * be the fallback was deleted in stage 3. Retiring keeps the row readable and
  * merely stops offering it.
  */
-export function PurposesPanel({ purposes }: { purposes: PurposeRow[] }) {
+export function PurposesPanel({
+  purposes,
+  campuses,
+}: {
+  purposes: PurposeRow[];
+  campuses: Campus[];
+}) {
   const [serverState, formAction, isPending] = useActionState(
     addPurpose,
     EMPTY_ADMIN_STATE,
@@ -82,6 +141,8 @@ export function PurposesPanel({ purposes }: { purposes: PurposeRow[] }) {
   const [label, setLabel] = useState("");
   const [activity, setActivity] = useState("");
   const [lifecycle, setLifecycle] = useState("");
+  const [isGlobal, setIsGlobal] = useState(true);
+  const [campusIds, setCampusIds] = useState<string[]>([]);
   const [retiring, startRetiring] = useTransition();
   /*
    * WHAT RETIRE AND RESTORE SAID, WHICH USED TO BE NOTHING AT ALL.
@@ -161,6 +222,17 @@ export function PurposesPanel({ purposes }: { purposes: PurposeRow[] }) {
       });
       return;
     }
+    const scope = purposeCampusSchema.safeParse({
+      is_global: isGlobal,
+      campus_ids: campusIds,
+    });
+    if (!scope.success) {
+      setClientState({
+        error: CHECK_FIELDS,
+        fieldErrors: fieldErrorsFrom(scope.error),
+      });
+      return;
+    }
 
     // ORDER IS THE WHOLE FIX: read the form, THEN send it, THEN clear. The
     // FormData is a snapshot, so the three setters below cannot empty what is
@@ -173,6 +245,8 @@ export function PurposesPanel({ purposes }: { purposes: PurposeRow[] }) {
     setLabel("");
     setActivity("");
     setLifecycle("");
+    setIsGlobal(true);
+    setCampusIds([]);
   }
 
   /**
@@ -208,6 +282,25 @@ export function PurposesPanel({ purposes }: { purposes: PurposeRow[] }) {
           )}
           {!purpose.isActive && <Badge variant="neutral">Retired</Badge>}
         </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {purpose.isGlobal ? (
+            <Badge variant="neutral">All campuses</Badge>
+          ) : purpose.campusIds.map((id) => {
+            const campus = campuses.find((candidate) => candidate.id === id);
+            return (
+              <Badge key={id} variant="neutral">
+                {campus ? campusLabel(campus) : "Unknown campus"}
+              </Badge>
+            );
+          })}
+        </div>
+
+        <PurposeCampusEditor
+          key={`${purpose.id}:${purpose.isGlobal}:${purpose.campusIds.join(",")}`}
+          purpose={purpose}
+          campuses={campuses}
+        />
 
         <Button
           type="button"
@@ -382,6 +475,22 @@ export function PurposesPanel({ purposes }: { purposes: PurposeRow[] }) {
               )}
             </div>
           )}
+
+          <div className="space-y-2">
+            <Label>Available at</Label>
+            <CampusMultiSelect
+              campuses={campuses}
+              isGlobal={isGlobal}
+              campusIds={campusIds}
+              onChange={(next) => {
+                setIsGlobal(next.isGlobal);
+                setCampusIds(next.campusIds);
+              }}
+            />
+            {shown.fieldErrors.campus_ids && (
+              <p className="text-danger text-xs">{shown.fieldErrors.campus_ids}</p>
+            )}
+          </div>
 
           <Button type="submit" className="h-11 w-full" disabled={isPending}>
             <PlusIcon className="size-4" aria-hidden />

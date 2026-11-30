@@ -40,13 +40,13 @@ import { CHECK_FIELDS, FormNotice } from "@/components/form-notice";
 export function AssignVisit({
   reps,
   institutes,
-  purposes,
+  purposesByRep,
   today,
   alwaysOpen = false,
 }: {
   reps: { id: string; name: string }[];
   institutes: PickerInstitute[];
-  purposes: PurposeOption[];
+  purposesByRep: Record<string, PurposeOption[]>;
   today: string;
   /** Skip the collapsed state — used where the form is the whole screen. */
   alwaysOpen?: boolean;
@@ -76,15 +76,17 @@ export function AssignVisit({
   const repInstitutes = member
     ? institutes.filter((institute) => institute.registered_by === member)
     : [];
+  const purposes = member ? (purposesByRep[member] ?? []) : [];
 
   // Changing the rep invalidates the institute underneath it — the previous
   // choice belongs to the previous rep by construction.
   function chooseMember(next: string) {
     setMember(next);
     setInstituteId("");
+    setPurpose("");
   }
 
-  const ready = reps.length > 0 && institutes.length > 0 && purposes.length > 0;
+  const ready = reps.length > 0 && institutes.length > 0;
 
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     const parsed = assignVisitSchema.safeParse({
@@ -139,9 +141,7 @@ export function AssignVisit({
           <p className="bg-warning-subtle text-warning-subtle-foreground rounded-md px-3 py-2 text-sm">
             {institutes.length === 0
               ? "Register an institute first."
-              : purposes.length === 0
-                ? "Add a meeting purpose in Settings first."
-                : "There is nobody to assign to yet."}
+              : "There is nobody to assign to yet."}
           </p>
         ) : (
           <form action={formAction} onSubmit={handleSubmit} className="space-y-3">
@@ -203,9 +203,21 @@ export function AssignVisit({
 
             <div className="space-y-2">
               <Label>Purpose</Label>
-              <Select value={purpose} onValueChange={setPurpose}>
+              <Select
+                value={purpose}
+                onValueChange={setPurpose}
+                disabled={member === "" || purposes.length === 0}
+              >
                 <SelectTrigger className="h-11 w-full" aria-label="Purpose">
-                  <SelectValue placeholder="Why are they going?" />
+                  <SelectValue
+                    placeholder={
+                      member === ""
+                        ? "Choose a rep first"
+                        : purposes.length === 0
+                          ? "No purposes for this rep's campus"
+                          : "Why are they going?"
+                    }
+                  />
                 </SelectTrigger>
                 <SelectContent>
                   {purposes.map((option) => (
@@ -215,6 +227,11 @@ export function AssignVisit({
                   ))}
                 </SelectContent>
               </Select>
+              {member !== "" && purposes.length === 0 && (
+                <p className="text-muted-foreground text-xs">
+                  No active purpose is available to this rep&rsquo;s campus.
+                </p>
+              )}
               {problem("purpose")}
             </div>
 

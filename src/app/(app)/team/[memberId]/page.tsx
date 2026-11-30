@@ -28,6 +28,7 @@ import { getWeekSummary, memberName } from "@/lib/week-summary";
 import { listInstitutes } from "@/lib/institutes";
 import { listStatusCatalogue, listCallStatusCatalogue } from "@/lib/statuses";
 import { getOpenFollowUps } from "@/lib/visits";
+import { listPurposesForMembers } from "@/lib/purpose-availability";
 import { getMemberToday, pipelineOf } from "@/lib/team-hub";
 import { settled } from "@/lib/errors";
 import { SEED_STATUS_CATALOGUE } from "@/lib/validation/institute";
@@ -238,6 +239,9 @@ export default async function MemberHubPage(props: PageProps<"/team/[memberId]">
   const theirFollowUps = followUps.ok
     ? followUps.items.filter((item) => item.owner === memberId)
     : [];
+  const purposesByOwner = followUps.ok
+    ? await listPurposesForMembers([memberId])
+    : {};
 
   const recent = visits.ok ? visits.visits.slice(0, RECENT_VISITS) : [];
   const totalVisits = visits.ok ? visits.total : 0;
@@ -388,6 +392,7 @@ export default async function MemberHubPage(props: PageProps<"/team/[memberId]">
           /* Empty, and `readOnly`: an admin cannot start a field visit, and
              `startFollowUp()` refuses them itself rather than trusting a view. */
           purposes={[]}
+          purposesByOwner={purposesByOwner}
           catalogue={catalogue}
           callCatalogue={callCatalogue}
           readOnly

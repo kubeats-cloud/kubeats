@@ -117,7 +117,8 @@ describe("the launch is the ordinary chain, not a parallel one", () => {
     // addToDailyPlan.
     const follow = action.slice(action.indexOf("export async function startFollowUp"));
     const body = follow.slice(0, follow.indexOf("export async function removeFromDailyPlan"));
-    expect(body).toContain('.eq("is_active", true)');
+    expect(body).toContain("resolveAvailablePurpose(");
+    expect(read("src/lib/purpose-availability.ts")).toContain('.eq("is_active", true)');
     expect(body).toContain("purposeRow.requires_note");
   });
 
