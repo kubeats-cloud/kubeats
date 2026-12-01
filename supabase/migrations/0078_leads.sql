@@ -452,7 +452,7 @@ begin
    * 5d. Insert the replacement.
    *
    * `source_name` resolves to the SOU only when the catalogue knows it, and to
-   * NULL otherwise. After 5a the catalogue knows every non-blank SOU in this
+   * NULL otherwise. After 5b the catalogue knows every non-blank SOU in this
    * payload, so in practice NULL here means the cell was blank - but the join
    * is written as a lookup rather than assumed, because a RETIRED source is
    * still in the catalogue and must still resolve, while a source that somehow
@@ -525,9 +525,10 @@ grant execute on function public.replace_leads(jsonb, text[]) to authenticated;
 --
 -- ⚠ SECURITY DEFINER, AND THAT IS THE POINT RATHER THAN A CONVENIENCE.
 --
--- Section 4c gives `authenticated` no privilege on `public.leads` at all, so a
--- rep genuinely cannot see the table. This function can, and it hands back only
--- what two rules allow:
+-- `leads_select` matches no row for a rep or a team lead (section 4c), so their
+-- own select on the table returns the empty set. This function runs as its
+-- owner, so it sees the rows they cannot - and hands back only what two rules
+-- allow:
 --
 --   SCOPE   a row whose source is mapped to the CALLER in lead_source_reps.
 --           `auth.uid()` is read inside the function, so there is no parameter
@@ -600,9 +601,9 @@ $$;
 comment on function public.my_leads() is
   'The caller''s leads: rows whose source is mapped to them, with email and '
   'mobile returned NULL when that row was masked for this upload. The ONLY '
-  'rep-facing read of public.leads - SECURITY DEFINER because authenticated '
-  'holds no privilege on that table. Takes no parameters, so there is nothing '
-  'to tamper with.';
+  'rep-facing read of public.leads - SECURITY DEFINER because leads_select '
+  'matches no row for them, and because only a function can blank a COLUMN, '
+  'which RLS cannot. Takes no parameters, so there is nothing to tamper with.';
 
 revoke all on function public.my_leads() from public;
 revoke all on function public.my_leads() from anon;
@@ -821,8 +822,10 @@ begin
   -- 7i. Both functions exist, with the right security mode each. Getting
   --     either backwards is the single most damaging mistake available here:
   --     a DEFINER replace_leads() would bypass section 4's boundary, and an
-  --     INVOKER my_leads() would return nothing to anyone, because the caller
-  --     holds no privilege on public.leads.
+  --     INVOKER my_leads() would return nothing to a REP - leads_select matches
+  --     no row for them - while still working for an admin, so the regression
+  --     would pass every test run from an admin session and break only the one
+  --     screen the function exists for.
   if to_regprocedure('public.replace_leads(jsonb,text[])') is null then
     problems := array_append(problems, 'replace_leads RPC is missing');
   elsif (select prosecdef from pg_proc
