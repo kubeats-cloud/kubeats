@@ -44,13 +44,25 @@
 -- declined to RENDER the two columns would still have shipped them in the RSC
 -- payload. There is no app-side mask anywhere and there must not be one.
 --
--- ⚠ A REP HAS NO SELECT ON `leads` AT ALL
+-- ⚠ A REP MATCHES NO ROW OF `leads`, AND THAT IS A POLICY RATHER THAN A GRANT
 --
--- Not a narrow policy - NO policy, and the table grant withheld. RLS cannot
--- hide a COLUMN, only a row, so a rep holding any SELECT on this table would be
--- able to read `email` and `mobile` of every row their policy let through,
--- masked or not. The only rep-facing read is `my_leads()`, which is
--- SECURITY DEFINER precisely so it can see the table the caller cannot.
+-- Worth stating precisely, because the obvious stronger move does not work.
+-- `leads_select` is `is_admin()` and there is NO rep policy at all, so a rep's
+-- select returns the empty set - not a narrowed set, not a masked set, nothing.
+--
+-- The GRANT, however, is held by `authenticated`, and it has to be: PostgREST
+-- connects as that role for EVERY signed-in user, the admin included, so
+-- withholding it would take the admin's own screen down with the rep's. RLS is
+-- therefore the whole of the narrowing here, which is why section 7's proof
+-- checks the policy's text so carefully and refuses any clause that would widen
+-- it.
+--
+-- WHY A REP GETS NO ROWS RATHER THAN SOME ROWS WITH TWO COLUMNS BLANKED: RLS
+-- hides a ROW, never a COLUMN. A policy letting a rep see their mapped rows
+-- would hand them `email` and `mobile` of every one of those rows, masked or
+-- not - the mask would be decoration. So the rep-facing read is a FUNCTION
+-- instead: `my_leads()`, SECURITY DEFINER, which can see rows the caller's own
+-- policy will not return and chooses what to put in each column.
 --
 -- A TEAM LEAD IS IN THE SAME POSITION, deliberately. The client's requirement is
 -- that a team lead sees the per-rep/per-source SUMMARY and never raw contact
@@ -293,16 +305,25 @@ create policy lead_source_reps_delete on public.lead_source_reps
 
 
 -- 4c. leads ---------------------------------------------------------------
--- ⚠ ADMIN ONLY, AND THE GRANT IS THE HALF THAT MATTERS.
+-- ⚠ ADMIN ONLY, AND THE POLICY IS THE HALF THAT MATTERS.
 --
--- `authenticated` gets NO privileges on this table whatsoever. A rep or a team
--- lead reaching PostgREST for `public.leads` is refused by the privilege system
--- before RLS is ever consulted, which is a stronger refusal than a policy that
--- happens to match no rows. The admin reads it through `is_admin()`, which also
--- bypasses nothing: an admin genuinely may see every lead, Unassigned included.
+-- The grant below looks identical to the other two tables' and has to be:
+-- PostgREST connects as `authenticated` for every signed-in user, so taking
+-- SELECT away from that role would take it away from the ADMIN too and the
+-- management screen would read nothing. The narrowing is entirely
+-- `leads_select`, which is `is_admin()` and nothing else.
 --
--- There is no rep policy to write because there is no rep read. Section 6's
--- my_leads() is it.
+-- So a rep or a team lead selecting from `public.leads` gets an empty set.
+-- There is no rep policy to write because there is no rep read at all - section
+-- 6's my_leads() is it, and being a FUNCTION rather than a policy is what lets
+-- it blank two columns, which RLS cannot do.
+--
+-- ⚠ EVERY ONE OF THESE FOUR IS A BARE `is_admin()`, AND SECTION 7 REFUSES TO
+-- LET THAT CHANGE. Adding `or supervises(...)` here - the house predicate
+-- everywhere else in this schema, so the natural thing to reach for - would
+-- hand a team lead raw contact rows and make my_leads()'s mask bypassable by
+-- reading the table directly. 7d asserts the absence of each such clause by
+-- name for that reason.
 alter table public.leads enable row level security;
 
 revoke all on public.leads from anon;
@@ -816,8 +837,13 @@ begin
     problems := array_append(problems, 'my_leads is SECURITY INVOKER, not DEFINER - it would return nothing');
   end if;
 
-  -- 7j. Grants, both halves. anon gets nothing anywhere; authenticated gets
-  --     the catalogue and the mapping, and NOTHING on leads.
+  /*
+   * 7j. Grants, both halves. anon gets nothing anywhere; authenticated gets all
+   *     three tables, INCLUDING leads - see 4c for why that is correct rather
+   *     than a hole. PostgREST connects as `authenticated` for the admin too,
+   *     so the grant cannot distinguish them; `leads_select` (checked in 7d) is
+   *     what does.
+   */
   foreach tbl in array array['lead_sources', 'lead_source_reps', 'leads']::text[] loop
     if has_table_privilege('anon', 'public.' || tbl, 'SELECT')
        or has_table_privilege('anon', 'public.' || tbl, 'INSERT')

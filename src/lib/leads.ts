@@ -12,8 +12,9 @@ import { logError } from "@/lib/errors";
  *             0078), which is `is_admin()`. They see every row including the
  *             Unassigned bucket, unmasked, because they are the one who decided
  *             what to mask.
- *   a rep     calls `my_leads()`, and has no privilege on the table at all.
- *             That function scopes to their own mapped sources and returns
+ *   a rep     calls `my_leads()`. `leads_select` matches no row for them, so a
+ *             direct read of the table returns the empty set; that function is
+ *             SECURITY DEFINER, scopes to their own mapped sources, and returns
  *             `email` and `mobile` as NULL for a masked row.
  *
  * ⚠ THERE IS NO MASKING CODE IN THIS FILE, AND THERE MUST NEVER BE. The mask

@@ -36,8 +36,8 @@ const first = (value: string | string[] | undefined) =>
  * page may be trusted to do for itself: it narrows to the sources mapped to the
  * CALLER, and it returns `email` and `mobile` as NULL for a masked row. There
  * is no policy on `public.leads` that would let a rep read the table directly —
- * the grant is withheld — so there is no second path for this screen to drift
- * onto.
+ * `leads_select` is `is_admin()` and nothing else, so a rep's select returns
+ * the empty set — and so there is no second path for this screen to drift onto.
  *
  * WHAT THAT MEANS FOR THE TWO CONTACT COLUMNS: a blank here is not a styling
  * decision and cannot be undone by a prop. The values are absent from the

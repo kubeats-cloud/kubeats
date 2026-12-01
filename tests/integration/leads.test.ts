@@ -283,11 +283,17 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
   /* ---------------------------------------------------------------- */
 
   /*
-   * ⚠ THE LOAD-BEARING ONE. If a rep or a team lead can SELECT from
+   * ⚠ THE LOAD-BEARING ONE. If a rep or a team lead can SELECT any row of
    * public.leads, `my_leads()`'s mask is decoration: they read the table and
-   * get the phone number the function withheld. RLS cannot hide a COLUMN, only
-   * a row, which is why 0078 withholds the grant rather than writing a narrow
-   * policy.
+   * get the phone number the function withheld.
+   *
+   * ⚠ AND THIS IS THE ONLY PLACE THAT CAN PROVE IT. The table GRANT is held by
+   * `authenticated` and has to be — PostgREST connects as that role for the
+   * admin too — so the narrowing is entirely `leads_select`, a policy whose
+   * text 0078's DO-block inspects but whose EFFECT only a real rep session can
+   * demonstrate. RLS hides a row and never a column, which is why there is no
+   * rep policy at all rather than a narrow one: a policy letting a rep see
+   * their mapped rows would hand over every column of them.
    */
   it("lets nobody but an admin read a raw contact row", async () => {
     for (const [who, client] of [
