@@ -94,11 +94,21 @@ describe("navItemsFor", () => {
   });
 
   it("keeps every bar small enough to sit in a phone's thumb bar", () => {
-    // Seven for a rep: Slabs earned the extra tab. The institute page still
-    // mounts the same panel; this is the direct way in. An admin's Slabs took
-    // Assign's slot, so their bar stays at six; a team lead does not decide
-    // slabs (FO037) and has no Slabs tab.
-    expect(REP_NAV).toHaveLength(7);
+    // Eight for a rep: Slabs earned the seventh, Leads the eighth. The
+    // institute page still mounts the same Slabs panel; that tab is the direct
+    // way in. Leads has nowhere else it could hang off — Institutes is the
+    // registry of schools and a lead is an individual enquirer — and calling
+    // one is daily work, which is the test a tab has to pass. An admin's Slabs
+    // took Assign's slot, so their bar stays at eight; a team lead does not
+    // decide slabs (FO037) and has no Slabs tab, and reads no raw leads.
+    expect(REP_NAV).toHaveLength(8);
+    expect(REP_NAV.map((item) => item.href)).toContain("/leads");
+    // The admin half is deliberately NOT a tab: an upload happens when an
+    // export arrives, not daily, so /leads/manage sits at Settings' distance
+    // like /data and /materials/manage.
+    expect(ADMIN_NAV.map((item) => item.href)).not.toContain("/leads");
+    expect(ADMIN_NAV.map((item) => item.href)).not.toContain("/leads/manage");
+    expect(TEAM_LEAD_NAV.map((item) => item.href)).not.toContain("/leads");
     expect(REP_NAV.map((item) => item.href)).toContain("/slabs");
     expect(navItemsFor("admin").map((item) => item.href)).toContain("/slabs");
     expect(navItemsFor("team_lead").map((item) => item.href)).not.toContain("/slabs");
@@ -327,6 +337,38 @@ describe("path guards", () => {
     // would quietly gate a route nobody meant to gate.
     expect(isAdminOnlyPath("/reviewer")).toBe(false);
     expect(isRepOnlyPath("/logbook")).toBe(false);
+  });
+
+  /*
+   * ⚠ THE LEADS SUBTREE IS SPLIT DOWN THE MIDDLE, AND THIS IS THE TEST THAT
+   * KEEPS IT THAT WAY.
+   *
+   * `/leads` is a rep's screen; `/leads/manage` is an admin's. `matches()` is
+   * prefix-based with a `/` boundary, so a plain `"/leads"` entry in
+   * REP_ONLY_PATHS would make `isRepOnlyPath("/leads/manage")` true — and
+   * `proxy.ts` evaluates its three rules independently, the last being
+   * `wantsRepArea && staff -> redirect("/")`. The admin screen would therefore
+   * 307 away from the only role allowed to use it, with nothing on screen to
+   * explain it.
+   *
+   * `REP_ONLY_PATTERNS`' anchored `/^\/leads$/` is what prevents that, and this
+   * asserts both halves rather than trusting the regex: a rep is refused the
+   * upload, and an admin is NOT refused it.
+   */
+  it("keeps the rep's leads list and the admin's upload on opposite sides", () => {
+    // A rep's screen, and a staff member is turned away from it by the proxy.
+    expect(isRepOnlyPath("/leads")).toBe(true);
+    expect(isAdminOnlyPath("/leads")).toBe(false);
+    expect(isStaffOnlyPath("/leads")).toBe(false);
+
+    // The admin's, and the rep-only gate must NOT reach it.
+    expect(isAdminOnlyPath("/leads/manage")).toBe(true);
+    expect(isRepOnlyPath("/leads/manage")).toBe(false);
+    expect(isRepOnlyPath("/leads/manage/anything")).toBe(false);
+
+    // Anchored exactly, unlike the two subtree patterns: this gates one leaf.
+    expect(isRepOnlyPath("/leadsboard")).toBe(false);
+    expect(isRepOnlyPath("/leads/")).toBe(false);
   });
 
   it("leaves the shared screens open to both", () => {

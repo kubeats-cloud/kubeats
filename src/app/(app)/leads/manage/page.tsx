@@ -1,0 +1,149 @@
+import Link from "next/link";
+import { ArrowLeftIcon } from "lucide-react";
+import { PageHeader } from "@/components/page-header";
+import { SectionTitle } from "@/components/section-title";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { ErrorState } from "@/components/states";
+import { LeadsUploadForm } from "@/components/leads/leads-upload-form";
+import { SourceMappingPanel } from "@/components/leads/source-mapping-panel";
+import { requireAdmin } from "@/lib/admin";
+import { getLeadsAdminModel } from "@/lib/leads";
+import { formatDateTime } from "@/lib/dates";
+
+export const metadata = { title: "Manage leads" };
+
+/**
+ * Uploading the Meritto export, and deciding who sees what.
+ *
+ * ⚠ ADMIN-ONLY THREE TIMES OVER, the same arrangement `/materials/manage`
+ * records: `proxy.ts` turns a rep or a team lead away from `/leads/manage`
+ * (it is in `ADMIN_ONLY_PATHS`), `requireAdmin()` refuses here, and every
+ * policy and both RPCs behind the actions are keyed on `is_admin()` in
+ * migration 0078.
+ *
+ * ITS OWN ROUTE RATHER THAN A BRANCH INSIDE `/leads`, for the reason the
+ * materials split gives: the upload form carries an .xlsx parser, and a rep's
+ * leads list must not load it. The parser is the heaviest thing in this
+ * feature, so the one screen that needs it is the only one that pays for it.
+ *
+ * NOT IN THE ADMIN NAV. It is reached from Settings, which is where the other
+ * few-times-a-year admin tools live — `nav.ts` makes the argument at length for
+ * `/data` and `/materials/manage`, and this is the same shape: an admin uploads
+ * a fresh export when one arrives, not daily, and the bar is eight tabs
+ * already.
+ */
+export default async function ManageLeadsPage() {
+  const gate = await requireAdmin();
+  if (!gate.ok) {
+    return (
+      <>
+        <PageHeader eyebrow="Admin" title="Manage leads" />
+        <ErrorState message={gate.error} />
+      </>
+    );
+  }
+
+  const result = await getLeadsAdminModel();
+
+  if (!result.ok) {
+    return (
+      <>
+        <PageHeader eyebrow="Admin" title="Manage leads" />
+        <ErrorState message={result.error} />
+      </>
+    );
+  }
+
+  const { snapshot, sources, reps } = result.model;
+  const masked = sources
+    .filter((source) => source.masked)
+    .map((source) => source.name);
+
+  return (
+    <>
+      <PageHeader
+        eyebrow="Admin"
+        title="Manage leads"
+        description="Upload the Meritto export and decide which reps work which source. Each upload replaces the whole list; the mapping is kept."
+        action={
+          <Button asChild variant="outline" className="h-10">
+            <Link href="/settings">
+              <ArrowLeftIcon className="size-4" aria-hidden />
+              Settings
+            </Link>
+          </Button>
+        }
+      />
+
+      {/*
+        The current snapshot, stated before either tab. It is the one fact that
+        makes both halves legible — "replace" means replacing THIS, and a
+        source's lead count only means something against this total — so it
+        sits above the tabs rather than inside the upload one.
+      */}
+      <Card className="mb-6">
+        <CardContent className="flex flex-wrap items-baseline gap-x-8 gap-y-2 pt-6">
+          <div>
+            <p className="text-2xl font-semibold tabular-nums">
+              {snapshot.total.toLocaleString("en-IN")}
+            </p>
+            <p className="text-muted-foreground text-xs">
+              {snapshot.total === 1 ? "lead" : "leads"} in the current list
+            </p>
+          </div>
+          <div>
+            <p className="text-2xl font-semibold tabular-nums">
+              {snapshot.unassigned.toLocaleString("en-IN")}
+            </p>
+            <p className="text-muted-foreground text-xs">
+              unassigned (no source &mdash; admin-only)
+            </p>
+          </div>
+          <div>
+            <p className="text-2xl font-semibold tabular-nums">
+              {sources.length}
+            </p>
+            <p className="text-muted-foreground text-xs">
+              {sources.length === 1 ? "source" : "sources"} known
+            </p>
+          </div>
+          <p className="text-muted-foreground text-xs">
+            {snapshot.uploadedAt
+              ? `Uploaded ${formatDateTime(snapshot.uploadedAt)}`
+              : "Nothing uploaded yet."}
+          </p>
+        </CardContent>
+      </Card>
+
+      {/*
+        Radix tabs with SERVER-RENDERED children. Both panels' data came from
+        the one read above, so switching tabs fetches nothing and navigates
+        nowhere — the same reasoning `/activity` gives for fetching all four of
+        its reports up front.
+      */}
+      <Tabs defaultValue="upload">
+        <TabsList>
+          <TabsTrigger value="upload">Upload</TabsTrigger>
+          <TabsTrigger value="sources">
+            Sources &amp; mapping
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="upload" className="mt-4">
+          <SectionTitle>Upload a Meritto export</SectionTitle>
+          <LeadsUploadForm
+            knownSources={sources.map((source) => source.name)}
+            maskedSources={masked}
+          />
+        </TabsContent>
+
+        <TabsContent value="sources" className="mt-4">
+          <SectionTitle>Sources and their reps</SectionTitle>
+          <SourceMappingPanel sources={sources} reps={reps} />
+        </TabsContent>
+      </Tabs>
+    </>
+  );
+}

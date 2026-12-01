@@ -16,6 +16,7 @@ import {
   SettingsIcon,
   TargetIcon,
   UsersIcon,
+  UsersRoundIcon,
   type LucideIcon,
 } from "lucide-react";
 import { isActive, type NavIconName, type NavItem } from "@/lib/nav";
@@ -33,6 +34,9 @@ const ICONS: Record<NavIconName, LucideIcon> = {
   slabs: LayersIcon,
   // The activity report: bars, because that is what it shows.
   report: ChartColumnIcon,
+  // Leads: people, because that is what a lead is. The rounded variant keeps
+  // it apart from the admin Team tab, which already owns UsersIcon.
+  leads: UsersRoundIcon,
   settings: SettingsIcon,
   // The admin workspace. Each one names what the screen is for rather than
   // decorating it: a checked clipboard for reading the team's work, a paper

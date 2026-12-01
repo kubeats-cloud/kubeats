@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { PageHeader } from "@/components/page-header";
-import { DatabaseIcon } from "lucide-react";
+import { DatabaseIcon, UsersRoundIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { SectionTitle } from "@/components/section-title";
@@ -160,6 +160,32 @@ export default async function SettingsPage() {
       {!targetStatuses.ok && (
         <ErrorState message="Target statuses could not be loaded." />
       )}
+
+      {/* ITS OWN SCREEN, AND REACHED FROM HERE RATHER THAN FROM THE BAR. An
+          admin uploads a Meritto export when one arrives, not daily, so it sits
+          at the same distance as /data and Manage materials — see nav.ts's
+          argument for keeping the bar to the things reached for every day. The
+          rep-facing half is a tab of its own, because calling a lead IS daily
+          work. */}
+      <SectionTitle className="mt-8">Leads</SectionTitle>
+      <Card>
+        <CardContent className="flex flex-wrap items-center justify-between gap-4 pt-6">
+          <div>
+            <p className="text-sm font-medium">Lead uploads and source mapping</p>
+            <p className="text-muted-foreground mt-1 max-w-prose text-sm">
+              Upload the Meritto export and choose which reps work which source.
+              Each upload replaces the whole list, so it lives on its own screen
+              rather than at the bottom of this one.
+            </p>
+          </div>
+          <Button asChild variant="outline" className="h-10">
+            <Link href="/leads/manage">
+              <UsersRoundIcon className="size-4" aria-hidden />
+              Open Leads
+            </Link>
+          </Button>
+        </CardContent>
+      </Card>
 
       <SectionTitle className="mt-8">Storage</SectionTitle>
       <Card>

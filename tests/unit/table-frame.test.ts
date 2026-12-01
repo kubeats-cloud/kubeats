@@ -46,11 +46,13 @@ const DEAD_TABLE = "components/report/institute-activity-table.tsx";
 
 const TABLES = [
   "app/(app)/assign/page.tsx",
+  "app/(app)/leads/page.tsx",
   "app/(app)/missed/page.tsx",
   "app/(app)/pending/follow-ups/page.tsx",
   "components/admin/visit-review.tsx",
   "components/dashboard/team-snapshot.tsx",
   "components/institutes/institutes-browser.tsx",
+  "components/leads/source-mapping-panel.tsx",
   "components/report/activity-grid-table.tsx",
   "components/report/daily-status-history.tsx",
   "components/report/daily-status-report-table.tsx",

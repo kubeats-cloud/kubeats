@@ -22,7 +22,8 @@ export type NavIconName =
   | "data"
   | "materials"
   | "slabs"
-  | "report";
+  | "report"
+  | "leads";
 
 export interface NavItem {
   href: string;
@@ -59,6 +60,21 @@ export const REP_NAV: NavItem[] = [
   // commitment back, so the tab names the thing a rep goes there to DO — set
   // the eight numbers — rather than the report they get back.
   { href: "/targets", label: "Targets", icon: "weekly" },
+  /*
+   * The eighth item, and the first one that is not fieldwork.
+   *
+   * It earns a tab rather than sitting a tap deeper because a lead is a person
+   * to CALL, which is a thing a rep does several times a day from wherever they
+   * are standing — the same test Slabs passed as the seventh. There is nowhere
+   * else it could hang off: Institutes is the registry of schools, and a lead
+   * is an individual enquirer with no institute at all.
+   *
+   * The ADMIN half deliberately did NOT get a tab. Uploading a fresh Meritto
+   * export happens when one arrives, not daily, so /leads/manage is reached
+   * from Settings — the distance /data and /materials/manage already sit at,
+   * for the reason stated on ADMIN_NAV below.
+   */
+  { href: "/leads", label: "Leads", icon: "leads" },
   { href: "/materials", label: "Materials", icon: "materials" },
 ];
 
@@ -200,6 +216,34 @@ export const MFA_VERIFY_PATH = "/verify";
 export const REP_ONLY_PATHS = ["/log"] as const;
 
 /**
+ * Rep-only routes whose subtree is NOT also rep-only.
+ *
+ * ⚠ A THIRD USE OF THE PATTERN MECHANISM, AND THE FIRST ONE WHERE A PREFIX
+ * REACHES TOO FAR RATHER THAN NOT FAR ENOUGH. The two pattern arrays below
+ * exist because `matches()` cannot express "this leaf of a shared subtree is
+ * gated"; this one exists for the mirror image — `/leads` is a rep's screen and
+ * `/leads/manage` is an admin's, and `matches()` is prefix-based with a `/`
+ * boundary, so a plain `"/leads"` entry in the list above would make
+ * `isRepOnlyPath("/leads/manage")` TRUE.
+ *
+ * THAT WOULD HAVE BEEN A SILENT, TOTAL FAILURE, and it is worth seeing why
+ * rather than taking it on trust. `proxy.ts` computes its three booleans
+ * independently and then applies all three rules in order, the last being
+ * `if (wantsRepArea && staff) return redirectTo("/")`. So for an admin asking
+ * for `/leads/manage`: `wantsAdminArea` true (it is in ADMIN_ONLY_PATHS),
+ * `wantsRepArea` ALSO true via the prefix — and the third rule fires. The admin
+ * screen would 307 to "/" for the only role allowed to use it, with nothing on
+ * screen to explain it. The same trap `/login/verify` is documented as above,
+ * and the same one `isActive()` hit with `/log-call`.
+ *
+ * Anchored EXACTLY, with `$` rather than the `(?:/|$)` the other two patterns
+ * use. That is not inconsistency: those gate a subtree, this gates one leaf and
+ * must not reach its children. `/leads` is rep-only; everything under it is
+ * decided on its own merits, which today means `/leads/manage` is admin-only.
+ */
+const REP_ONLY_PATTERNS: readonly RegExp[] = [/^\/leads$/];
+
+/**
  * The supervision workspace: reachable by an admin OR a team lead, never a rep.
  *
  * SPLIT OUT OF `ADMIN_ONLY_PATHS` (H1), and the line between the two lists is
@@ -227,6 +271,18 @@ export const ADMIN_ONLY_PATHS = [
   // Only the management half. /materials itself is shared — an admin browses
   // the same library a rep does, and reaches this from a link on it.
   "/materials/manage",
+  /*
+   * Same shape, sharper split. `/materials` is SHARED — an admin reads the same
+   * library a rep does — whereas `/leads` is a rep's own screen and this is the
+   * admin's, so the two halves of this subtree have no reader in common at all.
+   *
+   * ⚠ IT TAKES BOTH THIS ENTRY AND `REP_ONLY_PATTERNS` ABOVE to make that work.
+   * This one keeps a rep and a team lead out of the upload; the anchored
+   * `/^\/leads$/` there is what stops `/leads`'s rep-only gate swallowing this
+   * route and turning the admin away from their own screen. Read that comment
+   * before touching either.
+   */
+  "/leads/manage",
 ] as const;
 
 /**
@@ -306,7 +362,10 @@ function matches(pathname: string, paths: readonly string[]): boolean {
 }
 
 export function isRepOnlyPath(pathname: string): boolean {
-  return matches(pathname, REP_ONLY_PATHS);
+  return (
+    matches(pathname, REP_ONLY_PATHS) ||
+    REP_ONLY_PATTERNS.some((pattern) => pattern.test(pathname))
+  );
 }
 
 export function isAdminOnlyPath(pathname: string): boolean {
