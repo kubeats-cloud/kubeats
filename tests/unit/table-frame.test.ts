@@ -47,6 +47,19 @@ const DEAD_TABLE = "components/report/institute-activity-table.tsx";
 const TABLES = [
   "app/(app)/assign/page.tsx",
   "app/(app)/leads/page.tsx",
+  /*
+   * ⚠ THE TWO PRINT SURFACES ARE ON THIS LIST ON PURPOSE, and the instinct to
+   * leave them off is worth naming. `.table-frame` is a bounded scroll box, and
+   * a printer has no scrollbar — so the obvious move is to render a print page's
+   * table outside the frame. That is the wrong fix twice over: it would make the
+   * table push the page sideways on screen, and it would duplicate the header
+   * rules this frame exists to hold in one place. The `@media print` block in
+   * globals.css releases the height cap and the sticky header instead, which is
+   * the one change that makes every table in the app printable rather than two
+   * of them.
+   */
+  "app/(app)/leads/print/page.tsx",
+  "app/(app)/leads/report/page.tsx",
   "app/(app)/missed/page.tsx",
   "app/(app)/pending/follow-ups/page.tsx",
   "components/admin/visit-review.tsx",

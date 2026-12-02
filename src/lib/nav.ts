@@ -23,7 +23,8 @@ export type NavIconName =
   | "materials"
   | "slabs"
   | "report"
-  | "leads";
+  | "leads"
+  | "leads-report";
 
 export interface NavItem {
   href: string;
@@ -138,6 +139,23 @@ export const TEAM_LEAD_NAV: NavItem[] = [
   { href: "/institutes", label: "Institutes", icon: "institutes" },
   // The same four reports an admin gets, narrowed to this lead's team by RLS.
   { href: "/activity", label: "Activity", icon: "report" },
+  /*
+   * ⚠ IT POINTS AT `/leads/report`, NOT AT `/leads`, and the difference is the
+   * whole of what a team lead may see. `/leads` is the rep's list of actual
+   * people with phone numbers and is rep-only at the edge; this is
+   * `leads_report()`, which returns counts and has no contact column in its
+   * row shape at all. Pointing this at `/leads` would 307 them straight back to
+   * "/" — and if it ever did not, it would hand a supervisor the contact detail
+   * the client explicitly ruled out.
+   *
+   * A TAB FOR THEM AND NOT FOR AN ADMIN, which looks backwards and is not. For
+   * a team lead this report IS the leads feature — there is no upload screen
+   * and no rep list for them, so with no tab they would have no way in at all.
+   * An admin reaches it from a button on /leads/manage, which they are on
+   * anyway when they care about lead numbers, and ADMIN_NAV is at its
+   * eight-tab ceiling.
+   */
+  { href: "/leads/report", label: "Leads", icon: "leads-report" },
 ];
 
 /**
@@ -213,7 +231,18 @@ export const MFA_VERIFY_PATH = "/verify";
  * `ADMIN_NAV` — it is reached from the Overview's "Go to" list, the same
  * distance as `/report` and `/data`, and for the same reason: six tabs.
  */
-export const REP_ONLY_PATHS = ["/log"] as const;
+/*
+ * `/leads/print` IS A PREFIX ENTRY AND `/leads` IS NOT — see REP_ONLY_PATTERNS
+ * below for why the bare route needs an anchored regex instead.
+ *
+ * The printout is the rep's own leads laid out for paper, read through
+ * `my_leads()` like the list. Staff are turned away for the same reason they
+ * are turned away from `/leads`: an admin has no mapping, so the page would
+ * correctly print nothing, and "arrives and gets an empty sheet" reads as
+ * broken rather than as the wrong screen. It is safe as a plain prefix because
+ * nothing under it is anybody else's.
+ */
+export const REP_ONLY_PATHS = ["/log", "/leads/print"] as const;
 
 /**
  * Rep-only routes whose subtree is NOT also rep-only.
@@ -256,7 +285,34 @@ const REP_ONLY_PATTERNS: readonly RegExp[] = [/^\/leads$/];
  * Nobody is a team lead yet, so this list behaves exactly as it did while it
  * was part of ADMIN_ONLY_PATHS: a rep is turned away, an admin is let through.
  */
-export const STAFF_PATHS = ["/review", "/assign", "/team", "/activity"] as const;
+export const STAFF_PATHS = [
+  "/review",
+  "/assign",
+  "/team",
+  "/activity",
+  /*
+   * The leads summary — counts per rep per source, and the one leads surface a
+   * team lead may reach.
+   *
+   * ⚠ IT SITS INSIDE A SUBTREE WHOSE OTHER THREE LEAVES HAVE THREE DIFFERENT
+   * AUDIENCES, which makes `/leads` the most finely split route in the app:
+   *
+   *   /leads          rep only      the list, with contact detail
+   *   /leads/print    rep only      the same rows, for paper
+   *   /leads/report   staff         counts only, no contact column exists
+   *   /leads/manage   admin only    the upload and the mapping
+   *
+   * All four work only because `/leads` itself is matched by an ANCHORED regex
+   * in REP_ONLY_PATTERNS rather than by a prefix — a prefix would make every
+   * one of the other three rep-only too, and `proxy.ts` would then bounce staff
+   * off their own screens. Read that comment before adding a fifth.
+   *
+   * It belongs in STAFF_PATHS rather than ADMIN_ONLY_PATHS because it is a
+   * report ABOUT ROWS, and rows have owners, so it narrows to a team the moment
+   * `supervises()` does — the same test `/institutes/report` is placed by.
+   */
+  "/leads/report",
+] as const;
 
 /**
  * The mirror: routes only an ADMIN may reach — not a rep, and not a team lead.

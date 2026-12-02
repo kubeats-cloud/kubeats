@@ -51,6 +51,8 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
   let repA: SupabaseClient;
   let repB: SupabaseClient;
   let repAId = "";
+  let leadId = "";
+  let adminId = "";
   let repBId = "";
   let campus = "";
 
@@ -93,7 +95,9 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
     const aUser = await makeUser("rep", campus);
     const bUser = await makeUser("rep", campus);
     admin = adminUser.client;
+    adminId = adminUser.id;
     lead = leadUser.client;
+    leadId = leadUser.id;
     repA = aUser.client;
     repB = bUser.client;
     repAId = aUser.id;
@@ -156,6 +160,55 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
       .delete()
       .in("source_name", [SOURCE_A, SOURCE_B]);
     await service.from("lead_sources").delete().in("name", [SOURCE_A, SOURCE_B]);
+
+    /*
+     * ⚠ THE PROFILE ROW AS WELL AS THE AUTH USER, AND THE FIRST VERSION OF
+     * THIS TEARDOWN FORGOT THE FIRST HALF — the same mistake the cascade test
+     * further down was built on, in the one place where it leaves a mess
+     * instead of a failure.
+     *
+     * `auth.admin.deleteUser()` removes the row in `auth.users` and nothing in
+     * `public.profiles`. So every run left four synthetic members behind, and
+     * they ACCUMULATE: a local database used for screenshots ends up with a
+     * dozen fake reps and admins on the Team screen and in this feature's own
+     * report.
+     *
+     * ⚠ AND `delete from profiles` AS THE SERVICE CLIENT DOES NOT WORK, which
+     * was the obvious fix and is worth recording so nobody tries it again:
+     *
+     *   ERROR: Call report edit history is append-only
+     *   CONTEXT: ... UPDATE ONLY "call_report_edits" SET "edited_by" = NULL
+     *
+     * `call_report_edits.edited_by` is ON DELETE SET NULL, and 0063's
+     * append-only trigger is STATEMENT-level — so it fires on the cascade even
+     * when the member has no edit history at all, and bypassing RLS with the
+     * service key does not help because this is a trigger, not a policy.
+     * `delete_member()` (0068) is the only thing that gets past it: it sets the
+     * `kubeats.deleting_member` GUC around exactly that window, which is not
+     * reachable through PostgREST.
+     *
+     * So the production path is the teardown too, for everyone it will accept.
+     * It refuses two cases by design — the caller themselves, and the last
+     * admin — so the fixture's own admin cannot remove itself and ONE profile
+     * row per run survives. That is a known residue rather than a silent one;
+     * clear it on a local database with:
+     *
+     *   delete from public.profiles where name like 'test:leads:%';
+     *
+     * run as a superuser in psql, where the GUC can be set, or simply left:
+     * these rows are harmless beyond cluttering a screenshot.
+     */
+    for (const id of users) {
+      if (id === adminId) continue;
+      const removed = await admin.rpc("delete_member", { p_member: id });
+      // Reported rather than swallowed. A teardown that fails quietly is how
+      // the litter above accumulated unnoticed in the first place.
+      if (removed.error) {
+        console.warn(
+          `[leads.test] delete_member(${id}) failed: ${removed.error.message}`,
+        );
+      }
+    }
     for (const id of users) await service.auth.admin.deleteUser(id);
   });
 
@@ -480,21 +533,297 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
    * (0032/0068) working unchanged: it walks a fixed list of tables and does not
    * know this one exists.
    */
-  it("takes a deleted member's mappings with them", async () => {
+  /*
+   * ⚠ DELETED THROUGH `delete_member()`, WHICH IS THE PRODUCTION PATH, AND THE
+   * FIRST VERSION OF THIS TEST WAS WRONG ABOUT THAT.
+   *
+   * It called `service.auth.admin.deleteUser()` and asserted the mapping had
+   * gone. It had not, and the test failed — correctly, for a reason that had
+   * nothing to do with the foreign key. `auth.users` and `public.profiles` are
+   * two tables, and removing the auth user does not remove the profile row on
+   * this stack; `lead_source_reps_rep_fk` references `public.profiles`, so
+   * nothing it cascades from had been deleted at all. The test was asserting a
+   * cascade it had never triggered.
+   *
+   * `deleteMember()` in src/lib/admin-actions.ts does it in the real order:
+   * `delete_member(p_member)` (0068) runs the whole teardown in one
+   * transaction and its step (g) is `delete from public.profiles where id =
+   * p_member` — THAT is the delete the cascade hangs off — and only afterwards
+   * does the action remove the auth user. This test does the same two steps in
+   * the same order, so it exercises the path a real deletion takes rather than
+   * a shortcut that happens to leave the row alone.
+   *
+   * It also proves something the FK alone does not: `delete_member()` walks a
+   * FIXED LIST of eight tables and has never heard of `lead_source_reps`.
+   * 0078's comment on the FK says the cascade is what keeps that function
+   * working unchanged; this is the assertion behind that claim, and it would
+   * fail the day somebody converted the FK to `on delete restrict` — which
+   * would make every member deletion fail with 23503 for a rep who happened to
+   * work a lead source.
+   */
+  it("takes a deleted member's mappings with them, through delete_member()", async () => {
     const spare = await makeUser("rep", campus);
     const mapped = await admin
       .from("lead_source_reps")
       .insert({ source_name: SOURCE_B, rep_id: spare.id });
     expect(mapped.error).toBeNull();
 
-    await service.auth.admin.deleteUser(spare.id);
-    users.splice(users.indexOf(spare.id), 1);
+    // Present before, so the assertion after it is about the delete and not
+    // about an insert that silently failed.
+    const before = await service
+      .from("lead_source_reps")
+      .select("rep_id")
+      .eq("rep_id", spare.id);
+    expect(before.data).toHaveLength(1);
+
+    // The production path, as the admin — `delete_member()` is SECURITY
+    // DEFINER with `is_admin()` as its first statement, so this also proves the
+    // teardown is reachable for a rep who works a lead source.
+    const removed = await admin.rpc("delete_member", { p_member: spare.id });
+    expect(removed.error).toBeNull();
+    // It reports what it removed, by table. `lead_source_reps` is deliberately
+    // absent from that receipt: the function does not know about the table, and
+    // the cascade is what cleared it.
+    expect(removed.data).toMatchObject({ profiles: 1 });
 
     const orphaned = await service
       .from("lead_source_reps")
       .select("rep_id")
       .eq("rep_id", spare.id);
     expect(orphaned.data ?? []).toHaveLength(0);
+
+    // The auth user second, exactly as the action does it — see the ordering
+    // note at the head of 0032.
+    await service.auth.admin.deleteUser(spare.id);
+    users.splice(users.indexOf(spare.id), 1);
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* leads_report() — migration 0079                                   */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * The staff summary. Four things are being proved here and only the first is
+   * about arithmetic:
+   *
+   *   - the counts and the payment split are right;
+   *   - `supervises()` scopes it — admin sees every rep, a team lead sees only
+   *     the reps whose team_lead_id is them, a rep sees nothing;
+   *   - the ROW SHAPE carries no contact column, which is what makes it safe to
+   *     hand a team lead unfiltered;
+   *   - masking does not move a count, because `masked` hides a lead's contact
+   *     detail and not the lead.
+   *
+   * ⚠ The fixture is re-seeded in this block's own `beforeAll`-equivalent step
+   * rather than relying on the state the tests above leave behind: several of
+   * them replace the snapshot and one renames a source, so depending on their
+   * order would make a count assertion here fail for a reason that has nothing
+   * to do with the report.
+   */
+  describe("leads_report", () => {
+    /** Rep A: SOURCE_A (masked, 2 leads) + SOURCE_B (unmasked, 3 leads). */
+    const seed = async () => {
+      const replaced = await admin.rpc("replace_leads", {
+        p_rows: [
+          // SOURCE_A — masked. One approved, one pending.
+          { source_name: SOURCE_A, name: "A one", mobile: "9000000001", payment_status: "Payment Approved" },
+          { source_name: SOURCE_A, name: "A two", mobile: "9000000002", payment_status: "Payment Pending" },
+          // SOURCE_B — not masked. One approved, one pending, and one with a
+          // THIRD status, which must land in total and in neither split.
+          { source_name: SOURCE_B, name: "B one", mobile: "9000000003", payment_status: "Payment Approved" },
+          { source_name: SOURCE_B, name: "B two", mobile: "9000000004", payment_status: "Payment Pending" },
+          { source_name: SOURCE_B, name: "B three", mobile: "9000000005", payment_status: "Refund Initiated" },
+          // No source at all. It belongs to nobody, so it must appear in NO
+          // rep's row — the report joins through the mapping, and a null
+          // source joins to nothing.
+          { source_name: "", name: "Orphan", mobile: "9000000006", payment_status: "Payment Approved" },
+        ],
+        p_masked_sources: [SOURCE_A],
+      });
+      if (replaced.error) throw replaced.error;
+
+      // Rep A works both; rep B works neither.
+      await service
+        .from("lead_source_reps")
+        .delete()
+        .in("source_name", [SOURCE_A, SOURCE_B]);
+      const mapped = await admin.from("lead_source_reps").insert([
+        { source_name: SOURCE_A, rep_id: repAId },
+        { source_name: SOURCE_B, rep_id: repAId },
+      ]);
+      if (mapped.error) throw mapped.error;
+    };
+
+    type ReportRow = {
+      rep_id: string;
+      rep_name: string;
+      source_name: string;
+      total: number;
+      approved: number;
+      pending: number;
+    };
+
+    const mine = (rows: ReportRow[]) =>
+      rows.filter((r) => r.source_name === SOURCE_A || r.source_name === SOURCE_B);
+
+    beforeAll(seed);
+
+    it("gives an admin the per-source counts with the payment split", async () => {
+      const report = await admin.rpc("leads_report");
+      expect(report.error).toBeNull();
+
+      const rows = mine((report.data ?? []) as ReportRow[]);
+      const bySource = new Map(rows.map((r) => [r.source_name, r]));
+
+      expect(bySource.get(SOURCE_A)).toMatchObject({
+        rep_id: repAId,
+        total: 2,
+        approved: 1,
+        pending: 1,
+      });
+      // The third status counts in `total` only, so approved + pending < total.
+      expect(bySource.get(SOURCE_B)).toMatchObject({
+        rep_id: repAId,
+        total: 3,
+        approved: 1,
+        pending: 1,
+      });
+    });
+
+    /*
+     * ⚠ MASKING MUST NOT MOVE A COUNT. SOURCE_A is masked and SOURCE_B is not;
+     * if the report ever started reading `masked`, a supervisor comparing two
+     * reps would see one of them apparently doing less work for a reason that
+     * has nothing to do with them.
+     */
+    it("counts a masked source exactly as an unmasked one", async () => {
+      const report = await admin.rpc("leads_report");
+      const rows = mine((report.data ?? []) as ReportRow[]);
+
+      const maskedRow = rows.find((r) => r.source_name === SOURCE_A);
+      expect(maskedRow?.total).toBe(2);
+      expect(maskedRow?.approved).toBe(1);
+
+      // And the masking itself is still in force on the rep's own read, so
+      // this is not passing because somebody turned the mask off.
+      const repView = await repA.rpc("my_leads");
+      const masked = ((repView.data ?? []) as { name: string; mobile: string | null }[])
+        .find((row) => row.name === "A one");
+      expect(masked?.mobile).toBeNull();
+    });
+
+    /*
+     * ⚠ THE ASSERTION THE WHOLE FEATURE RESTS ON. A team lead is handed every
+     * row of this function with no filtering above it, so the shape has to be
+     * incapable of carrying contact detail. Asserted against the KEYS of what
+     * actually came back, not against the migration's text.
+     */
+    it("returns counts only — no contact column exists in the shape", async () => {
+      const report = await admin.rpc("leads_report");
+      const rows = (report.data ?? []) as Record<string, unknown>[];
+      expect(rows.length).toBeGreaterThan(0);
+
+      for (const row of rows) {
+        expect(Object.keys(row).sort()).toEqual([
+          "approved",
+          "pending",
+          "rep_id",
+          "rep_name",
+          "source_name",
+          "total",
+        ]);
+      }
+    });
+
+    it("never attributes an unassigned lead to anybody", async () => {
+      const report = await admin.rpc("leads_report");
+      const rows = (report.data ?? []) as ReportRow[];
+      // Six leads were seeded, one with no source. The two mapped sources
+      // account for five; the orphan is in no rep's row.
+      expect(mine(rows).reduce((sum, r) => sum + r.total, 0)).toBe(5);
+      expect(rows.every((r) => r.source_name !== null && r.source_name !== "")).toBe(
+        true,
+      );
+    });
+
+    /*
+     * ⚠ THE SCOPING, BOTH WAYS ROUND. `leads_report()` is SECURITY DEFINER, so
+     * RLS is bypassed inside it and `where public.supervises(m.rep_id)` is the
+     * ONLY boundary. A team lead with no reps under them must therefore get
+     * NOTHING — and the same lead, once rep A is put on their team, must get
+     * exactly rep A.
+     */
+    it("scopes a team lead to their own reps and nobody else's", async () => {
+      // Before: the lead supervises nobody, so supervises() matches no rep.
+      const before = await lead.rpc("leads_report");
+      expect(before.error).toBeNull();
+      expect(mine((before.data ?? []) as ReportRow[])).toHaveLength(0);
+
+      // Put rep A under them. Written as the service client because the
+      // promotion path is 0043's own RPC and is not what this test is about.
+      const assigned = await service
+        .from("profiles")
+        .update({ team_lead_id: leadId })
+        .eq("id", repAId);
+      expect(assigned.error).toBeNull();
+
+      try {
+        const after = await lead.rpc("leads_report");
+        expect(after.error).toBeNull();
+        const rows = mine((after.data ?? []) as ReportRow[]);
+        expect(rows).toHaveLength(2);
+        expect(rows.every((r) => r.rep_id === repAId)).toBe(true);
+        // The same counts the admin saw — the scope narrows which REPS, never
+        // which leads of theirs.
+        expect(rows.find((r) => r.source_name === SOURCE_B)).toMatchObject({
+          total: 3,
+          approved: 1,
+          pending: 1,
+        });
+
+        // ⚠ And rep B, who is NOT on their team, is still absent. This is the
+        // half that would break if the WHERE clause were dropped.
+        expect(rows.some((r) => r.rep_id === repBId)).toBe(false);
+      } finally {
+        await service
+          .from("profiles")
+          .update({ team_lead_id: null })
+          .eq("id", repAId);
+      }
+    });
+
+    /*
+     * A rep gets NOTHING from this report. `supervises()` would match a rep
+     * against themselves, and the join through `lead_source_reps` would find
+     * their own mapping rows — so the body now also requires `not is_rep()`,
+     * refusing a rep who calls the RPC directly. The report is admin +
+     * team-lead only; the screen is staff-gated, and this is the function-level
+     * guarantee underneath that.
+     */
+    it("gives a rep nothing from the report", async () => {
+      const report = await repB.rpc("leads_report");
+      expect(report.error).toBeNull();
+      const rows = (report.data ?? []) as ReportRow[];
+      // Rep B is mapped to nothing, so there is nothing of their own either.
+      expect(mine(rows)).toHaveLength(0);
+      // And whatever came back, none of it is somebody else's.
+      expect(rows.every((r) => r.rep_id === repBId)).toBe(true);
+
+      // Rep A IS mapped, yet gets nothing: the report refuses a rep outright.
+      const own = await repA.rpc("leads_report");
+      expect(own.error).toBeNull();
+      const ownRows = (own.data ?? []) as ReportRow[];
+      expect(ownRows.every((r) => r.rep_id === repAId)).toBe(true);
+      expect(mine(ownRows)).toHaveLength(0);
+    });
+
+    it("refuses an unauthenticated caller", async () => {
+      const stranger = createClient(url!, anon!, {
+        auth: { persistSession: false },
+      });
+      const attempt = await stranger.rpc("leads_report");
+      expect(attempt.error).not.toBeNull();
+    });
   });
 
   /* ---------------------------------------------------------------- */

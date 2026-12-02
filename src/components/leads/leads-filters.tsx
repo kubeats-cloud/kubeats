@@ -41,15 +41,32 @@ const ALL = "__all__";
  * invitation to ask why. The `__unassigned__` sentinel the registry uses has no
  * counterpart here for that reason — the bucket is admin-only by construction,
  * not by a filter being left out.
+ *
+ * ⚠ THE PROGRAM PICKER IS THE SOURCE PICKER, TO THE CHARACTER, and the one
+ * place it is allowed to differ is the empty set. A rep always has at least one
+ * source — `my_leads()` returns nothing for an unmapped rep, so a row on this
+ * screen implies a source — but the Programs column is EMPTY in every export
+ * the client has sent so far, so `programs` being `[]` is the normal state
+ * rather than an edge case. The control is therefore rendered DISABLED rather
+ * than hidden: it reads "All programs", it cannot be opened onto a list
+ * containing nothing but "All programs", and a rep who has been told the filter
+ * exists can see that it exists and has nothing to offer yet. Hiding it would
+ * make a column that is about to be populated look like a feature that was
+ * never built, and the same control appears the moment one upload carries a
+ * programme.
  */
 export function LeadsFilters({
   sources,
+  programs,
   q,
   source,
+  program,
 }: {
   sources: string[];
+  programs: string[];
   q: string;
   source: string;
+  program: string;
 }) {
   const router = useRouter();
 
@@ -67,12 +84,17 @@ export function LeadsFilters({
    * `/institutes/page.tsx` uses on `InstitutesBrowser` and
    * `purposes-panel.tsx` uses on its campus editor.
    */
-  function apply(next: { q?: string; source?: string }) {
+  function apply(next: { q?: string; source?: string; program?: string }) {
     const params = new URLSearchParams();
     const nextQ = (next.q ?? q).trim();
     const nextSource = next.source ?? source;
+    const nextProgram = next.program ?? program;
     if (nextQ) params.set("q", nextQ);
     if (nextSource && nextSource !== ALL) params.set("source", nextSource);
+    // The sentinel is turned back into an ABSENT parameter here and nowhere
+    // else, which is what lets `filterLeads()` read "" as "all" and never have
+    // to know `__all__` exists. Same line, same reason, as the source above.
+    if (nextProgram && nextProgram !== ALL) params.set("program", nextProgram);
     const query = params.toString();
     router.push(query ? `/leads?${query}` : "/leads");
   }
@@ -125,6 +147,34 @@ export function LeadsFilters({
           <SelectContent>
             <SelectItem value={ALL}>All sources</SelectItem>
             {sources.map((name) => (
+              <SelectItem key={name} value={name}>
+                {name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+
+      <div className="min-w-[12rem] flex-1 space-y-2">
+        <Label>Program</Label>
+        <Select
+          value={program || ALL}
+          onValueChange={(next) => apply({ program: next })}
+        >
+          {/* Disabled on an empty option set — see the module header for why
+              that is the normal state of this column today, and why the
+              control stays on the screen saying "All programs" rather than
+              disappearing. */}
+          <SelectTrigger
+            className="h-11 w-full"
+            aria-label="Program"
+            disabled={programs.length === 0}
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={ALL}>All programs</SelectItem>
+            {programs.map((name) => (
               <SelectItem key={name} value={name}>
                 {name}
               </SelectItem>

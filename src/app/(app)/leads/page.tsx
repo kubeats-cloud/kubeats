@@ -1,7 +1,8 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { UsersRoundIcon } from "lucide-react";
+import { PrinterIcon, UsersRoundIcon } from "lucide-react";
 import { PageHeader } from "@/components/page-header";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { TableFrame } from "@/components/ui/table-frame";
 import { EmptyState, ErrorState } from "@/components/states";
@@ -9,7 +10,14 @@ import { LeadsFilters } from "@/components/leads/leads-filters";
 import { getCurrentUser, isStaff } from "@/lib/auth";
 import { auditHref, auditWindow } from "@/lib/audit-pagination";
 import { formatDateTime } from "@/lib/dates";
-import { myLeads } from "@/lib/leads";
+import {
+  filterLeads,
+  leadFilterParams,
+  leadProgramOptions,
+  leadSourceOptions,
+  myLeads,
+  type LeadFilters,
+} from "@/lib/leads";
 
 export const metadata = { title: "Leads" };
 
@@ -17,7 +25,7 @@ export const metadata = { title: "Leads" };
  * How many leads a rep sees at once.
  *
  * Fifteen, against the fifty every other paged list in this app uses. A lead
- * row is seven columns of someone's contact detail read one at a time on a
+ * row is eight columns of someone's contact detail read one at a time on a
  * phone, so a page is a thing to work through rather than to scan — and the
  * client asked for fifteen. `auditWindow()` takes it as its optional third
  * argument; see `audit-pagination.ts` for why that is a parameter rather than a
@@ -27,6 +35,44 @@ const PER_PAGE = 15;
 
 const first = (value: string | string[] | undefined) =>
   typeof value === "string" && value !== "" ? value : undefined;
+
+/**
+ * THE WIDTH OF THESE TWO SCREENS, WHICH IS A BREAKOUT AND HAS TO BE.
+ *
+ * ⚠ THE SHELL CANNOT BE CHANGED FOR THIS. `src/app/(app)/layout.tsx` gives a REP
+ * a phone column at every width (`max-w-2xl`, no `md:` override) and opens up
+ * only for an admin. That is a deliberate rule and this is the one rep screen
+ * that cannot live inside it: eight columns of contact detail need about 1050px
+ * and the column offers 632, so Mobile and Email sat off the right-hand edge of
+ * a scroll box on a desktop monitor with three hundred pixels of white space
+ * either side of it. Widening the shell would widen Dashboard, Institutes, Log
+ * Visit, Pending and Targets with it.
+ *
+ * So the page steps OUT of the column instead: centred on the viewport with
+ * `left-1/2` and `-translate-x-1/2` — `left`'s percentage resolves against the
+ * containing block's CONTENT box, which the shell has already centred, so the
+ * two cancel and this lands on the viewport's own midline — then capped at
+ * `72rem`, the same `max-w-6xl` the admin shell uses, so a leads table and an
+ * admin table are the same width on the same monitor.
+ *
+ * That cap is 1152px, so Pass 3's Program column still fits inside it on a
+ * desktop monitor; the frame scrolls on anything narrower, which is where a
+ * scroll box is the right answer rather than a shell change.
+ *
+ * `max-w-[calc(100vw-4rem)]` is the gutter, and it is what keeps this honest on
+ * a narrow laptop: `100vw` includes the scrollbar while the midline above does
+ * not, so 4rem covers a scrollbar of any ordinary width and still leaves a
+ * visible margin. The page body therefore never scrolls sideways — the frame
+ * inside it still may, which is the correct place for it.
+ *
+ * ALL OF IT IS BEHIND `md:`, so below 48rem not one of these properties is
+ * declared and the screen is exactly the single mobile column it was. That is
+ * also why no `print:` reset is needed: a print viewport is the page box inside
+ * `@page { margin: 14mm }` — 43rem on A4, 44rem on Letter — so `md:` never
+ * matches on paper, and globals.css's `main { max-width: none }` has already
+ * given the printout the whole sheet.
+ */
+const WIDE = "md:relative md:left-1/2 md:w-[72rem] md:max-w-[calc(100vw_-_4rem)] md:-translate-x-1/2";
 
 /**
  * A rep's leads — view only.
@@ -66,6 +112,7 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
   const searchParams = await props.searchParams;
   const q = first(searchParams.q) ?? "";
   const source = first(searchParams.source) ?? "";
+  const program = first(searchParams.program) ?? "";
 
   const result = await myLeads();
 
@@ -80,19 +127,20 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
 
   const { leads } = result;
 
-  // The sources this rep actually has, for the picker. Taken from the rows
-  // rather than from `lead_sources` so the filter can only ever offer something
-  // that would find a row.
-  const sources = [...new Set(leads.map((lead) => lead.sourceName))].sort((a, b) =>
-    a.localeCompare(b),
-  );
+  // What the two pickers may offer, taken from the rows this rep was actually
+  // given rather than from `lead_sources` or a programme catalogue, so a filter
+  // can only ever offer something that would find a row. Derived in `leads.ts`
+  // beside the filter that consumes them — see `leadProgramOptions()` for the
+  // blank rule, which is why an empty Programs column yields no options at all
+  // and the Program control arrives disabled.
+  const sources = leadSourceOptions(leads);
+  const programs = leadProgramOptions(leads);
 
-  const needle = q.trim().toLowerCase();
-  const filtered = leads.filter((lead) => {
-    if (source && lead.sourceName !== source) return false;
-    if (needle && !(lead.name ?? "").toLowerCase().includes(needle)) return false;
-    return true;
-  });
+  // ⚠ The SHARED filter, not a local copy — `/leads/print` applies the same
+  // function to the same set, which is the only thing that makes "filter, then
+  // download" a promise rather than an approximation. See `filterLeads()`.
+  const filters: LeadFilters = { q, source, program };
+  const filtered = filterLeads(leads, filters);
 
   const window = auditWindow(first(searchParams.page), filtered.length, PER_PAGE);
   // `to` is inclusive, the way PostgREST's `.range()` wants it, so slice needs
@@ -105,18 +153,48 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
   // matched nothing.
   const uploadedAt = leads[0]?.uploadedAt ?? null;
 
-  const params: Record<string, string> = {};
-  if (q.trim()) params.q = q.trim();
-  if (source) params.source = source;
+  const params = leadFilterParams(filters);
+  // The printout carries the CURRENT filters and no page: it is unpaginated by
+  // design, because a rep printing their leads wants all of them and a
+  // fifteen-row printout would silently stop at the first page.
+  const printQuery = new URLSearchParams(params).toString();
+  const printHref = printQuery ? `/leads/print?${printQuery}` : "/leads/print";
 
   return (
-    <>
+    <div className={WIDE}>
       <PageHeader
         title="Leads"
         description="Enquiries from the sources assigned to you. View only — nothing here is edited in KUbeats."
+        action={
+          leads.length > 0 ? (
+            /*
+              A PLAIN LINK, not a fetch and not a server route. `/leads/print`
+              is a page that opens the browser's own print dialog, where
+              "Save as PDF" is a destination — so the download needs no PDF
+              library, no Worker CPU and no second read path. The long note in
+              globals.css's `@media print` block carries the full reasoning.
+
+              It is disabled by absence rather than greyed out: with no leads at
+              all there is nothing to print, and the empty state below already
+              explains why.
+            */
+            <Button asChild variant="outline" className="h-10">
+              <Link href={printHref} prefetch={false}>
+                <PrinterIcon className="size-4" aria-hidden />
+                Download PDF
+              </Link>
+            </Button>
+          ) : undefined
+        }
       />
 
-      <LeadsFilters sources={sources} q={q} source={source} />
+      <LeadsFilters
+        sources={sources}
+        programs={programs}
+        q={q}
+        source={source}
+        program={program}
+      />
 
       {leads.length === 0 ? (
         <EmptyState
@@ -158,7 +236,7 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
           {page.length === 0 ? (
             <EmptyState
               title="Nothing matches"
-              description="No lead of yours matches those filters. Clear the search or choose another source."
+              description="No lead of yours matches those filters. Clear the search or choose another source or program."
             />
           ) : (
             <Card>
@@ -175,6 +253,17 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
                         </th>
                         <th scope="col" className="px-4 py-2.5 text-left font-medium">
                           Source
+                        </th>
+                        {/*
+                          Beside Source rather than beside Admission, because
+                          these two are the columns with a picker above them:
+                          a rep narrowing the list reads the filter and the
+                          column it filters without crossing the table. The
+                          contact columns stay last, where the eye expects
+                          them.
+                        */}
+                        <th scope="col" className="px-4 py-2.5 text-left font-medium">
+                          Program
                         </th>
                         <th scope="col" className="px-4 py-2.5 text-left font-medium">
                           Payment
@@ -200,6 +289,7 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
                             {[lead.city, lead.state].filter(Boolean).join(", ") || "—"}
                           </td>
                           <td className="px-4 py-3">{lead.sourceName}</td>
+                          <td className="px-4 py-3">{lead.programs ?? "—"}</td>
                           <td className="px-4 py-3">{lead.paymentStatus ?? "—"}</td>
                           <td className="px-4 py-3">{lead.admissionStatus ?? "—"}</td>
                           {/*
@@ -242,6 +332,6 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
           )}
         </>
       )}
-    </>
+    </div>
   );
 }

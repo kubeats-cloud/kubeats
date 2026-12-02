@@ -4,12 +4,15 @@ import { describe, expect, it } from "vitest";
 import { strToU8, zipSync } from "fflate";
 import {
   LEAD_COLUMNS,
+  LEAD_SHEET_HEADINGS,
   MAX_CELL_LENGTH,
   MAX_UPLOAD_ROWS,
+  findLeadHeader,
   leadRowSchema,
   leadUploadSchema,
   normaliseHeader,
   parseLeadSheet,
+  sheetIsLeadSheet,
   stripLeadingBacktick,
 } from "@/lib/validation/lead";
 import { columnIndex, readSheetGrid, XlsxReadError } from "@/lib/xlsx-read";
@@ -119,11 +122,30 @@ const xmlEscape = (value: string) =>
  * which is how Excel writes a blank and is the one thing a naive reader gets
  * wrong.
  */
-function buildWorkbook(
-  rows: (string | null)[][],
-  options: { sheetPath?: string; level?: 0 | 6 } = {},
+type SheetSpec = {
+  /** The name on the TAB, which is what an error message quotes. */
+  name: string;
+  rows: (string | null)[][];
+  /** The zip entry, relative to xl/. Deliberately free of the tab name. */
+  path: string;
+};
+
+/**
+ * A workbook of one or more sheets.
+ *
+ * ⚠ THE TAB ORDER IS THE ORDER OF THE `<sheet>` ELEMENTS, AND IS INDEPENDENT OF
+ * BOTH THE ZIP ENTRY NAMES AND THE RELATIONSHIP ORDER — which is exactly the
+ * shape of the client's real export and the reason a positional reader failed on
+ * it. So this builder writes the relationships in REVERSE, and lets a caller
+ * pair any tab name with any entry name. A builder that kept all three in step
+ * could not express the bug.
+ *
+ * One shared-string table serves every sheet, as Excel writes it.
+ */
+function workbookOf(
+  sheets: readonly SheetSpec[],
+  options: { level?: 0 | 6 } = {},
 ): Uint8Array {
-  const sheetPath = options.sheetPath ?? "worksheets/sheet1.xml";
   const level = options.level ?? 6;
 
   // Every distinct non-null value becomes a shared string, which is what Excel
@@ -136,46 +158,72 @@ function buildWorkbook(
     return shared.length - 1;
   };
 
-  const sheetRows = rows
-    .map((cells, rowIndex) => {
-      const body = cells
-        .map((value, columnIndex) =>
-          value === null
-            ? ""
-            : `<c r="${columnName(columnIndex)}${rowIndex + 1}" t="s"><v>${indexOf(value)}</v></c>`,
-        )
+  const parts: Record<string, [Uint8Array, { level: 0 | 6 }]> = {};
+
+  const sheetTags = sheets
+    .map((sheet, index) => {
+      const sheetRows = sheet.rows
+        .map((cells, rowIndex) => {
+          const body = cells
+            .map((value, columnIndex) =>
+              value === null
+                ? ""
+                : `<c r="${columnName(columnIndex)}${rowIndex + 1}" t="s"><v>${indexOf(value)}</v></c>`,
+            )
+            .join("");
+          return `<row r="${rowIndex + 1}">${body}</row>`;
+        })
         .join("");
-      return `<row r="${rowIndex + 1}">${body}</row>`;
+
+      parts[`xl/${sheet.path}`] = [
+        strToU8(
+          `<?xml version="1.0"?><worksheet><sheetData>${sheetRows}</sheetData></worksheet>`,
+        ),
+        { level },
+      ];
+
+      return `<sheet name="${xmlEscape(sheet.name)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`;
     })
+    .join("");
+
+  // Reversed, because the order of these has nothing to do with the tab order
+  // and the real file lists them out of step.
+  const relationships = sheets
+    .map(
+      (sheet, index) =>
+        `<Relationship Id="rId${index + 1}" Type="worksheet" Target="${sheet.path}"/>`,
+    )
+    .reverse()
     .join("");
 
   const sst = `<?xml version="1.0"?><sst count="${shared.length}" uniqueCount="${shared.length}">${shared
     .map((value) => `<si><t>${xmlEscape(value)}</t></si>`)
     .join("")}</sst>`;
 
-  const files: Record<string, [Uint8Array, { level: 0 | 6 }]> = {
-    "xl/workbook.xml": [
-      strToU8(
-        `<?xml version="1.0"?><workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>`,
-      ),
-      { level },
-    ],
-    "xl/_rels/workbook.xml.rels": [
-      strToU8(
-        `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="${sheetPath}"/></Relationships>`,
-      ),
-      { level },
-    ],
-    "xl/sharedStrings.xml": [strToU8(sst), { level }],
-    [`xl/${sheetPath}`]: [
-      strToU8(
-        `<?xml version="1.0"?><worksheet><sheetData>${sheetRows}</sheetData></worksheet>`,
-      ),
-      { level },
-    ],
-  };
+  parts["xl/workbook.xml"] = [
+    strToU8(
+      `<?xml version="1.0"?><workbook><sheets>${sheetTags}</sheets></workbook>`,
+    ),
+    { level },
+  ];
+  parts["xl/_rels/workbook.xml.rels"] = [
+    strToU8(`<?xml version="1.0"?><Relationships>${relationships}</Relationships>`),
+    { level },
+  ];
+  parts["xl/sharedStrings.xml"] = [strToU8(sst), { level }];
 
-  return zipSync(files);
+  return zipSync(parts);
+}
+
+/** The one-sheet case, which is every test written before the sheet picker. */
+function buildWorkbook(
+  rows: (string | null)[][],
+  options: { sheetPath?: string; level?: 0 | 6 } = {},
+): Uint8Array {
+  return workbookOf(
+    [{ name: "Sheet1", rows, path: options.sheetPath ?? "worksheets/sheet1.xml" }],
+    { level: options.level },
+  );
 }
 
 const HEADER = [
@@ -191,6 +239,262 @@ const HEADER = [
   "Programs",
   "Admission Status",
 ];
+
+/**
+ * The client's real pivot tab, transcribed from
+ * "Kislay Sir Report 28th Nov edited meeting sumit.xlsx".
+ *
+ * ⚠ NOTE THE SECOND ROW. "Payment Status" is a LEAD COLUMN, and a reader that
+ * took the first row with any recognised heading as a header row would be close
+ * to matching here — "Count of Payment Status" does not normalise to it, but a
+ * pivot built one field differently would. Requiring SOU plus a name or an email
+ * is what keeps this tab from ever being chosen.
+ */
+const PIVOT = [
+  ["Count of Payment Status", "Column Labels"],
+  ["Row Labels", "Payment Approved", "Payment Pending", "Grand Total"],
+  ["COAPR1161", "2", null, "2"],
+  ["COHGS1153", "1", "3", "4"],
+  ["Grand Total", "3", "3", "6"],
+];
+
+/**
+ * A builder fixture as `readSheetGrid()` would hand it on.
+ *
+ * `null` in a fixture means the cell is ABSENT from the FILE, which is what the
+ * workbook builder needs; a grid coming back out of the reader is dense — every
+ * row the same width, every gap an empty string. The predicates take a grid, so
+ * they are fed one of those rather than a fixture.
+ */
+const dense = (rows: readonly (readonly (string | null)[])[]): string[][] =>
+  rows.map((row) => row.map((cell) => cell ?? ""));
+
+/** One data row, eleven wide, as the real export writes one. */
+const DATA_ROW = [
+  "AKIL A",
+  "BALAARUN196@GMAIL.COM",
+  "`+91-7397507941",
+  "TAMIL NADU",
+  "KARUR",
+  "396782",
+  "COHGS1153",
+  "Payment Pending",
+];
+
+/* ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* Which sheet                                                         */
+/* ------------------------------------------------------------------ */
+
+/**
+ * ⚠ THE BLOCKER THIS SUITE EXISTS FOR. The reader read the FIRST sheet. The
+ * client's real Meritto export puts a pivot of payment status first and the four
+ * hundred and eighty leads second, so every real upload read the pivot and was
+ * refused — with a message about unrecognisable headings, on a file that was
+ * perfectly good.
+ *
+ * Every case below is written against the real file's shape, including the part
+ * that looks like a typo and is not: the tab NAMED "Sheet2" is stored as
+ * `worksheets/sheet1.xml`, and the tab named "Sheet1" — the leads — is
+ * `worksheets/sheet2.xml`. Sorting entries, trusting a name, or reading
+ * sheet1.xml each lands on the pivot.
+ */
+describe("choosing the leads sheet", () => {
+  /* The real case, exactly: pivot first, leads second, names inverted. */
+  it("reads the DATA sheet when the pivot is the first tab", () => {
+    const grid = readSheetGrid(
+      workbookOf([
+        { name: "Sheet2", rows: PIVOT, path: "worksheets/sheet1.xml" },
+        { name: "Sheet1", rows: [HEADER, DATA_ROW], path: "worksheets/sheet2.xml" },
+      ]),
+    );
+    expect(grid[0]).toEqual(HEADER);
+    expect(grid[1][0]).toBe("AKIL A");
+    // And emphatically not the pivot, whose first cell is this.
+    expect(grid[0][0]).not.toBe("Count of Payment Status");
+  });
+
+  it("still reads the data sheet when it is the first tab", () => {
+    const grid = readSheetGrid(
+      workbookOf([
+        { name: "Leads", rows: [HEADER, DATA_ROW], path: "worksheets/sheet1.xml" },
+        { name: "Pivot", rows: PIVOT, path: "worksheets/sheet2.xml" },
+      ]),
+    );
+    expect(grid[0]).toEqual(HEADER);
+    expect(grid[1][0]).toBe("AKIL A");
+  });
+
+  /*
+   * A file with only the data sheet is the shape every test written before the
+   * picker uses, and it must keep working — the picker matches it on the first
+   * try, which is the only path that ever existed.
+   */
+  it("reads a single-sheet file exactly as it always did", () => {
+    const grid = readSheetGrid(buildWorkbook([HEADER, DATA_ROW]));
+    expect(grid[0]).toEqual(HEADER);
+    expect(grid[1][0]).toBe("AKIL A");
+  });
+
+  it("skips any number of unrelated tabs to find the leads", () => {
+    const grid = readSheetGrid(
+      workbookOf([
+        { name: "Read me", rows: [["Exported by", "Kislay"]], path: "worksheets/sheet4.xml" },
+        { name: "Sheet2", rows: PIVOT, path: "worksheets/sheet1.xml" },
+        { name: "Chart data", rows: [["Month", "Count"], ["Nov", "480"]], path: "worksheets/sheet3.xml" },
+        { name: "Sheet1", rows: [HEADER, DATA_ROW], path: "worksheets/sheet2.xml" },
+      ]),
+    );
+    expect(grid[0]).toEqual(HEADER);
+    expect(grid[1][0]).toBe("AKIL A");
+  });
+
+  /*
+   * ⚠ NO FALLBACK TO THE FIRST TAB. A workbook of nothing but a pivot has to be
+   * REFUSED: importing a pivot's row labels as people would create hundreds of
+   * rows that look like data and are not, with nothing on screen to say so.
+   */
+  it("refuses a workbook whose only sheet is the pivot, naming what it wanted", () => {
+    expect(() =>
+      readSheetGrid(
+        workbookOf([{ name: "Sheet2", rows: PIVOT, path: "worksheets/sheet1.xml" }]),
+      ),
+    ).toThrow(XlsxReadError);
+
+    let message = "";
+    try {
+      readSheetGrid(
+        workbookOf([{ name: "Sheet2", rows: PIVOT, path: "worksheets/sheet1.xml" }]),
+      );
+    } catch (error) {
+      message = (error as Error).message;
+    }
+
+    // The headings it wanted, taken from the source of truth rather than
+    // restated, and the tab it looked at so an admin can act on the sentence.
+    expect(message).toContain(LEAD_SHEET_HEADINGS);
+    expect(message).toContain("Registered Name");
+    expect(message).toContain("SOU");
+    expect(message).toContain("Sheet2");
+    // Never a stack-shaped string or an entry name.
+    expect(message).not.toContain("sheet1.xml");
+  });
+
+  it("names every tab it looked at when none of several matches", () => {
+    let message = "";
+    try {
+      readSheetGrid(
+        workbookOf([
+          { name: "Summary", rows: PIVOT, path: "worksheets/sheet1.xml" },
+          { name: "Notes", rows: [["Exported by", "Kislay"]], path: "worksheets/sheet2.xml" },
+        ]),
+      );
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain("Summary");
+    expect(message).toContain("Notes");
+  });
+
+  /*
+   * The near-miss, which is why the picker asks for SOU plus a name OR an email
+   * rather than all three. A file like this is CHOSEN, so parseLeadSheet can
+   * name the one column it lacks — far more useful than "we could not find your
+   * leads sheet".
+   */
+  it("chooses a near-miss sheet so the missing column can be named", () => {
+    const header = ["Registered Email", "SOU"];
+    const grid = readSheetGrid(
+      workbookOf([
+        { name: "Sheet2", rows: PIVOT, path: "worksheets/sheet1.xml" },
+        { name: "Sheet1", rows: [header, ["asha@example.com", "Google Ads"]], path: "worksheets/sheet2.xml" },
+      ]),
+    );
+    expect(grid[0]).toEqual(header);
+
+    const parsed = parseLeadSheet(grid);
+    expect(parsed.ok).toBe(false);
+    if (parsed.ok) return;
+    expect(parsed.error).toContain("Registered Name");
+  });
+
+  /* The whole chain on the real file's shape, which is what the browser does. */
+  it("parses a pivot-first workbook end to end", () => {
+    const result = parseLeadSheet(
+      readSheetGrid(
+        workbookOf([
+          { name: "Sheet2", rows: PIVOT, path: "worksheets/sheet1.xml" },
+          {
+            name: "Sheet1",
+            rows: [HEADER, DATA_ROW, ["TANVI SONI", "KOMALSONI6138@GMAIL.COM", "`+91-7046518827", "GUJARAT", "AHMEDABAD", "396679", "COHGS1153", "Payment Approved", "UID202704848"]],
+            path: "worksheets/sheet2.xml",
+          },
+        ]),
+      ),
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.rows).toHaveLength(2);
+    expect(result.rows[0].name).toBe("AKIL A");
+    expect(result.rows[0].mobile).toBe("+91-7397507941");
+    expect(result.rows[0].source_name).toBe("COHGS1153");
+    expect(result.rows[1].candidate_id).toBe("UID202704848");
+    expect(result.sources).toEqual(["COHGS1153"]);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+
+/**
+ * The two predicates the picker is built on, tested directly: one decides
+ * WHETHER a sheet is the leads sheet, the other WHICH row its header is, and
+ * they must agree.
+ */
+describe("sheetIsLeadSheet and findLeadHeader", () => {
+  it("wants SOU and a name or an email, and nothing less", () => {
+    expect(sheetIsLeadSheet([HEADER])).toBe(true);
+    expect(sheetIsLeadSheet([["Registered Name", "SOU"]])).toBe(true);
+    expect(sheetIsLeadSheet([["Registered Email", "SOU"]])).toBe(true);
+    // No SOU: not the leads sheet, however much else it carries.
+    expect(sheetIsLeadSheet([["Registered Name", "Registered Email", "City"]])).toBe(
+      false,
+    );
+    // SOU alone could be a pivot's row label.
+    expect(sheetIsLeadSheet([["SOU", "Grand Total"]])).toBe(false);
+    expect(sheetIsLeadSheet(dense(PIVOT))).toBe(false);
+    expect(sheetIsLeadSheet([])).toBe(false);
+  });
+
+  /*
+   * ⚠ A COMPLETE HEADER ROW BEATS AN EARLIER PARTIAL ONE. The scan used to stop
+   * at the first row with ANY recognised heading, so a title line reading
+   * "Payment Status" was taken as the header and the real one below it was read
+   * as data — every column mapped wrongly, every row plausible.
+   */
+  it("prefers the row that carries the identifying columns to an earlier one", () => {
+    const grid = [["Payment Status"], [], HEADER, DATA_ROW];
+    expect(findLeadHeader(grid)?.index).toBe(2);
+    expect(sheetIsLeadSheet(grid)).toBe(true);
+
+    const parsed = parseLeadSheet(grid);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.rows).toHaveLength(1);
+    expect(parsed.rows[0].name).toBe("AKIL A");
+  });
+
+  /* And the lenient match is still returned, so the error can name a column. */
+  it("falls back to a partial header so the missing column can be named", () => {
+    const found = findLeadHeader([["Registered Name", "City"]]);
+    expect(found?.index).toBe(0);
+    expect(sheetIsLeadSheet([["Registered Name", "City"]])).toBe(false);
+  });
+
+  it("finds nothing in a sheet whose headings mean nothing", () => {
+    expect(findLeadHeader([["Column A", "Column B"]])).toBeNull();
+  });
+});
 
 /* ------------------------------------------------------------------ */
 

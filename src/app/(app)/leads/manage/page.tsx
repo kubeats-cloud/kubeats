@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ArrowLeftIcon } from "lucide-react";
+import { ArrowLeftIcon, ChartColumnIcon } from "lucide-react";
 import { PageHeader } from "@/components/page-header";
 import { SectionTitle } from "@/components/section-title";
 import { Button } from "@/components/ui/button";
@@ -68,12 +68,27 @@ export default async function ManageLeadsPage() {
         title="Manage leads"
         description="Upload the Meritto export and decide which reps work which source. Each upload replaces the whole list; the mapping is kept."
         action={
-          <Button asChild variant="outline" className="h-10">
-            <Link href="/settings">
-              <ArrowLeftIcon className="size-4" aria-hidden />
-              Settings
-            </Link>
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            {/*
+              HOW AN ADMIN REACHES THE REPORT. There is no admin nav item for
+              it: ADMIN_NAV is at its eight-tab ceiling (nav.ts), and a report
+              read occasionally does not displace a daily tab. A team lead gets
+              it as a tab instead, because for them it is the whole feature —
+              they have no upload screen to hang it off.
+            */}
+            <Button asChild variant="outline" className="h-10">
+              <Link href="/leads/report">
+                <ChartColumnIcon className="size-4" aria-hidden />
+                View report
+              </Link>
+            </Button>
+            <Button asChild variant="outline" className="h-10">
+              <Link href="/settings">
+                <ArrowLeftIcon className="size-4" aria-hidden />
+                Settings
+              </Link>
+            </Button>
+          </div>
         }
       />
 

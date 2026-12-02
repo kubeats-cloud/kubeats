@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import {
   Building2Icon,
   ClipboardCheckIcon,
+  ClipboardListIcon,
   ClockIcon,
   ChartColumnIcon,
   DatabaseIcon,
@@ -37,6 +38,11 @@ const ICONS: Record<NavIconName, LucideIcon> = {
   // Leads: people, because that is what a lead is. The rounded variant keeps
   // it apart from the admin Team tab, which already owns UsersIcon.
   leads: UsersRoundIcon,
+  // The leads SUMMARY, which is a different screen from the leads list and
+  // deliberately looks like one: counts in a table, not people. A team lead
+  // gets this tab where a rep gets `leads`, and the two must not be mistaken
+  // for each other at 20px.
+  "leads-report": ClipboardListIcon,
   settings: SettingsIcon,
   // The admin workspace. Each one names what the screen is for rather than
   // decorating it: a checked clipboard for reading the team's work, a paper

@@ -93,6 +93,82 @@ const CLIENT_HEADINGS: Record<LeadField, string> = {
 };
 
 /**
+ * The headings that IDENTIFY the leads sheet among a workbook's several tabs.
+ *
+ * ⚠ A DIFFERENT QUESTION FROM `REQUIRED_COLUMNS` ABOVE, and conflating the two
+ * is the mistake to avoid. `REQUIRED_COLUMNS` answers "can this sheet be
+ * imported?", and its answer is a message naming a missing column. This answers
+ * "is this the sheet?" — asked of every tab in the file, where a wrong answer
+ * means reading somebody's pivot table as though it were four hundred and eighty
+ * people.
+ *
+ * THE CLIENT'S REAL EXPORT IS THE WORKED EXAMPLE. It has two tabs and the data
+ * is the SECOND one: their report writer builds a pivot of payment status in
+ * front of it, so the workbook's own tab order is ["Sheet2", "Sheet1"] with the
+ * leads under the name "Sheet1". Reading the FIRST sheet therefore reads the
+ * pivot — whose header row is "Count of Payment Status" — and refuses a file
+ * that is perfectly good. So the sheet is chosen by what its headings SAY.
+ *
+ * SOU PLUS A NAME OR AN EMAIL, and each half of that is deliberate:
+ *
+ *   - SOU is non-negotiable. It is the whole basis of who sees a lead, and it is
+ *     also the heading a pivot is least likely to carry verbatim — a pivot of
+ *     lead counts labels its own column "Row Labels" or "Count of ...".
+ *   - Name OR email rather than both, so a NEAR-MISS file is still CHOSEN and
+ *     then refused by `REQUIRED_COLUMNS` with a message naming the column it
+ *     lacks. An export carrying SOU and Registered Email but no Registered Name
+ *     deserves "that file is missing the Registered Name column", not "we could
+ *     not find your leads sheet".
+ */
+function identifiesLeadSheet(columns: ReadonlyMap<number, LeadField>): boolean {
+  const present = new Set(columns.values());
+  return (
+    present.has("source_name") && (present.has("name") || present.has("email"))
+  );
+}
+
+/**
+ * What the error below names as the headings to look for.
+ *
+ * Built from `CLIENT_HEADINGS` rather than written out, so a heading renamed in
+ * one place cannot leave the sentence telling an admin to look for a column that
+ * no longer exists.
+ */
+export const LEAD_SHEET_HEADINGS = `${CLIENT_HEADINGS.name}, ${CLIENT_HEADINGS.email} and ${CLIENT_HEADINGS.source_name}`;
+
+/** How many tab names the message below lists before giving up on being exact. */
+const MAX_NAMED_SHEETS = 6;
+
+/**
+ * The message for a workbook with no leads sheet anywhere in it.
+ *
+ * ⚠ NAMING THE TABS IT LOOKED AT IS THE POINT, not decoration. The admin is
+ * holding a file they exported a minute ago; "we could not find your leads
+ * sheet" and nothing more is indistinguishable from a broken upload button.
+ * Told which tabs were examined and which headings were wanted, they can see in
+ * one read whether they exported the wrong report or whether the data tab is
+ * simply not in the file.
+ *
+ * NEVER SILENTLY READING THE WRONG SHEET is the rule this message serves. The
+ * alternative — falling back to the first tab when nothing matches — would
+ * import a pivot's row labels as people: four hundred and eighty rows that look
+ * plausible and are not.
+ */
+export function noLeadSheetMessage(sheetNames: readonly string[]): string {
+  const listed = sheetNames
+    .slice(0, MAX_NAMED_SHEETS)
+    .map((name) => `“${name}”`);
+  if (sheetNames.length > MAX_NAMED_SHEETS) listed.push("and others");
+
+  return (
+    "Couldn't find the leads sheet in that file — no sheet in it has the " +
+    `expected column headings. The leads sheet needs ${LEAD_SHEET_HEADINGS} on ` +
+    "one row." +
+    (listed.length > 0 ? ` Sheets looked at: ${listed.join(", ")}.` : "")
+  );
+}
+
+/**
  * The space-like and invisible characters a web-exported header carries.
  *
  * ⚠ WRITTEN AS ESCAPES, NOT AS LITERALS, for the reason `src/lib/xlsx.ts`
@@ -270,9 +346,83 @@ export type SheetParse =
   | { ok: true; rows: LeadRow[]; sources: string[]; skipped: number }
   | { ok: false; error: string };
 
+/** How far down a sheet a header row is looked for before giving up. */
+const HEADER_SCAN_ROWS = 20;
+
+/** The recognised headings in ONE row, by the column index each sits at. */
+function headerColumnsIn(row: readonly string[]): Map<number, LeadField> {
+  const found = new Map<number, LeadField>();
+  row.forEach((raw, column) => {
+    const field = (LEAD_COLUMNS as Record<string, LeadField>)[
+      normaliseHeader(raw)
+    ];
+    // First wins: a file with the same heading twice (a merged cell leaves a
+    // copy behind) must not have the second, usually empty, column override
+    // the first.
+    if (field && ![...found.values()].includes(field)) found.set(column, field);
+  });
+  return found;
+}
+
+/**
+ * The header row of a sheet, or null if it has none.
+ *
+ * ⚠ A ROW CARRYING THE IDENTIFYING COLUMNS WINS OVER AN EARLIER ONE THAT MERELY
+ * HAS SOMETHING RECOGNISABLE, which is the one behavioural change here and it
+ * closes a real shadowing hole. The scan used to stop at the first row with ANY
+ * recognised heading, so a sheet whose title line happened to read "State" — or
+ * a pivot whose row labels read "Payment Status" — had that line taken as its
+ * header and the real one below it read as data. Preferring the complete row
+ * costs one extra pass over at most twenty rows and makes this same function
+ * usable for CHOOSING a sheet, which `sheetIsLeadSheet()` below does.
+ *
+ * The lenient match is still RETURNED when no strict one exists, and that is
+ * what keeps the error messages precise: a file whose header has Registered
+ * Name but no SOU is found here and refused by `REQUIRED_COLUMNS` naming SOU,
+ * rather than being reported as unrecognisable.
+ *
+ * Only the first twenty rows are searched. Past that, a file has no header and
+ * saying so is better than finding a coincidence.
+ */
+export function findLeadHeader(
+  grid: readonly (readonly string[])[],
+): { index: number; columns: Map<number, LeadField> } | null {
+  const limit = Math.min(grid.length, HEADER_SCAN_ROWS);
+  let lenient: { index: number; columns: Map<number, LeadField> } | null = null;
+
+  for (let index = 0; index < limit; index += 1) {
+    const columns = headerColumnsIn(grid[index] ?? []);
+    if (columns.size === 0) continue;
+    if (identifiesLeadSheet(columns)) return { index, columns };
+    if (!lenient) lenient = { index, columns };
+  }
+
+  return lenient;
+}
+
+/**
+ * Is this sheet the leads sheet? Asked of every tab in a workbook by
+ * `readSheetGrid()` (src/lib/xlsx-read.ts), which owns WHICH parts a file has
+ * and in what order and leaves the vocabulary question here, where the
+ * vocabulary lives.
+ *
+ * Equivalent to "did `findLeadHeader()` find a STRICT match?" — that function
+ * returns one whenever the window holds one, so the two cannot disagree about
+ * which row is the header. A sheet chosen on one rule and then parsed on another
+ * is how a reader ends up importing the row below the one it matched.
+ */
+export function sheetIsLeadSheet(grid: readonly (readonly string[])[]): boolean {
+  const header = findLeadHeader(grid);
+  return header !== null && identifiesLeadSheet(header.columns);
+}
+
 /**
  * Turns the grid `readSheetGrid()` returns into rows this module's schema
  * accepts.
+ *
+ * THE SHEET WAS ALREADY CHOSEN by `readSheetGrid()`, using `sheetIsLeadSheet()`
+ * above — so this function is never handed a pivot tab, and the header it finds
+ * here is the same row that choice was made on.
  *
  * ⚠ THE HEADER IS FOUND, NOT ASSUMED TO BE ROW 1. Exports routinely carry a
  * title line, a filter summary or a blank row above the real header, and a
@@ -289,35 +439,17 @@ export type SheetParse =
  * rather than wondering why 489 rows became 480.
  */
 export function parseLeadSheet(grid: readonly (readonly string[])[]): SheetParse {
-  const headerLimit = Math.min(grid.length, 20);
-  let headerIndex = -1;
-  let columns: Map<number, LeadField> = new Map();
+  const header = findLeadHeader(grid);
 
-  for (let index = 0; index < headerLimit; index += 1) {
-    const found = new Map<number, LeadField>();
-    grid[index].forEach((raw, column) => {
-      const field = (LEAD_COLUMNS as Record<string, LeadField>)[
-        normaliseHeader(raw)
-      ];
-      // First wins: a file with the same heading twice (a merged cell leaves a
-      // copy behind) must not have the second, usually empty, column override
-      // the first.
-      if (field && ![...found.values()].includes(field)) found.set(column, field);
-    });
-    if (found.size > 0) {
-      headerIndex = index;
-      columns = found;
-      break;
-    }
-  }
-
-  if (headerIndex === -1) {
+  if (!header) {
     return {
       ok: false,
       error:
-        "That file's column headings could not be recognised. The first sheet needs a header row with Registered Name and SOU on it.",
+        "That file's column headings could not be recognised. The leads sheet needs a header row with Registered Name and SOU on it.",
     };
   }
+
+  const { index: headerIndex, columns } = header;
 
   const present = new Set(columns.values());
   const missing = REQUIRED_COLUMNS.filter((field) => !present.has(field));

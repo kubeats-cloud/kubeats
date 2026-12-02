@@ -322,4 +322,111 @@
   body {
     @apply bg-background text-foreground;
   }
+  /*
+   * The screen half of the print pair. `.print-only` content is for paper —
+   * a page title, a "generated on" line, the figures a screen shows in a
+   * card and paper wants in the header — and must not appear on screen; the
+   * `@media print` block at the foot of this file reveals it. Declared here so
+   * that half of the rule is never silently absent.
+   */
+  .print-only {
+    display: none;
+  }
+}
+
+/*
+ * PRINT, AND SAVE-AS-PDF, WHICH ARE THE SAME THING TO A BROWSER.
+ *
+ * WHY THERE IS NO PDF LIBRARY. The rep's leads download and the staff report
+ * are both "put this on paper", and a browser already does that — including
+ * "Save as PDF" in its own print dialog, on every platform the client uses.
+ * The alternatives were a headless browser (impossible on Cloudflare Workers,
+ * and CLAUDE.md's portability rule forbids a platform rendering binding in
+ * application code) or a client-side PDF generator (a dependency, and this pass
+ * adds none). So the deliverable is a print-shaped PAGE, and this block is what
+ * makes the page print like a document instead of like a screenshot of an app.
+ *
+ * ⚠ GLOBAL RATHER THAN SCOPED TO THE TWO PRINT ROUTES, deliberately. The nav
+ * rules below hide the top bar and the thumb bar, and nobody printing ANY
+ * screen in this app wants either of them on the paper — so scoping this to
+ * `/leads/print` would mean every other screen keeps printing a navigation bar
+ * for no reason, and the next print surface would have to remember to opt in.
+ * It is addressed by role and aria-label rather than by class, so it keeps
+ * working if either component is restyled.
+ *
+ * The `.no-print` / `.print-only` pair is for the controls a print page carries
+ * for its own sake: the "Print" button, the "back to the list" link, the hint
+ * explaining that Save-as-PDF lives in the print dialog.
+ */
+@media print {
+  /* The shell. A fixed bottom bar would otherwise print on page one, over the
+     content, and the top bar would repeat nothing useful. */
+  nav[aria-label="Primary"],
+  header[data-app-bar],
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: revert !important;
+  }
+
+  /* Ink. The app's light-slate ground becomes a grey wash on paper, and the
+     card borders become lines around nothing once the page is white. */
+  html,
+  body {
+    background: #fff !important;
+    color: #000 !important;
+  }
+
+  /* The app shell caps width and reserves room for the bottom bar; neither
+     applies to paper. `max-width: none` is what stops a printout being a
+     narrow column up one side of an A4 sheet. */
+  main {
+    max-width: none !important;
+    padding: 0 !important;
+  }
+
+  /*
+   * ⚠ THE TABLE FRAME HAS TO BE UNDONE, and this is the rule the print pages
+   * genuinely cannot do without. `.table-frame` is a bounded scroll box —
+   * `max-height: min(70vh, …)` with `overflow: auto` — which is right on a
+   * screen and catastrophic on paper: a printer has no scrollbar, so everything
+   * past the first screenful is simply CUT OFF. A rep printing 180 leads would
+   * get about 20 and no indication the rest existed.
+   */
+  .table-frame {
+    max-height: none !important;
+    overflow: visible !important;
+    border: 0 !important;
+  }
+
+  /* A sticky header sticks to a scrollport that no longer exists; on paper it
+     lands mid-table. `thead { display: table-header-group }` is the print
+     equivalent and repeats the header on every sheet, which is what a long
+     table needs. */
+  .table-frame thead th {
+    position: static !important;
+  }
+  thead {
+    display: table-header-group;
+  }
+  tr,
+  img {
+    break-inside: avoid;
+  }
+
+  /* Each rep's block on the staff report stays whole where it can. */
+  [data-print-block] {
+    break-inside: avoid;
+  }
+
+  a[href] {
+    text-decoration: none;
+    color: inherit;
+  }
+
+  @page {
+    margin: 14mm;
+  }
 }

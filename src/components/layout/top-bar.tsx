@@ -65,7 +65,17 @@ export function TopBar({
   showBell: boolean;
 }) {
   return (
-    <header className="border-border bg-card sticky top-0 z-30 border-b">
+    <header
+      /*
+        `data-app-bar` is addressed by the `@media print` block in globals.css,
+        which hides the shell so a printed page reads as a document rather than
+        as a screenshot of an app. An attribute rather than a class because a
+        class here would read as styling and be the first thing a restyle
+        removed.
+      */
+      data-app-bar
+      className="border-border bg-card sticky top-0 z-30 border-b"
+    >
       <div className="mx-auto flex h-14 w-full max-w-2xl items-center gap-3 px-4 md:h-16 md:max-w-6xl md:gap-6 md:px-6">
         {/* Brand ---------------------------------------------------------- */}
         <div className="flex min-w-0 items-center gap-2.5">

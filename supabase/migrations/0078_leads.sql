@@ -446,7 +446,7 @@ begin
   --     rolls this back and leaves the PREVIOUS snapshot standing rather than
   --     an empty table - the one behaviour that matters if an upload breaks
   --     halfway.
-  delete from public.leads;
+  delete from public.leads where true;
 
   /*
    * 5d. Insert the replacement.

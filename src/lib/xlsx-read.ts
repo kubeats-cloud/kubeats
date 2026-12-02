@@ -1,4 +1,5 @@
 import { strFromU8, unzipSync } from "fflate";
+import { noLeadSheetMessage, sheetIsLeadSheet } from "@/lib/validation/lead";
 
 /**
  * A minimal .xlsx READER — enough to get a flat sheet of cells out of somebody
@@ -32,12 +33,23 @@ import { strFromU8, unzipSync } from "fflate";
  * zero dependencies of its own, and handles both deflated entries (what Excel
  * and Meritto write) and stored ones (what xlsx.ts writes).
  *
+ * WHICH SHEET IT READS, WHICH IS THE ONE THING THIS MODULE IS OPINIONATED
+ * ABOUT. It reads the LEADS sheet, found by its headings, and it is the leads
+ * import's reader — the note above says so. That is not a layering slip: the
+ * client's real Meritto export carries a PIVOT tab in front of the data, so
+ * choosing the sheet is part of reading the file and cannot be left to a caller
+ * who has only been handed a grid. The division of labour is
+ * `src/lib/validation/lead.ts` owns "is this the leads sheet?", because it owns
+ * the column vocabulary; this module owns "which worksheet parts are in this
+ * file, and in what order". A second importer would turn `sheetIsLeadSheet`
+ * into a parameter. There is one, so it is not.
+ *
  * WHAT THIS DELIBERATELY DOES NOT DO: formulas (the cached value is returned,
  * the formula ignored), date serials (a date cell comes back as the raw
  * number — the leads import has no date column, and guessing at the 1900/1904
  * epoch and the cell format to avoid it is exactly the complexity a real
- * library is for), number formats, styles, more than one sheet, or writing.
- * Every one of those is a reason to reach for a real library instead.
+ * library is for), number formats, styles, or writing. Every one of those is a
+ * reason to reach for a real library instead.
  *
  * EVERY CELL COMES BACK AS A STRING. The caller is importing a spreadsheet of
  * names, emails and phone numbers; a value's TYPE in the source file is not
@@ -46,8 +58,16 @@ import { strFromU8, unzipSync } from "fflate";
  * meaning.
  */
 
-/** Only the four entries a flat first sheet needs. Everything else is skipped. */
-const WANTED = /^xl\/(workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|worksheets\/.+\.xml)$/;
+/**
+ * Only the entries a flat sheet needs. Everything else is skipped — and a
+ * workbook with a pivot table in it has a great deal of everything else: a
+ * pivot cache, its records, a theme, styles and a rels file per worksheet.
+ *
+ * `worksheets/[^/]+\.xml` rather than `worksheets/.+\.xml` so a worksheet's own
+ * `_rels` directory is not inflated for nothing. It is what points a pivot tab
+ * at its cache, and this reader has no use for it.
+ */
+const WANTED = /^xl\/(workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|worksheets\/[^/]+\.xml)$/;
 
 export class XlsxReadError extends Error {
   constructor(message: string) {
@@ -145,49 +165,76 @@ function readSharedStrings(xml: string | undefined): string[] {
 }
 
 /**
- * Which worksheet part holds the first sheet.
+ * Every worksheet in the file, in the order the workbook lists its TABS, each
+ * with the name a person sees on it.
  *
- * Followed through the relationships rather than assumed to be
- * `worksheets/sheet1.xml`. That assumption holds for a file Excel has just
- * written and breaks on one that has had sheets added and deleted — the first
- * sheet in the workbook can be `sheet3.xml`, and a file edited enough times can
- * have no `sheet1.xml` at all. Meritto's exporter is a third party; its output
- * is not ours to make assumptions about.
+ * ⚠ NEITHER THE ORDER NOR THE NAMES MAY BE TAKEN FROM THE ZIP ENTRIES, and the
+ * client's real export is the worked example of why. Its two tabs are, in order,
+ * a pivot named "Sheet2" and the leads named "Sheet1" — and the pivot is stored
+ * as `worksheets/sheet1.xml` while the leads are `worksheets/sheet2.xml`.
+ * Sorting the entries, reading `sheet1.xml`, or trusting a tab's NAME to tell
+ * you anything would each land on the pivot. Only the workbook's own `<sheet>`
+ * list, resolved through the relationships, says which part is which tab.
  *
- * Falls back to the lowest-numbered worksheet when the rels cannot be followed,
- * because an unreadable relationship is not a reason to refuse a file whose
- * data is right there.
+ * The rels are read into a map and every `<sheet>` resolved through it, rather
+ * than the whole file being re-scanned per sheet as the single-sheet version of
+ * this did: the order of the `<Relationship>` elements has nothing to do with
+ * the order of the tabs, and in this very file `rId1` is listed second.
+ *
+ * ANY WORKSHEET THE RELS CANNOT ACCOUNT FOR IS APPENDED, SORTED, rather than
+ * dropped. An unreadable relationship is not a reason to refuse a file whose
+ * data is right there — the same stance the single-sheet version took, and the
+ * reason this returns a list to try rather than one path to trust.
  */
-function firstSheetPath(files: Record<string, Uint8Array>): string {
-  const names = Object.keys(files)
-    .filter((name) => name.startsWith("xl/worksheets/"))
+function worksheetsOf(
+  files: Record<string, Uint8Array>,
+): { name: string; path: string }[] {
+  const parts = Object.keys(files)
+    .filter((name) => /^xl\/worksheets\/[^/]+\.xml$/.test(name))
     .sort();
-  if (names.length === 0) {
+  if (parts.length === 0) {
     throw new XlsxReadError("That file has no worksheets in it.");
   }
 
   const workbook = files["xl/workbook.xml"];
   const rels = files["xl/_rels/workbook.xml.rels"];
-  if (!workbook || !rels) return names[0];
+  const ordered: { name: string; path: string }[] = [];
+  const seen = new Set<string>();
 
-  const sheet = /<sheet\s[^>]*?>/.exec(strFromU8(workbook));
-  const relationId = sheet ? attribute(sheet[0], "r:id") : undefined;
-  if (!relationId) return names[0];
+  if (workbook && rels) {
+    const targets = new Map<string, string>();
+    for (const relationship of strFromU8(rels).match(/<Relationship\s[^>]*?\/?>/g) ??
+      []) {
+      const id = attribute(relationship, "Id");
+      const target = attribute(relationship, "Target");
+      if (!id || !target) continue;
+      // Targets are relative to xl/ and may be written "/xl/worksheets/sheet1.xml".
+      targets.set(
+        id,
+        target.startsWith("/")
+          ? target.replace(/^\//, "")
+          : `xl/${target.replace(/^\.\//, "")}`,
+      );
+    }
 
-  const relsXml = strFromU8(rels);
-  for (const relationship of relsXml.match(/<Relationship\s[^>]*?\/?>/g) ?? []) {
-    if (attribute(relationship, "Id") !== relationId) continue;
-    const target = attribute(relationship, "Target");
-    if (!target) break;
-    // Targets are relative to xl/ and may be written "/xl/worksheets/sheet1.xml".
-    const normalised = target.startsWith("/")
-      ? target.replace(/^\//, "")
-      : `xl/${target.replace(/^\.\//, "")}`;
-    if (files[normalised]) return normalised;
-    break;
+    for (const sheet of strFromU8(workbook).match(/<sheet\s[^>]*?\/?>/g) ?? []) {
+      const relationId = attribute(sheet, "r:id");
+      const path = relationId ? targets.get(relationId) : undefined;
+      // A `<sheet>` can point at a chartsheet or a dialogsheet, neither of
+      // which is under worksheets/ and neither of which was unzipped.
+      if (!path || !files[path] || seen.has(path)) continue;
+      seen.add(path);
+      ordered.push({ name: attribute(sheet, "name") ?? path, path });
+    }
   }
 
-  return names[0];
+  for (const path of parts) {
+    if (seen.has(path)) continue;
+    seen.add(path);
+    ordered.push({ name: path.replace("xl/worksheets/", ""), path });
+  }
+
+  return ordered;
 }
 
 /** One cell's text, by type. */
@@ -222,7 +269,7 @@ function cellText(cell: string, shared: string[]): string {
 }
 
 /**
- * Every cell of the workbook's first sheet, as a rectangular grid of strings.
+ * Every cell of ONE worksheet, as a rectangular grid of strings.
  *
  * ⚠ ROWS AND CELLS ARE BOTH SPARSE IN THE FILE, and that is the one thing a
  * naive reader gets wrong. Excel omits an empty cell entirely rather than
@@ -233,34 +280,14 @@ function cellText(cell: string, shared: string[]): string {
  * among its siblings. Whole rows are skipped too, which is why the grid is
  * built from a map keyed on the row's own `r`.
  *
+ * The client's real export proves this is not theoretical: its data rows stop
+ * at whatever the last filled column is, so a row for a lead with no candidate
+ * id is eight cells long in a file whose header is eleven.
+ *
  * Short rows are padded to the widest row, so every returned row has the same
  * length and a caller can index by column without checking.
  */
-export function readSheetGrid(bytes: Uint8Array): string[][] {
-  let files: Record<string, Uint8Array>;
-  try {
-    files = unzipSync(bytes, { filter: (file) => WANTED.test(file.name) });
-  } catch {
-    // fflate throws on anything that is not a zip — a .xls, a .csv renamed, a
-    // truncated download. All of them are "this is not a spreadsheet we can
-    // read", which is what the admin needs to be told.
-    throw new XlsxReadError(
-      "That file could not be opened as a .xlsx spreadsheet. Export it again from Meritto as Excel.",
-    );
-  }
-
-  const sheetBytes = files[firstSheetPath(files)];
-  if (!sheetBytes) {
-    throw new XlsxReadError("That file has no worksheets in it.");
-  }
-
-  const shared = readSharedStrings(
-    files["xl/sharedStrings.xml"]
-      ? strFromU8(files["xl/sharedStrings.xml"])
-      : undefined,
-  );
-  const sheetXml = strFromU8(sheetBytes);
-
+function gridFrom(sheetXml: string, shared: string[]): string[][] {
   const rows = new Map<number, string[]>();
   let width = 0;
   let fallbackRow = 0;
@@ -303,4 +330,67 @@ export function readSheetGrid(bytes: Uint8Array): string[][] {
     grid.push(cells);
   }
   return grid;
+}
+
+/**
+ * The workbook's LEADS sheet, as a rectangular grid of strings.
+ *
+ * ⚠ CHOSEN BY ITS HEADINGS, NEVER BY ITS POSITION, and that is the fix this
+ * function exists in its current shape for. It used to read the first sheet. The
+ * client's real Meritto export puts a pivot of payment status FIRST and the four
+ * hundred and eighty leads SECOND — tab order ["Sheet2", "Sheet1"] — so every
+ * real upload read a pivot table whose header row says "Count of Payment Status"
+ * and was refused with a message about unrecognisable headings. The file was
+ * fine. The reader was looking at the wrong tab.
+ *
+ * So every tab is tried, in the workbook's own order, and the FIRST whose
+ * headings identify it as the leads sheet wins. `sheetIsLeadSheet()` in
+ * `validation/lead.ts` is that test; see its note for why SOU plus a name or an
+ * email is the subset it asks for.
+ *
+ * ⚠ AND IF NONE MATCHES IT THROWS, rather than falling back to the first tab.
+ * A fallback is the tempting half-measure and it is the worst outcome available:
+ * a pivot's row labels imported as people, hundreds of rows that look like data
+ * and are not, with nothing on screen to say so. `noLeadSheetMessage()` names
+ * the tabs it looked at and the headings it wanted, which is what an admin
+ * holding a freshly exported file needs in order to act.
+ *
+ * A one-tab file is unaffected: its data sheet matches on the first try, which
+ * is the only path that ever existed before this.
+ *
+ * Every tab AHEAD of the leads sheet is parsed in full to be rejected, which is
+ * one wasted pass over a pivot — a few dozen rows in the real file. Probing
+ * only the header row would save it and would mean two ways of reading a sheet,
+ * one of them exercised by nothing.
+ */
+export function readSheetGrid(bytes: Uint8Array): string[][] {
+  let files: Record<string, Uint8Array>;
+  try {
+    files = unzipSync(bytes, { filter: (file) => WANTED.test(file.name) });
+  } catch {
+    // fflate throws on anything that is not a zip — a .xls, a .csv renamed, a
+    // truncated download. All of them are "this is not a spreadsheet we can
+    // read", which is what the admin needs to be told.
+    throw new XlsxReadError(
+      "That file could not be opened as a .xlsx spreadsheet. Export it again from Meritto as Excel.",
+    );
+  }
+
+  // One shared-string table serves the whole workbook, so it is read once and
+  // handed to every sheet rather than re-parsed per tab.
+  const shared = readSharedStrings(
+    files["xl/sharedStrings.xml"]
+      ? strFromU8(files["xl/sharedStrings.xml"])
+      : undefined,
+  );
+
+  const looked: string[] = [];
+
+  for (const sheet of worksheetsOf(files)) {
+    looked.push(sheet.name);
+    const grid = gridFrom(strFromU8(files[sheet.path]), shared);
+    if (sheetIsLeadSheet(grid)) return grid;
+  }
+
+  throw new XlsxReadError(noLeadSheetMessage(looked));
 }

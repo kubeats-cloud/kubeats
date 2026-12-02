@@ -121,7 +121,11 @@ describe("navItemsFor", () => {
     expect(ADMIN_NAV.map(item => item.href)).toContain('/targets');
     expect(ADMIN_NAV.map(item => item.href)).toContain('/activity');
     expect(TEAM_LEAD_NAV.map(item => item.href)).toContain('/activity');
-    expect(TEAM_LEAD_NAV.length).toBeLessThanOrEqual(6);
+    // Six for a team lead, which fills the last slot: the leads SUMMARY. A tab
+    // for them and not for an admin, because for a team lead this report is
+    // the whole leads feature — they have no upload screen to reach it from.
+    expect(TEAM_LEAD_NAV).toHaveLength(6);
+    expect(TEAM_LEAD_NAV.map(item => item.href)).toContain('/leads/report');
   });
 });
 
@@ -369,6 +373,52 @@ describe("path guards", () => {
     // Anchored exactly, unlike the two subtree patterns: this gates one leaf.
     expect(isRepOnlyPath("/leadsboard")).toBe(false);
     expect(isRepOnlyPath("/leads/")).toBe(false);
+  });
+
+  /*
+   * ⚠ FOUR LEAVES, THREE AUDIENCES, ONE SUBTREE — the most finely split route
+   * in the app, and the one place where getting a matcher wrong is invisible
+   * until the wrong person is standing in front of the wrong screen.
+   *
+   *   /leads          rep only      the list, WITH contact detail
+   *   /leads/print    rep only      the same rows, for paper
+   *   /leads/report   staff         counts only; no contact column exists
+   *   /leads/manage   admin only    the upload and the mapping
+   *
+   * Every one of these assertions is a different mistake. The two that would
+   * actually leak are `/leads` or `/leads/print` answering the staff matcher —
+   * that is a supervisor reading four hundred and eighty phone numbers the
+   * client said they must not see. The others are lock-outs: a 307 to "/" for
+   * the only role the screen was built for.
+   */
+  it("splits the leads subtree four ways without any leaf reaching another", () => {
+    // The rep's two, and staff refused both.
+    for (const path of ["/leads", "/leads/print"]) {
+      expect(isRepOnlyPath(path), path).toBe(true);
+      expect(isStaffOnlyPath(path), path).toBe(false);
+      expect(isAdminOnlyPath(path), path).toBe(false);
+    }
+    // The printout is a subtree, so a child of it stays the rep's.
+    expect(isRepOnlyPath("/leads/print/anything")).toBe(true);
+
+    // The staff report, and the rep-only gate must not reach it — if it did,
+    // proxy.ts's `wantsRepArea && staff` rule would bounce every team lead off
+    // the one leads screen they have.
+    expect(isStaffOnlyPath("/leads/report")).toBe(true);
+    expect(isRepOnlyPath("/leads/report")).toBe(false);
+    expect(isAdminOnlyPath("/leads/report")).toBe(false);
+
+    // The admin's upload, reached by neither of the other two gates.
+    expect(isAdminOnlyPath("/leads/manage")).toBe(true);
+    expect(isRepOnlyPath("/leads/manage")).toBe(false);
+    expect(isStaffOnlyPath("/leads/manage")).toBe(false);
+
+    // And no look-alike is caught by any of the three.
+    for (const path of ["/leadsboard", "/leads-report", "/leads/reporting"]) {
+      expect(isRepOnlyPath(path), path).toBe(false);
+      expect(isStaffOnlyPath(path), path).toBe(false);
+      expect(isAdminOnlyPath(path), path).toBe(false);
+    }
   });
 
   it("leaves the shared screens open to both", () => {
