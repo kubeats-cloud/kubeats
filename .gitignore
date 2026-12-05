@@ -76,3 +76,14 @@ flush-client.sql
 
 /node_modules.shared/
 /supabase/.branches/
+
+# Data backups — never commit customer data
+*.dump
+
+# QA / local evidence — never commit
+output/evidence/
+verify-out/
+client-screenshots/
+.batch1-wip/
+.vitest/
+.tmp-*
