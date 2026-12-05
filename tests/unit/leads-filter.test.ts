@@ -36,6 +36,25 @@ const lead = (over: Partial<MyLead> & Pick<MyLead, "id">): MyLead => ({
   paymentStatus: "Approved",
   admissionStatus: null,
   programs: "B.Tech",
+  /*
+   * 0081's eight Format columns, populated rather than null.
+   *
+   * ⚠ POPULATED ON PURPOSE, THOUGH NO FILTER READS THEM. 0081 added eight
+   * columns and NO filter — the three in `LeadFilters` are unchanged — so the
+   * assertion worth owning here is that the eight ride along untouched: they
+   * must not narrow a set, must not be searched by the `q` box, and must not
+   * be dropped by `filterLeads()`. A fixture of nulls could not tell "carried
+   * through" from "silently blanked", which is exactly what `carriesEveryRow()`
+   * below checks.
+   */
+  registrationDate: "28/11/2026",
+  verificationStatus: "Verified",
+  formInitiated: "Yes",
+  applicationId: "APP-1001",
+  counsellorStatus: "Contacted",
+  counsellorName: "Priya Nair",
+  examGiven: "Yes",
+  interviewGiven: "No",
   masked: false,
   uploadedAt: "2026-12-01T06:00:00Z",
   ...over,
@@ -197,6 +216,84 @@ describe("filterLeads, composing", () => {
 
   it("returns everything when nothing is filtered", () => {
     expect(ids(filterLeads(set, filters()))).toEqual(["a", "b", "c", "d"]);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 0081's eight Format columns, against the filters                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * ⚠ 0081 ADDED EIGHT COLUMNS AND NOT ONE FILTER, AND THAT ASYMMETRY IS WHAT
+ * THESE TEST.
+ *
+ * The temptation on adding eight columns is to let one of them be searchable,
+ * and the brief rules it out: `LeadFilters` is still exactly `q`, `source` and
+ * `program`. Three things could break that quietly, and none of them would fail
+ * any test above:
+ *
+ *   - the search box starting to match a Format column, so a query for "Yes"
+ *     returns every lead whose exam was given and the "Search by name" label
+ *     becomes a lie;
+ *   - `filterLeads()` rebuilding its rows instead of returning the originals,
+ *     which would drop the eight on the floor — the screens would then render
+ *     eight em dashes for data that was there, and the PDF would agree with the
+ *     screen about being wrong;
+ *   - `leadFilterParams()` growing a parameter for one of them, which is the
+ *     failure the Program tests above describe: a narrowing the printout does
+ *     not know about.
+ */
+describe("filterLeads and the Format columns", () => {
+  const set = [
+    lead({ id: "a", name: "Asha Rao", examGiven: "Yes" }),
+    lead({ id: "b", name: "Binod Kumar", examGiven: "No" }),
+  ];
+
+  it("carries every Format column through untouched", () => {
+    const [first] = filterLeads(set, filters({ q: "asha" }));
+    expect(first).toEqual(set[0]);
+    expect(first.registrationDate).toBe("28/11/2026");
+    expect(first.counsellorName).toBe("Priya Nair");
+    expect(first.interviewGiven).toBe("No");
+  });
+
+  /* The box says "Search by name". A Format column matching it would make the
+     source and program pickers beside it redundant and a two-letter query
+     match the whole list. */
+  it("does not let the search match a Format column", () => {
+    expect(filterLeads(set, filters({ q: "Verified" }))).toEqual([]);
+    expect(filterLeads(set, filters({ q: "Priya" }))).toEqual([]);
+    expect(filterLeads(set, filters({ q: "APP-1001" }))).toEqual([]);
+    // And the name search still works, so the three above are not passing
+    // because the filter stopped matching anything at all.
+    expect(ids(filterLeads(set, filters({ q: "asha" })))).toEqual(["a"]);
+  });
+
+  it("adds no URL parameter for any of the eight", () => {
+    expect(
+      leadFilterParams(filters({ q: "asha", source: "Website", program: "MBA" })),
+    ).toEqual({ q: "asha", source: "Website", program: "MBA" });
+  });
+
+  /* A lead whose Format columns are all null is an ordinary lead — which is
+     every lead the client has uploaded so far, since none of their exports
+     carries the eight headings yet. It must not be filtered out by anything. */
+  it("keeps a lead whose Format columns are all null", () => {
+    const blank = lead({
+      id: "blank",
+      registrationDate: null,
+      verificationStatus: null,
+      formInitiated: null,
+      applicationId: null,
+      counsellorStatus: null,
+      counsellorName: null,
+      examGiven: null,
+      interviewGiven: null,
+    });
+    expect(ids(filterLeads([blank], filters()))).toEqual(["blank"]);
+    expect(ids(filterLeads([blank], filters({ source: "Google Ads" })))).toEqual([
+      "blank",
+    ]);
   });
 });
 

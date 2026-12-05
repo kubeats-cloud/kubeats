@@ -226,6 +226,16 @@ function buildWorkbook(
   );
 }
 
+/**
+ * The client's header row as every export they have actually sent spells it.
+ *
+ * ⚠ DELIBERATELY STILL ELEVEN COLUMNS AFTER 0081, AND THAT IS THE POINT. The
+ * eight Format columns are ADDITIVE: a file carrying none of their headings —
+ * which is every file the client has sent to date — must import exactly as it
+ * always did, with eight nulls and no error anywhere. So every test below that
+ * uses this constant is now ALSO a regression test for that, and
+ * `FORMAT_HEADER` is the nineteen-column case.
+ */
 const HEADER = [
   "Registered Name",
   "Registered Email",
@@ -239,6 +249,45 @@ const HEADER = [
   "Programs",
   "Admission Status",
 ];
+
+/**
+ * The same file with migration 0081's eight Format columns on the end.
+ *
+ * ⚠ NOTE "Registation Date", WHICH IS NOT A TYPO IN THIS FILE. It is the
+ * client's own spelling, missing the `r`, produced by their report builder — so
+ * it is the spelling a real file carries and the one that has to be recognised.
+ * `LEAD_COLUMNS` maps both it and the correct "Registration Date" to
+ * `registration_date`; the corrected spelling is covered separately below, so a
+ * future export that fixes the typo keeps working.
+ */
+const FORMAT_HEADER = [
+  ...HEADER,
+  "Registation Date",
+  "Verification Status",
+  "Form Initiated",
+  "Application Id",
+  "Counsellor Status",
+  "Counsellor Name",
+  "Exam Given",
+  "Interview Given",
+];
+
+/** The eight keys 0081 added, as `parseLeadSheet()` spells them. */
+const FORMAT_FIELDS = [
+  "registration_date",
+  "verification_status",
+  "form_initiated",
+  "application_id",
+  "counsellor_status",
+  "counsellor_name",
+  "exam_given",
+  "interview_given",
+] as const;
+
+/** All eight as null, which is what a file without their headings produces. */
+const NO_FORMAT = Object.fromEntries(
+  FORMAT_FIELDS.map((field) => [field, null]),
+) as Record<(typeof FORMAT_FIELDS)[number], null>;
 
 /**
  * The client's real pivot tab, transcribed from
@@ -606,6 +655,53 @@ describe("normaliseHeader", () => {
       "admission_status",
     ]);
   });
+
+  /*
+   * ⚠ AND 0081's EIGHT, WHICH MUST NOT HAVE DISTURBED THE ELEVEN ABOVE. Both
+   * assertions matter: the first proves the addition is additive, this one
+   * proves the addition arrived. A header key reused by accident — "state" for
+   * "verification status", say — would pass one and fail the other.
+   */
+  it("maps every one of 0081's eight Format columns", () => {
+    const mapped = FORMAT_HEADER.slice(HEADER.length).map(
+      (heading) => (LEAD_COLUMNS as Record<string, string>)[normaliseHeader(heading)],
+    );
+    expect(mapped).toEqual([...FORMAT_FIELDS]);
+  });
+
+  /*
+   * ⚠ BOTH SPELLINGS OF THE REGISTRATION DATE, AND THE CLIENT'S IS THE WRONG
+   * ONE. Their export says "Registation Date" with no `r`; we do not own that
+   * spelling and cannot correct it in their report builder, so both map to the
+   * same column. Dropping the misspelling would silently lose the column from
+   * every file they have; dropping the correct one would lose it from the day
+   * they fix their report.
+   */
+  it("recognises the client's misspelled Registation Date and the correct spelling", () => {
+    const columns = LEAD_COLUMNS as Record<string, string>;
+    expect(columns[normaliseHeader("Registation Date")]).toBe("registration_date");
+    expect(columns[normaliseHeader("Registration Date")]).toBe("registration_date");
+    // And through the normaliser's own tolerances, which the eight get for
+    // free by being matched the same way as the eleven: case, repeated spaces,
+    // a trailing colon, and the non-breaking space a header copied out of a web
+    // table carries.
+    expect(columns[normaliseHeader("  REGISTATION   DATE:")]).toBe(
+      "registration_date",
+    );
+    expect(columns[normaliseHeader("Counsellor Name")]).toBe("counsellor_name");
+    expect(columns[normaliseHeader("INTERVIEW GIVEN")]).toBe("interview_given");
+  });
+
+  /*
+   * No heading may map to two columns and no column may be reachable by a
+   * heading that is not in this list — i.e. the table is exactly the eleven
+   * plus the eight plus the one extra spelling, and nothing crept in.
+   */
+  it("holds exactly the nineteen fields, by twenty headings", () => {
+    const fields = new Set(Object.values(LEAD_COLUMNS));
+    expect(fields.size).toBe(19);
+    expect(Object.keys(LEAD_COLUMNS)).toHaveLength(20);
+  });
 });
 
 /* ------------------------------------------------------------------ */
@@ -716,6 +812,16 @@ describe("parseLeadSheet", () => {
       // rather than "" — and neither is required.
       programs: null,
       admission_status: null,
+      /*
+       * ⚠ AND 0081's EIGHT ARE NULL, FROM A FILE THAT HAS NO SUCH COLUMNS AT
+       * ALL. This is the "a file WITHOUT them still imports fine" half of the
+       * brief, and it is asserted here rather than in a test of its own because
+       * `toEqual` on the whole row is the only thing that would catch the eight
+       * keys going MISSING from the object rather than arriving null — which is
+       * what would happen if `cell`'s `.optional()` were ever dropped, and
+       * which would then be skipped and counted as a blank row.
+       */
+      ...NO_FORMAT,
     });
     expect(result.sources).toEqual(["Google Ads"]);
   });
@@ -825,6 +931,180 @@ describe("parseLeadSheet", () => {
     expect(result.error).toMatch(/no data rows/i);
   });
 
+  /* ---------------------------------------------------------------- */
+  /* 0081's eight Format columns                                       */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * ⚠ ADDITIVE MEANS TWO THINGS HAVE TO BE TRUE AT ONCE, and these are the
+   * tests of both halves:
+   *
+   *   a file WITH the eight headings    captures all eight, and still captures
+   *                                     the eleven;
+   *   a file WITHOUT them               imports exactly as it did, with eight
+   *                                     nulls and no error.
+   *
+   * The second is covered by every test above that uses `HEADER`, and by the
+   * `toEqual` in "maps the client's header row" in particular — which is why
+   * `HEADER` deliberately stayed at eleven columns rather than being widened.
+   */
+  const formatRow = (name: string, source: string) => [
+    name,
+    `${name.split(" ")[0].toLowerCase()}@example.com`,
+    "`+91-9876543210",
+    "Gujarat",
+    "Ahmedabad",
+    "U1",
+    source,
+    "Payment Approved",
+    "C1",
+    "B.Tech",
+    "Admitted",
+    "28/11/2026",
+    "Verified",
+    "Yes",
+    "`APP-1001",
+    "Contacted",
+    "Priya Nair",
+    "Yes",
+    "No",
+  ];
+
+  it("captures all eight Format columns from a file that carries them", () => {
+    const result = parseLeadSheet([
+      FORMAT_HEADER,
+      formatRow("Asha Rao", "Google Ads"),
+    ]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(result.rows[0]).toEqual({
+      name: "Asha Rao",
+      email: "asha@example.com",
+      mobile: "+91-9876543210",
+      state: "Gujarat",
+      city: "Ahmedabad",
+      user_id: "U1",
+      source_name: "Google Ads",
+      payment_status: "Payment Approved",
+      candidate_id: "C1",
+      programs: "B.Tech",
+      admission_status: "Admitted",
+      registration_date: "28/11/2026",
+      verification_status: "Verified",
+      form_initiated: "Yes",
+      // The backtick strip applies to every field, not only the mobile — their
+      // report author puts it on anything Excel might mangle, and an id is the
+      // usual other case.
+      application_id: "APP-1001",
+      counsellor_status: "Contacted",
+      counsellor_name: "Priya Nair",
+      exam_given: "Yes",
+      interview_given: "No",
+    });
+  });
+
+  /*
+   * ⚠ THE DATE STAYS TEXT, EXACTLY AS THE SHEET WROTE IT. 0081's column is
+   * `text` and nothing in the chain parses it: Meritto writes whatever the
+   * report author's locale produced, so deciding that "28/11/2026" is the 28th
+   * rather than refusing would be a guess stored as fact — and the same string
+   * read as a US date is a different day. Asserted across three spellings one
+   * real export or another has used.
+   */
+  it("stores a registration date verbatim rather than parsing it", () => {
+    for (const written of ["28/11/2026", "2026-11-28", "28-Nov-2026 10:42"]) {
+      const row = [...formatRow("Asha Rao", "Google Ads")];
+      row[HEADER.length] = written;
+      const result = parseLeadSheet([FORMAT_HEADER, row]);
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.rows[0].registration_date).toBe(written);
+    }
+  });
+
+  /* The corrected spelling, for the day the client fixes their report. */
+  it("reads the corrected Registration Date heading too", () => {
+    const corrected = [...FORMAT_HEADER];
+    corrected[HEADER.length] = "Registration Date";
+    const result = parseLeadSheet([corrected, formatRow("Asha Rao", "Google Ads")]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.rows[0].registration_date).toBe("28/11/2026");
+  });
+
+  /*
+   * ⚠ A FILE CARRYING ONLY SOME OF THE EIGHT. A Meritto report is rebuilt by
+   * dragging fields in, so a half-set is the likely real case rather than an
+   * edge one — and the columns that ARE there must land while the ones that are
+   * not come back null, per column, not all-or-nothing.
+   */
+  it("takes the Format columns a file has and nulls the ones it has not", () => {
+    const result = parseLeadSheet([
+      ["SOU", "Registered Name", "Counsellor Name", "Exam Given"],
+      ["Google Ads", "Asha Rao", "Priya Nair", "Yes"],
+    ]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(result.rows[0].counsellor_name).toBe("Priya Nair");
+    expect(result.rows[0].exam_given).toBe("Yes");
+    expect(result.rows[0].registration_date).toBeNull();
+    expect(result.rows[0].verification_status).toBeNull();
+    expect(result.rows[0].application_id).toBeNull();
+    expect(result.rows[0].interview_given).toBeNull();
+  });
+
+  /*
+   * ⚠ NONE OF THE EIGHT IS REQUIRED, which is the one way this change could
+   * have broken every existing import. `REQUIRED_COLUMNS` is still name + SOU;
+   * if any of the eight had been added to it, the client's real export — which
+   * carries none of them — would be refused outright with a message naming a
+   * column they have never had.
+   */
+  it("imports a file with none of the eight, which is every file the client has", () => {
+    const result = parseLeadSheet([HEADER, row("Asha Rao", "Google Ads")]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.rows).toHaveLength(1);
+    for (const field of FORMAT_FIELDS) {
+      expect(result.rows[0][field]).toBeNull();
+    }
+  });
+
+  /*
+   * A row with values ONLY in the Format columns is still a row. The blank-row
+   * skip asks whether EVERY field is null, so a sheet whose name and SOU cells
+   * are empty but whose counsellor is filled in must not be dropped as a ghost
+   * — it goes to Unassigned instead, which is an admin's to look at.
+   */
+  it("does not treat a row with only Format values as a blank row", () => {
+    const sparse = new Array(FORMAT_HEADER.length).fill("");
+    sparse[HEADER.length + 5] = "Priya Nair";
+    const result = parseLeadSheet([FORMAT_HEADER, sparse]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.skipped).toBe(0);
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0].counsellor_name).toBe("Priya Nair");
+    expect(result.rows[0].source_name).toBeNull();
+  });
+
+  /* And the eight do not make the sheet identifiable on their own: the picker
+     rule is unchanged at SOU plus name-or-email, so a pivot of counsellor
+     names is still not mistaken for the leads tab. */
+  it("still needs SOU plus a name or an email to identify the sheet", () => {
+    expect(
+      sheetIsLeadSheet([
+        ["Counsellor Name", "Exam Given", "Interview Given"],
+        ["Priya Nair", "Yes", "No"],
+      ]),
+    ).toBe(false);
+    expect(
+      sheetIsLeadSheet([FORMAT_HEADER, formatRow("Asha Rao", "Google Ads")]),
+    ).toBe(true);
+  });
+
   /* The whole chain, from real bytes, which is what the browser actually does. */
   it("reads real .xlsx bytes end to end", () => {
     const bytes = buildWorkbook([
@@ -858,6 +1138,7 @@ describe("leadUploadSchema", () => {
     candidate_id: null,
     programs: null,
     admission_status: null,
+    ...NO_FORMAT,
   };
 
   it("accepts rows plus the masked source names", () => {

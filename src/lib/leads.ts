@@ -51,6 +51,31 @@ export interface MyLead {
    * already gone by the time this arrives.
    */
   masked: boolean;
+  /*
+   * The eight Format columns (migration 0081).
+   *
+   * ⚠ NONE OF THEM IS MASKED, AND THAT IS THE DATABASE'S DECISION, NOT THIS
+   * FILE'S. `my_leads()` wraps `case when l.masked then null else … end` around
+   * `email` and `mobile` and around nothing else, so these eight arrive
+   * populated for a masked row exactly as `state`, `city`, `paymentStatus` and
+   * `programs` already do. That is the client's rule: masking hides how to
+   * CONTACT a lead, not what stage their application is at — a rep working a
+   * masked source still has to see that a form was initiated and an interview
+   * was given. `counsellorName` names a member of STAFF and is not a contact
+   * field either.
+   *
+   * If one of them ever does need hiding, the change belongs in the function,
+   * in SQL, beside the other two — never here. See this module's header for why
+   * a mask applied in TypeScript would be a mask that has already travelled.
+   */
+  registrationDate: string | null;
+  verificationStatus: string | null;
+  formInitiated: string | null;
+  applicationId: string | null;
+  counsellorStatus: string | null;
+  counsellorName: string | null;
+  examGiven: string | null;
+  interviewGiven: string | null;
   uploadedAt: string;
 }
 
@@ -65,6 +90,14 @@ interface MyLeadRow {
   payment_status: string | null;
   admission_status: string | null;
   programs: string | null;
+  registration_date: string | null;
+  verification_status: string | null;
+  form_initiated: string | null;
+  application_id: string | null;
+  counsellor_status: string | null;
+  counsellor_name: string | null;
+  exam_given: string | null;
+  interview_given: string | null;
   masked: boolean;
   uploaded_at: string;
 }
@@ -119,6 +152,20 @@ export async function myLeads(): Promise<MyLeadsResult> {
         paymentStatus: row.payment_status,
         admissionStatus: row.admission_status,
         programs: row.programs,
+        // 0081's eight, renamed to the app's camelCase and otherwise carried
+        // through untouched. `?? null` rather than a bare read, because a build
+        // deployed ahead of migration 0081 gets a twelve-column row from
+        // `my_leads()` and these eight would be `undefined` — which the type
+        // above says cannot happen, and which the two screens would render as
+        // "undefined" rather than as "—".
+        registrationDate: row.registration_date ?? null,
+        verificationStatus: row.verification_status ?? null,
+        formInitiated: row.form_initiated ?? null,
+        applicationId: row.application_id ?? null,
+        counsellorStatus: row.counsellor_status ?? null,
+        counsellorName: row.counsellor_name ?? null,
+        examGiven: row.exam_given ?? null,
+        interviewGiven: row.interview_given ?? null,
         masked: row.masked,
         uploadedAt: row.uploaded_at,
       })),

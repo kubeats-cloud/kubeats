@@ -1,5 +1,14 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+/*
+ * ⚠ THE REAL PARSER, IMPORTED ON PURPOSE. The 0081 block at the foot of this
+ * file drives a real header row through it rather than hand-writing a row
+ * object, because the header mapping is a link in the chain that can drop a
+ * column as silently as either SQL half can — and it is where the client's
+ * misspelled "Registation Date" lives. `validation/lead.ts` is pure and imports
+ * only zod, so it costs this suite nothing.
+ */
+import { parseLeadSheet } from "@/lib/validation/lead";
 
 /**
  * Migration 0078's behavioural half.
@@ -823,6 +832,296 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
       });
       const attempt = await stranger.rpc("leads_report");
       expect(attempt.error).not.toBeNull();
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* The eight Format columns — migration 0081                         */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * ⚠ THE WHOLE CHAIN, BECAUSE EVERY LINK IN IT CAN DROP A COLUMN SILENTLY.
+   *
+   * 0081 added eight columns in four places that have to agree — the header
+   * table in `validation/lead.ts`, `replace_leads()`'s `parsed` CTE, the same
+   * function's INSERT column list, and `my_leads()`'s row shape. Get any one
+   * wrong and nothing errors: the value simply is not there, and the screens
+   * render "—" for data the spreadsheet carried. So this drives the real
+   * `parseLeadSheet()` over a real header row, pushes the result through the
+   * real RPC, and reads it back as the rep.
+   *
+   *   - a file WITH the eight headings reaches the rep carrying all eight;
+   *   - a file WITHOUT them still imports, with the eight null and the eleven
+   *     intact, which is every export the client has sent to date;
+   *   - the eight are NOT masked, while email and mobile still are — the one
+   *     thing about 0081 that is a policy decision rather than plumbing.
+   *
+   * ⚠ `parseLeadSheet()` IS IMPORTED RATHER THAN HAND-ROLLED. A literal row
+   * object here would prove the two SQL halves and skip the header mapping
+   * entirely — and the header mapping is where the client's misspelled
+   * "Registation Date" lives, which is the single likeliest thing in this
+   * feature to be "corrected" by a future reader and quietly broken.
+   */
+  describe("0081 Format columns", () => {
+    /** The client's eleven headings, in their export's order. */
+    const BASE_HEADER = [
+      "Registered Name",
+      "Registered Email",
+      "Registered Mobile",
+      "State",
+      "City",
+      "User Id",
+      "SOU",
+      "Payment Status",
+      "Candidate id",
+      "Programs",
+      "Admission Status",
+    ];
+
+    /* ⚠ "Registation Date" is the CLIENT'S spelling, missing the `r`, and is
+       not a typo to fix here: it is what a real file carries. */
+    const FORMAT_HEADER = [
+      ...BASE_HEADER,
+      "Registation Date",
+      "Verification Status",
+      "Form Initiated",
+      "Application Id",
+      "Counsellor Status",
+      "Counsellor Name",
+      "Exam Given",
+      "Interview Given",
+    ];
+
+    type MyLeadRow = Record<string, string | boolean | null>;
+
+    /** The eight, as `my_leads()` returns them, with the values seeded below. */
+    const EXPECTED: Record<string, string> = {
+      registration_date: "28/11/2026",
+      verification_status: "Verified",
+      form_initiated: "Yes",
+      application_id: "APP-1001",
+      counsellor_status: "Contacted",
+      counsellor_name: "Priya Nair",
+      exam_given: "Yes",
+      interview_given: "No",
+    };
+
+    beforeAll(async () => {
+      /*
+       * SOURCE_A is MASKED, and the Format-column row is deliberately put on
+       * it rather than on the unmasked source: "the eight survive masking" is
+       * the assertion with a decision behind it, and putting them on SOURCE_B
+       * would have proved nothing about it.
+       */
+      const parsed = parseLeadSheet([
+        FORMAT_HEADER,
+        [
+          "Format Asha",
+          "format.asha@example.test",
+          "`+91-9876500011",
+          "Gujarat",
+          "Ahmedabad",
+          "U-11",
+          SOURCE_A,
+          "Payment Approved",
+          "C-11",
+          "B.Tech",
+          "Admitted",
+          EXPECTED.registration_date,
+          EXPECTED.verification_status,
+          EXPECTED.form_initiated,
+          // The backtick Meritto puts on anything Excel might mangle. Stripped
+          // by `cell`, so what reaches the database is the bare id.
+          `\`${EXPECTED.application_id}`,
+          EXPECTED.counsellor_status,
+          EXPECTED.counsellor_name,
+          EXPECTED.exam_given,
+          EXPECTED.interview_given,
+        ],
+      ]);
+      if (!parsed.ok) throw new Error(`the fixture sheet did not parse: ${parsed.error}`);
+
+      // The ELEVEN-column file, on the unmasked source, so "a file without the
+      // eight still imports" is in the same snapshot rather than a second one.
+      const legacy = parseLeadSheet([
+        BASE_HEADER,
+        [
+          "Legacy Binod",
+          "legacy.binod@example.test",
+          "`+91-9876500012",
+          "Gujarat",
+          "Surat",
+          "U-12",
+          SOURCE_B,
+          "Payment Pending",
+          "C-12",
+          "",
+          "",
+        ],
+      ]);
+      if (!legacy.ok) throw new Error(`the legacy sheet did not parse: ${legacy.error}`);
+
+      const replaced = await admin.rpc("replace_leads", {
+        p_rows: [...parsed.rows, ...legacy.rows],
+        p_masked_sources: [SOURCE_A],
+      });
+      if (replaced.error) throw replaced.error;
+
+      // Rep A works both sources. Re-stated rather than inherited: the block
+      // above renames a source and re-seeds the mapping, so depending on the
+      // order would make a failure here mean something else entirely.
+      await service
+        .from("lead_source_reps")
+        .delete()
+        .in("source_name", [SOURCE_A, SOURCE_B]);
+      const mapped = await admin.from("lead_source_reps").insert([
+        { source_name: SOURCE_A, rep_id: repAId },
+        { source_name: SOURCE_B, rep_id: repAId },
+      ]);
+      if (mapped.error) throw mapped.error;
+    });
+
+    it("surfaces every Format column to the rep it belongs to", async () => {
+      const mine = await repA.rpc("my_leads");
+      expect(mine.error).toBeNull();
+
+      const rows = (mine.data ?? []) as MyLeadRow[];
+      const asha = rows.find((row) => row.name === "Format Asha");
+      expect(asha, "the Format-column lead did not reach the rep").toBeDefined();
+
+      for (const [column, value] of Object.entries(EXPECTED)) {
+        expect(asha?.[column], column).toBe(value);
+      }
+    });
+
+    /*
+     * ⚠ THE ASSERTION WITH A POLICY BEHIND IT. Masking hides how to CONTACT a
+     * lead, not what stage their application is at: a rep working a masked
+     * source still has to see that a form was initiated and an interview was
+     * given, and `counsellor_name` names a member of STAFF rather than the
+     * lead. So `my_leads()` wraps its `case when masked` around email and
+     * mobile and around nothing else — and this row is on the MASKED source, so
+     * a mask that had crept onto the eight would show up here and nowhere else.
+     */
+    it("does not mask any of the eight, while still masking email and mobile", async () => {
+      const mine = await repA.rpc("my_leads");
+      const rows = (mine.data ?? []) as MyLeadRow[];
+      const asha = rows.find((row) => row.name === "Format Asha");
+
+      expect(asha?.masked).toBe(true);
+      expect(asha?.email).toBeNull();
+      expect(asha?.mobile).toBeNull();
+
+      /*
+       * And every one of the eight came through anyway — asserted against its
+       * VALUE, not with `not.toBeNull()`. That weaker form passes when the key
+       * is ABSENT, because `undefined` is not null, so it would go green
+       * against a database where 0081 has never been applied — i.e. against
+       * exactly the state this test exists to rule out. Checked by running the
+       * suite with 0081 rolled back, where this now fails and did not before.
+       */
+      for (const [column, value] of Object.entries(EXPECTED)) {
+        expect(asha?.[column], column).toBe(value);
+      }
+    });
+
+    /*
+     * ⚠ THE OTHER HALF OF "ADDITIVE". The client's real export carries none of
+     * the eight headings, so this is the normal case rather than an edge one: it
+     * must import, keep all eleven of its own values, and come back with eight
+     * nulls — never an error, and never a row dropped.
+     */
+    it("imports a file with none of the eight, nulling them and keeping the eleven", async () => {
+      const mine = await repA.rpc("my_leads");
+      const rows = (mine.data ?? []) as MyLeadRow[];
+      const binod = rows.find((row) => row.name === "Legacy Binod");
+      expect(binod, "the eleven-column lead did not import").toBeDefined();
+
+      for (const column of Object.keys(EXPECTED)) {
+        expect(binod?.[column], column).toBeNull();
+      }
+
+      // The eleven are untouched, and the contact pair is visible because this
+      // source is not masked — so the nulls above are the absent columns and
+      // not a mask.
+      expect(binod?.masked).toBe(false);
+      expect(binod?.email).toBe("legacy.binod@example.test");
+      expect(binod?.mobile).toBe("+91-9876500012");
+      expect(binod?.city).toBe("Surat");
+      expect(binod?.payment_status).toBe("Payment Pending");
+    });
+
+    /*
+     * The row shape, asked of what actually came back rather than of the
+     * migration's text. Twenty columns: 0078's twelve plus 0081's eight, and
+     * nothing else — a nineteenth spreadsheet column arriving by accident would
+     * show up here.
+     */
+    it("returns exactly twenty columns, 0078's twelve plus 0081's eight", async () => {
+      const mine = await repA.rpc("my_leads");
+      const rows = (mine.data ?? []) as MyLeadRow[];
+      expect(rows.length).toBeGreaterThan(0);
+
+      expect(Object.keys(rows[0]).sort()).toEqual([
+        "admission_status",
+        "application_id",
+        "city",
+        "counsellor_name",
+        "counsellor_status",
+        "email",
+        "exam_given",
+        "form_initiated",
+        "id",
+        "interview_given",
+        "masked",
+        "mobile",
+        "name",
+        "payment_status",
+        "programs",
+        "registration_date",
+        "source_name",
+        "state",
+        "uploaded_at",
+        "verification_status",
+      ]);
+    });
+
+    /*
+     * ⚠ AND THE COUNTS-ONLY REPORT IS UNMOVED. `leads_report()` (0079) is what
+     * a TEAM LEAD reads, and it is safe for them precisely because its row shape
+     * cannot carry contact detail. 0081 rewrote two functions over the same
+     * table; this is the assertion that it did not widen the third. Six columns,
+     * none of them one of the eight, and the arithmetic still right.
+     */
+    it("leaves leads_report counts-only and unaffected", async () => {
+      const report = await admin.rpc("leads_report");
+      expect(report.error).toBeNull();
+
+      const rows = (report.data ?? []) as Record<string, unknown>[];
+      const ours = rows.filter(
+        (r) => r.source_name === SOURCE_A || r.source_name === SOURCE_B,
+      );
+      expect(ours).toHaveLength(2);
+
+      for (const row of ours) {
+        expect(Object.keys(row).sort()).toEqual([
+          "approved",
+          "pending",
+          "rep_id",
+          "rep_name",
+          "source_name",
+          "total",
+        ]);
+        for (const column of Object.keys(EXPECTED)) {
+          expect(column in row, column).toBe(false);
+        }
+      }
+
+      // One lead each, and the payment split still reads the same column it
+      // always did — so adding eight columns moved no count.
+      const bySource = new Map(ours.map((r) => [r.source_name, r]));
+      expect(bySource.get(SOURCE_A)).toMatchObject({ total: 1, approved: 1, pending: 0 });
+      expect(bySource.get(SOURCE_B)).toMatchObject({ total: 1, approved: 0, pending: 1 });
     });
   });
 

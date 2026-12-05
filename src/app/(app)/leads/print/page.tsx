@@ -24,11 +24,12 @@ const first = (value: string | string[] | undefined) =>
  * ⚠ THE SHELL CANNOT BE CHANGED FOR THIS. `src/app/(app)/layout.tsx` gives a REP
  * a phone column at every width (`max-w-2xl`, no `md:` override) and opens up
  * only for an admin. That is a deliberate rule and this is the one rep screen
- * that cannot live inside it: eight columns of contact detail need about 1050px
- * and the column offers 632, so Mobile and Email sat off the right-hand edge of
- * a scroll box on a desktop monitor with three hundred pixels of white space
- * either side of it. Widening the shell would widen Dashboard, Institutes, Log
- * Visit, Pending and Targets with it.
+ * that cannot live inside it: nine columns of contact detail already needed
+ * about 1050px against the column's 632 — and since migration 0081's eight
+ * Format columns, sixteen of them need roughly twice that — so Mobile and Email
+ * sat off the right-hand edge of a scroll box on a desktop monitor with three
+ * hundred pixels of white space either side of it. Widening the shell would
+ * widen Dashboard, Institutes, Log Visit, Pending and Targets with it.
  *
  * So the page steps OUT of the column instead: centred on the viewport with
  * `left-1/2` and `-translate-x-1/2` — `left`'s percentage resolves against the
@@ -37,9 +38,16 @@ const first = (value: string | string[] | undefined) =>
  * `72rem`, the same `max-w-6xl` the admin shell uses, so a leads table and an
  * admin table are the same width on the same monitor.
  *
- * That cap is 1152px, so Pass 3's Program column still fits inside it on a
- * desktop monitor; the frame scrolls on anything narrower, which is where a
- * scroll box is the right answer rather than a shell change.
+ * That cap is 1152px, which fitted Pass 3's nine columns on a desktop monitor
+ * and does not fit the sixteen this table carries since migration 0081. It is
+ * kept, and the frame scrolls horizontally — see the note on the table element
+ * on `/leads` for why that is the right answer and raising the cap is not.
+ *
+ * ⚠ ON PAPER NONE OF THAT APPLIES, AND THE PRINTOUT IS LANDSCAPE INSTEAD. A
+ * printer has no scrollbar, so sixteen columns have to FIT rather than scroll:
+ * this page's root carries `data-print-landscape`, which globals.css's print
+ * block turns into a named `@page` rule rotating the sheet. See the note on
+ * that element below.
  *
  * `max-w-[calc(100vw-4rem)]` is the gutter, and it is what keeps this honest on
  * a narrow laptop: `100vw` includes the scrollbar while the midline above does
@@ -125,7 +133,18 @@ export default async function LeadsPrintPage(props: PageProps<"/leads/print">) {
   })();
 
   return (
-    <div className={WIDE}>
+    /*
+      ⚠ `data-print-landscape` IS LOAD-BEARING AND ITS OTHER HALF IS IN CSS.
+      The `@media print` block in globals.css declares `@page leads-landscape`
+      and maps this attribute onto it with the `page` property; sixteen columns
+      do not fit across a portrait sheet and a printer cannot scroll, so without
+      it the right-hand columns are cut off with nothing to say they existed.
+      It is an attribute on THIS route's root rather than a global `@page`
+      declaration because that media block is deliberately global — rotating the
+      bare `@page` would rotate the staff report and every other printed screen
+      too. Both halves are asserted in tests/unit/leads-print.test.ts.
+    */
+    <div className={WIDE} data-print-landscape>
       {/* Opens the print dialog once, after the first paint. The button below
           is still there, because a dismissed dialog must not be a dead end. */}
       <AutoPrint />
@@ -196,33 +215,85 @@ export default async function LeadsPrintPage(props: PageProps<"/leads/print">) {
               sideways on screen, and would fail the frame-adoption test.
             */}
             <TableFrame tone="secondary" framed={false}>
-              <table className="w-full text-sm">
+              {/*
+                ON SCREEN this behaves exactly as the list's table does —
+                `min-w-full` plus `whitespace-nowrap` so sixteen columns overflow
+                the frame and it scrolls, rather than being squeezed into 1152px
+                and wrapping onto three lines each. See the long note on
+                `/leads`' own table for why there is no pixel min-width.
+
+                ⚠ AND BOTH ARE RELEASED FOR PAPER, which is the half that is
+                specific to this page. A printer has no scrollbar, so on the
+                sheet the columns have to FIT: `print:min-w-0` lets the table
+                shrink to the page box and `print:whitespace-normal` lets a long
+                email wrap inside its cell instead of widening the table past
+                the edge of the paper. Landscape (see `data-print-landscape`
+                above) is what makes that fit comfortable rather than cramped,
+                and `print:text-xs` buys back the width the eight new columns
+                cost.
+              */}
+              <table className="min-w-full text-sm print:min-w-0 print:text-xs">
                 <thead className="text-muted-foreground">
                   <tr>
-                    <th scope="col" className="px-3 py-2 text-left font-medium">
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
                       Name
                     </th>
-                    <th scope="col" className="px-3 py-2 text-left font-medium">
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
                       City / State
                     </th>
-                    <th scope="col" className="px-3 py-2 text-left font-medium">
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
                       Source
                     </th>
                     {/* Same position as on the list, so the printout is the
                         screen on paper rather than a second layout to learn. */}
-                    <th scope="col" className="px-3 py-2 text-left font-medium">
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
                       Program
                     </th>
-                    <th scope="col" className="px-3 py-2 text-left font-medium">
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
                       Payment Status
                     </th>
-                    <th scope="col" className="px-3 py-2 text-left font-medium">
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
                       Admission Status
                     </th>
-                    <th scope="col" className="px-3 py-2 text-left font-medium">
+                    {/*
+                      THE EIGHT FORMAT COLUMNS (migration 0081), in the SAME
+                      ORDER AS THE LIST and between Admission and the contact
+                      pair — which is the rule, not a coincidence. A printout
+                      whose columns were ordered differently from the screen it
+                      was launched from would be a second layout for a rep to
+                      learn, read away from the screen that could remind them.
+
+                      The contact pair therefore stays last here too, where a
+                      "Hidden" cell is found in one look.
+                    */}
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
+                      Registration Date
+                    </th>
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
+                      Form Initiated
+                    </th>
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
+                      Verification
+                    </th>
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
+                      Application ID
+                    </th>
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
+                      Counsellor Status
+                    </th>
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
+                      Counsellor Name
+                    </th>
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
+                      Exam Given
+                    </th>
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
+                      Interview Given
+                    </th>
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
                       Mobile
                     </th>
-                    <th scope="col" className="px-3 py-2 text-left font-medium">
+                    <th scope="col" className="px-3 py-2 text-left font-medium whitespace-nowrap print:whitespace-normal">
                       Email
                     </th>
                   </tr>
@@ -230,16 +301,57 @@ export default async function LeadsPrintPage(props: PageProps<"/leads/print">) {
                 <tbody>
                   {leads.map((lead) => (
                     <tr key={lead.id} className="border-border border-t">
-                      <td className="px-3 py-2 font-medium">
+                      <td className="px-3 py-2 font-medium whitespace-nowrap print:whitespace-normal">
                         {lead.name ?? "Unnamed lead"}
                       </td>
-                      <td className="px-3 py-2">
+                      <td className="px-3 py-2 whitespace-nowrap print:whitespace-normal">
                         {[lead.city, lead.state].filter(Boolean).join(", ") || "—"}
                       </td>
-                      <td className="px-3 py-2">{lead.sourceName}</td>
-                      <td className="px-3 py-2">{lead.programs ?? "—"}</td>
-                      <td className="px-3 py-2">{lead.paymentStatus ?? "—"}</td>
-                      <td className="px-3 py-2">{lead.admissionStatus ?? "—"}</td>
+                      <td className="px-3 py-2 whitespace-nowrap print:whitespace-normal">
+                        {lead.sourceName}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap print:whitespace-normal">
+                        {lead.programs ?? "—"}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap print:whitespace-normal">
+                        {lead.paymentStatus ?? "—"}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap print:whitespace-normal">
+                        {lead.admissionStatus ?? "—"}
+                      </td>
+                      {/*
+                        0081's eight, `?? "—"` apiece and in the list's order.
+                        `registrationDate` is printed as the spreadsheet wrote
+                        it and goes through no date formatter — it is `text` in
+                        0081 because Meritto writes whatever their report
+                        author's locale produced, and a formatter handed a string
+                        it cannot parse prints "Invalid Date" onto the paper
+                        where a perfectly readable value had been.
+                      */}
+                      <td className="px-3 py-2 whitespace-nowrap print:whitespace-normal">
+                        {lead.registrationDate ?? "—"}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap print:whitespace-normal">
+                        {lead.formInitiated ?? "—"}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap print:whitespace-normal">
+                        {lead.verificationStatus ?? "—"}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap print:whitespace-normal">
+                        {lead.applicationId ?? "—"}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap print:whitespace-normal">
+                        {lead.counsellorStatus ?? "—"}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap print:whitespace-normal">
+                        {lead.counsellorName ?? "—"}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap print:whitespace-normal">
+                        {lead.examGiven ?? "—"}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap print:whitespace-normal">
+                        {lead.interviewGiven ?? "—"}
+                      </td>
                       {/*
                         "Hidden" rather than a blank, and it is NOT this page
                         withholding anything: `my_leads()` returned null. The
@@ -249,10 +361,10 @@ export default async function LeadsPrintPage(props: PageProps<"/leads/print">) {
                         and no explanation, the difference matters more than it
                         does on screen.
                       */}
-                      <td className="px-3 py-2">
+                      <td className="px-3 py-2 whitespace-nowrap print:whitespace-normal">
                         {lead.masked ? "Hidden" : (lead.mobile ?? "—")}
                       </td>
-                      <td className="px-3 py-2">
+                      <td className="px-3 py-2 whitespace-nowrap print:whitespace-normal">
                         {lead.masked ? "Hidden" : (lead.email ?? "—")}
                       </td>
                     </tr>

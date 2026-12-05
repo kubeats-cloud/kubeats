@@ -201,3 +201,167 @@ describe("the program filter and column", () => {
     expect(controls).toContain("nextProgram !== ALL");
   });
 });
+
+/* ------------------------------------------------------------------ */
+
+/**
+ * Migration 0081's eight Format columns, on both of the rep's screens.
+ *
+ * ⚠ THE SAME DIVISION OF LABOUR AS THE PROGRAM BLOCK ABOVE. What the eight
+ * columns CONTAIN and how they survive a parse is `lead-parse.test.ts`'s; that
+ * they reach a rep unmasked is the integration suite's, because that is a
+ * property of `my_leads()` in SQL. What is left — and what fails SILENTLY, so
+ * is asserted here against the files — is the WIRING:
+ *
+ *   - a column added to the list and not the printout makes the PDF a different
+ *     document from the screen it was launched from, and nobody notices until a
+ *     rep compares the two;
+ *   - sixteen columns with no horizontal scroll are sixteen columns squeezed
+ *     into 1152px, each wrapping onto three lines, which renders and is
+ *     unreadable;
+ *   - sixteen columns on a PORTRAIT sheet are cut off at the right-hand edge
+ *     with nothing on the paper to say the rest existed — the same failure the
+ *     `.table-frame` height rule above exists to prevent, in the other axis.
+ */
+describe("the eight Format columns", () => {
+  const list = src("app/(app)/leads/page.tsx");
+  const repPrint = src("app/(app)/leads/print/page.tsx");
+
+  /** Heading text, and the `MyLead` field each cell reads, in render order. */
+  const COLUMNS: readonly [string, string][] = [
+    ["Registration Date", "lead.registrationDate"],
+    ["Form Initiated", "lead.formInitiated"],
+    ["Verification", "lead.verificationStatus"],
+    ["Application ID", "lead.applicationId"],
+    ["Counsellor Status", "lead.counsellorStatus"],
+    ["Counsellor Name", "lead.counsellorName"],
+    ["Exam Given", "lead.examGiven"],
+    ["Interview Given", "lead.interviewGiven"],
+  ];
+
+  it("renders every one of the eight on the screen and on paper", () => {
+    for (const [heading, field] of COLUMNS) {
+      for (const page of [list, repPrint]) {
+        expect(page).toMatch(new RegExp(`>\\s*${heading}\\s*<`));
+        expect(page).toContain(`${field} ?? "—"`);
+      }
+    }
+  });
+
+  /*
+   * ⚠ THE ORDER IS THE SAME ON BOTH, which is the rule rather than a
+   * coincidence: a printout is read away from the screen that produced it, so
+   * differently-ordered columns would be a second layout to learn with nothing
+   * to compare against. Asserted by the POSITION of each heading in the file,
+   * which is the render order for a table written out as literal markup.
+   */
+  it("renders them in the same order on both screens", () => {
+    for (const page of [list, repPrint]) {
+      // The rendered heading cell, not any mention of the words — a heading
+      // named in a comment above the table would otherwise be found first and
+      // the order read off prose rather than markup.
+      const positions = COLUMNS.map(([heading]) =>
+        page.search(new RegExp(`>\\s*${heading}\\s*<`)),
+      );
+      expect(positions.every((at) => at > -1)).toBe(true);
+      expect([...positions].sort((a, b) => a - b)).toEqual(positions);
+    }
+  });
+
+  /*
+   * ⚠ AND THE CONTACT PAIR STAYS LAST ON BOTH. They are the two that can read
+   * "Hidden", and a rep finds them in one look only while they are at the end;
+   * buried in the middle of sixteen columns, a withheld number is something to
+   * hunt for.
+   */
+  it("keeps Mobile and Email after all eight", () => {
+    for (const page of [list, repPrint]) {
+      const lastFormat = Math.max(
+        ...COLUMNS.map(([heading]) =>
+          page.search(new RegExp(`>\\s*${heading}\\s*<`)),
+        ),
+      );
+      expect(page.search(/>\s*Mobile\s*</)).toBeGreaterThan(lastFormat);
+      expect(page.search(/>\s*Email\s*</)).toBeGreaterThan(lastFormat);
+    }
+  });
+
+  /*
+   * THE SCROLL BOX. `TableFrame` is already `overflow: auto` with a capped
+   * height — see the `.table-frame` block in globals.css — so the scrolling
+   * exists; what sixteen columns needed is for the TABLE to stop being pinned
+   * to the frame's width. `w-full` squeezed them in and wrapped every cell;
+   * `min-w-full` plus `whitespace-nowrap` lets the table size to its content
+   * and overflow, so the frame scrolls.
+   *
+   * ⚠ A SECOND `overflow-x-auto` DIV INSIDE THE FRAME WOULD BE A REGRESSION,
+   * not an improvement: it would become the nearest scrollport, it has no
+   * height cap, so its vertical axis computes to `auto` too and the sticky
+   * header sticks to a box that never scrolls vertically — i.e. it scrolls away
+   * with the page, which is the whole reason TableFrame caps its height.
+   */
+  it("lets the table overflow the frame rather than squeezing sixteen columns", () => {
+    for (const page of [list, repPrint]) {
+      expect(page).toContain("min-w-full");
+      expect(page).not.toContain('<table className="w-full');
+      expect(page).toContain("whitespace-nowrap");
+      expect(page).toContain("TableFrame");
+    }
+  });
+
+  /*
+   * ⚠ THE LANDSCAPE PAIR, AND NEITHER HALF WORKS ALONE. globals.css declares a
+   * NAMED `@page` rule and the print page's root carries the attribute that
+   * selects it. Delete either and the printout silently reverts to portrait
+   * with its right-hand columns cut off — silently, because nothing on screen
+   * changes and no test of the component tree would notice.
+   */
+  it("prints the rep's leads landscape, by a named page rule and an attribute", () => {
+    expect(print).toContain("@page leads-landscape");
+    expect(print).toContain("size: landscape");
+    expect(print).toMatch(/\[data-print-landscape\]\s*\{[\s\S]*?page:\s*leads-landscape/);
+    expect(repPrint).toContain("data-print-landscape");
+  });
+
+  /*
+   * ⚠ AND IT IS NAMED RATHER THAN APPLIED TO `@page` AT LARGE. The `@media
+   * print` block is deliberately global — every screen in the app prints
+   * through it — so rotating the bare `@page` would rotate the staff leads
+   * report and every other printed screen, none of which asked for it. The
+   * unnamed rule must therefore still be the portrait 14mm one.
+   */
+  it("leaves every other printed screen portrait", () => {
+    expect(print).toMatch(/@page\s*\{\s*margin:\s*14mm/);
+    expect(src("app/(app)/leads/report/page.tsx")).not.toContain(
+      "data-print-landscape",
+    );
+  });
+
+  /*
+   * ON PAPER THE NOWRAP AND THE MIN-WIDTH ARE RELEASED, which is the half
+   * specific to the printout: a printer has no scrollbar, so what does not fit
+   * is cut off rather than scrolled. Landscape makes the fit comfortable; these
+   * two are what make it a fit at all.
+   */
+  it("releases the screen's nowrap and min-width for paper", () => {
+    expect(repPrint).toContain("print:min-w-0");
+    expect(repPrint).toContain("print:whitespace-normal");
+  });
+
+  /* 0081 added columns and must not have disturbed any of the guarantees the
+     rest of this file exists for. */
+  it("leaves the mask, the single read path and the unpaginated printout intact", () => {
+    expect(repPrint).toContain("myLeads");
+    expect(repPrint).not.toContain('from("leads")');
+    expect(repPrint).not.toContain("createClient");
+    expect(repPrint).toContain("Hidden");
+    expect(repPrint).not.toContain("auditWindow");
+    // ⚠ And no mask is applied in a component for any of the eight. The mask
+    // lives in `my_leads()`; a `lead.masked ?` around a Format column here
+    // would be a NEW rule invented in the view layer.
+    for (const [, field] of COLUMNS) {
+      expect(list).not.toContain(`lead.masked ? "Hidden" : (${field}`);
+      expect(repPrint).not.toContain(`lead.masked ? "Hidden" : (${field}`);
+    }
+  });
+});

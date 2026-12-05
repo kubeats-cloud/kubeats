@@ -421,6 +421,43 @@
     break-inside: avoid;
   }
 
+  /*
+   * ⚠ ONE ROUTE PRINTS LANDSCAPE, AND IT HAS TO BE OPTED INTO RATHER THAN
+   * GLOBAL. The rep's leads table has carried sixteen columns since migration
+   * 0081 added the eight Format ones, and sixteen columns do not fit across a
+   * portrait sheet: a printer has no scrollbar, so what does not fit is simply
+   * CUT OFF — the same failure mode the `.table-frame` rule above exists to
+   * prevent, in the other axis. Landscape gives 277mm of usable width against
+   * portrait's 190mm.
+   *
+   * It is NOT applied to `@page` at large, which is why this is a NAMED page
+   * rule plus a `page` property rather than one more declaration in the block
+   * at the foot. `@media print` here is deliberately global (see this block's
+   * header), so rotating the bare `@page` would rotate the staff leads report,
+   * the activity exports and every other screen somebody prints — none of which
+   * asked for it, and all of which read better portrait.
+   *
+   * ⚠ THE TWO HALVES ARE A PAIR AND NEITHER WORKS ALONE: the rule below names
+   * the page, and `src/app/(app)/leads/print/page.tsx` carries
+   * `data-print-landscape` on its root. Delete either and the printout silently
+   * reverts to portrait with its right-hand columns missing — silently, because
+   * nothing on screen changes and no test of the component tree would notice.
+   * `tests/unit/leads-print.test.ts` asserts both halves for that reason.
+   *
+   * The margin is tightened to 10mm from the 14mm the unnamed page takes: a
+   * named page rule does not inherit the other's declarations, so this has to
+   * state its own, and the extra 8mm of width is worth having when sixteen
+   * columns are competing for it.
+   */
+  @page leads-landscape {
+    size: landscape;
+    margin: 10mm;
+  }
+
+  [data-print-landscape] {
+    page: leads-landscape;
+  }
+
   a[href] {
     text-decoration: none;
     color: inherit;

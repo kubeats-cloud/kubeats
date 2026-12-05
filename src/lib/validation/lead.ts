@@ -45,6 +45,19 @@ import { z } from "zod";
  * "SOU"; everything downstream of here says "source", because "SOU" means
  * nothing to the next person to read this code. This table is the one place the
  * translation happens.
+ *
+ * ⚠ TWO SPELLINGS MAP TO `registration_date`, AND THE WRONG ONE IS THE
+ * CLIENT'S. Their export's heading reads "Registation Date" — no `r` in the
+ * middle — and we do not own that spelling: it is produced by their report
+ * builder, and asking them to correct it would make every file exported before
+ * they did so unreadable. So both are recognised and the misspelling is listed
+ * FIRST, because it is the one every real file carries. The COLUMN is spelled
+ * correctly; the typo lives only here, which is exactly where the SOU ->
+ * `source_name` translation lives and for the same reason.
+ *
+ * `headerColumnsIn()` is first-wins per FIELD, so a sheet that somehow carried
+ * both headings takes the leftmost and the second is ignored rather than
+ * overriding it.
  */
 export const LEAD_COLUMNS = {
   "registered name": "name",
@@ -58,6 +71,18 @@ export const LEAD_COLUMNS = {
   "candidate id": "candidate_id",
   programs: "programs",
   "admission status": "admission_status",
+  // The eight Format columns (migration 0081). Additive: every heading above
+  // keeps its exact key, so a file that carries none of these imports as it
+  // always did, with eight nulls.
+  "registation date": "registration_date",
+  "registration date": "registration_date",
+  "verification status": "verification_status",
+  "form initiated": "form_initiated",
+  "application id": "application_id",
+  "counsellor status": "counsellor_status",
+  "counsellor name": "counsellor_name",
+  "exam given": "exam_given",
+  "interview given": "interview_given",
 } as const satisfies Record<string, keyof LeadRow>;
 
 export type LeadField = (typeof LEAD_COLUMNS)[keyof typeof LEAD_COLUMNS];
@@ -77,7 +102,21 @@ export type LeadField = (typeof LEAD_COLUMNS)[keyof typeof LEAD_COLUMNS];
  */
 export const REQUIRED_COLUMNS: readonly LeadField[] = ["name", "source_name"];
 
-/** Our column name -> the client's, for an error message a person can act on. */
+/**
+ * Our column name -> the client's, for an error message a person can act on.
+ *
+ * ⚠ `Record<LeadField, …>`, SO TYPESCRIPT FORCES AN ENTRY FOR EVERY COLUMN.
+ * That is the point of the type and not a formality: a field added to
+ * `LEAD_COLUMNS` with no heading here would compile only if this were partial,
+ * and `REQUIRED_COLUMNS`' error message and `LEAD_SHEET_HEADINGS` both index
+ * into it — so the gap would surface as "that file is missing the “undefined”
+ * column" in front of an admin holding the file.
+ *
+ * `registration_date` is given the client's own misspelling, "Registation
+ * Date", because this map exists to tell a person which column to look for in
+ * THEIR spreadsheet. Printing the corrected spelling here would send them
+ * hunting for a heading their export does not contain.
+ */
 const CLIENT_HEADINGS: Record<LeadField, string> = {
   name: "Registered Name",
   email: "Registered Email",
@@ -90,6 +129,14 @@ const CLIENT_HEADINGS: Record<LeadField, string> = {
   candidate_id: "Candidate id",
   programs: "Programs",
   admission_status: "Admission Status",
+  registration_date: "Registation Date",
+  verification_status: "Verification Status",
+  form_initiated: "Form Initiated",
+  application_id: "Application Id",
+  counsellor_status: "Counsellor Status",
+  counsellor_name: "Counsellor Name",
+  exam_given: "Exam Given",
+  interview_given: "Interview Given",
 };
 
 /**
@@ -290,6 +337,29 @@ export const leadRowSchema = z.object({
   candidate_id: cell,
   programs: cell,
   admission_status: cell,
+  /*
+   * The eight Format columns (migration 0081). Same `cell` as every field above
+   * — which means the SAME `.optional()`, and that is the half that matters
+   * here more than anywhere: every file the client has sent so far carries NONE
+   * of these eight headings, so `parseLeadSheet()` builds a row object missing
+   * all eight keys. Without `.optional()` zod would require them, fail the
+   * parse, skip the row and count it — and a 480-row file would import as zero
+   * under the message "that spreadsheet has a header row but no data rows under
+   * it", which is the exact bug `cell`'s own comment records for Programs.
+   *
+   * `registration_date` is text, not a date, all the way down: the column in
+   * 0081 is `text` because Meritto writes whatever the report author's locale
+   * produced, and parsing it here would mean deciding that "28/11/2026" is the
+   * 28th rather than refusing — a guess we would then store as fact.
+   */
+  registration_date: cell,
+  verification_status: cell,
+  form_initiated: cell,
+  application_id: cell,
+  counsellor_status: cell,
+  counsellor_name: cell,
+  exam_given: cell,
+  interview_given: cell,
 });
 
 export type LeadRow = {
@@ -304,6 +374,14 @@ export type LeadRow = {
   candidate_id: string | null;
   programs: string | null;
   admission_status: string | null;
+  registration_date: string | null;
+  verification_status: string | null;
+  form_initiated: string | null;
+  application_id: string | null;
+  counsellor_status: string | null;
+  counsellor_name: string | null;
+  exam_given: string | null;
+  interview_given: string | null;
 };
 
 /**
