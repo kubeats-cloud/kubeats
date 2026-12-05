@@ -1,7 +1,12 @@
 import { PageHeader } from "@/components/page-header";
 import { ErrorState } from "@/components/states";
-import { requireStaff } from "@/lib/admin";
+import { listTeamMembers, requireStaff } from "@/lib/admin";
 import { listReps } from "@/lib/closing-report";
+import { todayISO } from "@/lib/dates";
+import {
+  getFieldActivityModel,
+  resolveFieldRange,
+} from "@/lib/field-activity-report";
 import { listCallStatusCatalogue } from "@/lib/statuses";
 import { exportRangeSchema } from "@/lib/validation/export";
 import { getActivityReportModel } from "@/lib/exports/activity-export";
@@ -25,6 +30,7 @@ import { RepActivityBox } from "@/components/activity/rep-activity-box";
 import { CallActivityBox } from "@/components/activity/call-activity-box";
 import { PipelineBox } from "@/components/activity/pipeline-box";
 import { InstituteActivityBox } from "@/components/activity/institute-activity-box";
+import { FieldActivityBox } from "@/components/activity/field-activity-box";
 
 export const metadata = { title: "Activity" };
 
@@ -32,8 +38,9 @@ const first = (value: string | string[] | undefined) =>
   typeof value === "string" && value !== "" ? value : undefined;
 
 /**
- * The Activity tab: Rep Activity, Call Activity, Pipeline by Rep and
- * Institute-Wise Activity, as four switchable cards over one report region.
+ * The Activity tab: Rep Activity, Call Activity, Pipeline by Rep,
+ * Institute-Wise Activity and Daily Field Activity, as five switchable cards
+ * over one report region.
  *
  * ⚠ CONSOLIDATION, NOT A REBUILD. Every report here reads from the SAME
  * model function, renders the SAME table component and downloads from the
@@ -45,7 +52,7 @@ const first = (value: string | string[] | undefined) =>
  * this (`/api/export/pipeline`, explicitly allowed by the brief because the
  * screen had none).
  *
- * ALL FOUR ARE FETCHED ON EVERY LOAD, each under its own query-param names,
+ * ALL FIVE ARE FETCHED ON EVERY LOAD, each under its own query-param names,
  * so switching cards (`ActivityTabs`) never has to fetch anything and never
  * navigates. See that component's header comment for the one subtlety this
  * buys: the visible tab can drift from `?tab=` between navigations, so every
@@ -60,9 +67,16 @@ const first = (value: string | string[] | undefined) =>
  *                         (prefixed here — see pipeline-box.tsx)
  *   Institute-Wise        from / to / sort / dir / page / member / campus / q
  *                         (bare, unchanged — see institute-activity-box.tsx)
+ *   Daily Field Activity  fa_range / fa_from / fa_to / fa_campus / fa_tl /
+ *                         fa_rep (every one `fa_`-prefixed — the bare from/to
+ *                         are Institute-Wise's, so an unprefixed range here
+ *                         would silently re-filter that report too)
  *
  * Staff-reachable: an admin sees the whole company and a team lead sees their
- * own team, because every model below reads under RLS. The gate is
+ * own team, because every model below reads under RLS. Daily Field Activity
+ * adds a second, redundant guard for the same thing: its RPC refuses a caller
+ * who is neither an admin nor a team lead, so that report stays unreachable
+ * even if this page's gate were ever loosened. The gate is
  * `requireStaff()`; it decides who may be on this screen at all, never which
  * rows they get. `/activity` is in `STAFF_PATHS`, so a rep is turned away by
  * the proxy before this page runs.
@@ -108,6 +122,35 @@ export default async function ActivityPage(props: PageProps<"/activity">) {
   const repCampus = resolveCampusFilter(campuses, first(searchParams.repCampus));
   const pipeCampus = resolveCampusFilter(campuses, first(searchParams.pipeCampus));
   const instituteCampus = resolveCampusFilter(campuses, first(searchParams.campus));
+  const fieldCampus = resolveCampusFilter(campuses, first(searchParams.fa_campus));
+
+  /*
+   * DAILY FIELD ACTIVITY — its own `fa_`-prefixed namespace, resolved here.
+   *
+   * ⚠ THE RANGE IS RESOLVED SERVER-SIDE, AND NEVER COMES BACK EMPTY.
+   * `resolveFieldRange()` computes a preset's dates from `todayISO()` — the
+   * app's one definition of "today", in Asia/Kolkata — and falls back to this
+   * month WITH a notice for anything it cannot read. The case that forced
+   * that: a date input hands back `0026-11-02` when somebody types "26" into
+   * the year box, which is a real calendar date, passes every pattern check,
+   * and produces an empty report that reads like a quiet month rather than
+   * like a typo.
+   *
+   * `today` is also passed down, so the highlighted column is the SERVER's
+   * idea of today. Resolving it in the browser would put the viewer's own
+   * timezone in charge of which column is marked.
+   */
+  const today = todayISO();
+  const fieldRange = resolveFieldRange(
+    {
+      range: first(searchParams.fa_range),
+      from: first(searchParams.fa_from),
+      to: first(searchParams.fa_to),
+    },
+    today,
+  );
+  const fieldTeamLead = first(searchParams.fa_tl) ?? "";
+  const fieldRep = first(searchParams.fa_rep) ?? "";
 
   /** Everything on the URL except the keys named, as a fresh object. */
   function without(...keys: string[]): Record<string, string> {
@@ -163,6 +206,30 @@ export default async function ActivityPage(props: PageProps<"/activity">) {
   // performance mistake review/page.tsx's own comment calls out.
   const [reps, catalogue] = await Promise.all([listReps(), listCallStatusCatalogue()]);
 
+  /*
+   * The two option lists only this report needs.
+   *
+   * TEAM LEADS, ADMIN ONLY — and the roster is only READ for an admin, since
+   * `listTeamMembers()` walks every page of `profiles` and a team lead has no
+   * team to pick between. There is no `listTeamLeads()`; filtering the roster
+   * by role is what `/team/hierarchy` already does.
+   *
+   * REPS, NARROWED BY THE CAMPUS FILTER when one is set. With none set this
+   * reuses the list already fetched above rather than asking twice — a team
+   * lead's list is `supervises()`-scoped by RLS either way, so this is a
+   * display filter inside that and never the boundary.
+   */
+  const [fieldTeamLeads, fieldReps] = await Promise.all([
+    gate.isAdmin
+      ? listTeamMembers().then((members) =>
+          members
+            .filter((member) => member.role === "team_lead")
+            .map((member) => ({ id: member.id, name: member.name })),
+        )
+      : Promise.resolve([] as { id: string; name: string }[]),
+    fieldCampus ? listReps(fieldCampus) : Promise.resolve(reps),
+  ]);
+
   const { filters: callFilters, notices: callNotices } = parseCallActivityFilters(
     {
       from: first(searchParams.callFrom),
@@ -174,7 +241,13 @@ export default async function ActivityPage(props: PageProps<"/activity">) {
     catalogue,
   );
 
-  const [repResult, callResult, pipelineResult, instituteResult] = await Promise.all([
+  const [
+    repResult,
+    callResult,
+    pipelineResult,
+    instituteResult,
+    fieldResult,
+  ] = await Promise.all([
     repParsed.success
       ? getActivityReportModel(
           { start: repRange.start, end: repRange.end },
@@ -213,13 +286,27 @@ export default async function ActivityPage(props: PageProps<"/activity">) {
           campus: instituteCampus,
         })
       : Promise.resolve(null),
+    /*
+     * ⚠ NO `parsed.success` BRANCH, unlike the four above, and that is the
+     * difference `resolveFieldRange()` buys. The other reports hard-error on a
+     * bad range and offer a way back; this one always HAS a usable range, with
+     * a notice when the URL asked for something else — so there is no failure
+     * path here to write an error result for.
+     */
+    getFieldActivityModel(gate.supabase, {
+      from: fieldRange.from,
+      to: fieldRange.to,
+      campus: fieldCampus || null,
+      teamLead: fieldTeamLead || null,
+      rep: fieldRep || null,
+    }),
   ]);
 
   return (
     <>
       <PageHeader
         title="Activity"
-        description="Rep Activity, Call Activity, Pipeline by Rep and Institute-Wise Activity, in one place."
+        description="Rep Activity, Call Activity, Pipeline by Rep, Institute-Wise Activity and Daily Field Activity, in one place."
       />
 
       <ActivityTabs
@@ -280,6 +367,24 @@ export default async function ActivityPage(props: PageProps<"/activity">) {
             member={first(searchParams.member)}
             campus={instituteCampus}
             result={instituteResult}
+          />
+        }
+        field={
+          <FieldActivityBox
+            result={fieldResult}
+            preset={fieldRange.preset}
+            from={fieldRange.from}
+            to={fieldRange.to}
+            notice={fieldRange.notice}
+            today={today}
+            campuses={campuses}
+            campus={fieldCampus ?? ""}
+            teamLeads={fieldTeamLeads}
+            teamLead={fieldTeamLead}
+            reps={fieldReps.map((r) => ({ id: r.id, name: r.name }))}
+            rep={fieldRep}
+            role={gate.isAdmin ? "admin" : "team_lead"}
+            extraParams={{ tab: "field" }}
           />
         }
       />

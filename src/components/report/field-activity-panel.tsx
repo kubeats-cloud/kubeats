@@ -1,0 +1,349 @@
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import {
+  ExternalLinkIcon,
+  FileSpreadsheetIcon,
+  SearchIcon,
+  TriangleAlertIcon,
+} from "lucide-react";
+import Link from "next/link";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
+import { auditWindow } from "@/lib/audit-pagination";
+import { createClient } from "@/lib/supabase/client";
+import {
+  describeDetailRow,
+  fieldDetailExportHref,
+  getFieldActivityDetail,
+  searchDetailRows,
+  type FieldActivityDetailView,
+  type FieldDetailScope,
+} from "@/lib/field-activity-report";
+
+/**
+ * The drill-down behind one clicked number.
+ *
+ * ⚠ REACT STATE, NOT A ROUTE. The spec is explicit that closing the panel must
+ * leave the report's filters and scroll position exactly as they were — so
+ * this is a Sheet over the page, opened by a callback, and nothing it does
+ * touches the URL. A `router.push` would re-run the server page, rebuild a
+ * 95-column grid and land the reader back at the top of it.
+ *
+ * ⚠ IT FETCHES FROM THE BROWSER, and that is safe for the same reason the
+ * screen is: `field_activity_detail()` is SECURITY INVOKER, it refuses anybody
+ * who is not an admin or a team lead, and it refuses a rep the caller does not
+ * supervise. The browser client carries the ANON key, so RLS applies to every
+ * row it reads — exactly as it does server-side. There is no elevated key
+ * anywhere on this path.
+ *
+ * ⚠ THE RECORD COUNT IS CHECKED AGAINST THE NUMBER THAT WAS CLICKED. A
+ * drill-down that disagrees with its own figure is worse than none: a client
+ * sees two numbers, both plausible, and nothing says which is wrong. So the
+ * clicked figure travels in `scope.expected` and the panel SAYS SO when the
+ * rows do not match it, rather than quietly rendering a different list.
+ *
+ * PAGINATION IS IN MEMORY, via `auditWindow` — the same clamping six other
+ * screens use, so a page beyond the end lands on the last one rather than on
+ * an empty list. The rows for one clicked number are at most a few hundred and
+ * arrive in a single RPC call, so paging them again over the network would be
+ * a round trip to show data the browser already holds.
+ */
+
+const PAGE_SIZE = 25;
+
+type Phase =
+  | { phase: "loading" }
+  | { phase: "error"; message: string }
+  | { phase: "ready"; rows: FieldActivityDetailView[] };
+
+const LOADING: Phase = { phase: "loading" };
+
+/**
+ * A stable empty array.
+ *
+ * `useMemo` over `phase === "ready" ? rows : []` would see a fresh literal on
+ * every render and recompute the search every time — which is the same bug as
+ * having no memo at all, wearing a memo's clothes.
+ */
+const NO_ROWS: FieldActivityDetailView[] = [];
+
+export function FieldActivityPanel({
+  scope,
+  filters,
+  onClose,
+}: {
+  /** Null when nothing is open — the Sheet stays closed and nothing fetches. */
+  scope: FieldDetailScope | null;
+  filters: { campus?: string | null; teamLead?: string | null };
+  onClose: () => void;
+}) {
+  /**
+   * ⚠ BOTH STATES CARRY THE SCOPE KEY THEY BELONG TO, AND NOTHING IS RESET BY
+   * AN EFFECT.
+   *
+   * The obvious shape — three `setState` calls at the top of the fetch effect
+   * to clear the rows, the search and the page — is a cascading render on
+   * every click and is what `react-hooks/set-state-in-effect` is warning
+   * about. Stamping each piece of state with the key it was produced for and
+   * comparing during render gets the same behaviour with no extra pass: when
+   * the reader clicks a different cell, `key` changes, last cell's rows stop
+   * matching, and the panel reads as loading with an empty search again —
+   * derived, not re-assigned.
+   */
+  const key = scope ? `${scope.rep ?? "all"}|${scope.from}|${scope.to}` : null;
+
+  const [loaded, setLoaded] = useState<{ key: string; phase: Phase } | null>(null);
+  const [search, setSearch] = useState({ key: "", text: "", page: 1 });
+
+  const state: Phase = loaded && loaded.key === key ? loaded.phase : LOADING;
+  const query = search.key === key ? search.text : "";
+  const page = search.key === key ? search.page : 1;
+
+  useEffect(() => {
+    if (!scope || !key) return;
+    let live = true;
+
+    void (async () => {
+      const result = await getFieldActivityDetail(createClient(), {
+        rep: scope.rep,
+        from: scope.from,
+        to: scope.to,
+        campus: filters.campus,
+        teamLead: filters.teamLead,
+      });
+      // The reader may have closed the panel or clicked another cell while
+      // this was in flight; writing then would show one cell's rows under
+      // another cell's heading. The key check during render would catch it
+      // too — this just avoids the pointless state write.
+      if (!live) return;
+      setLoaded({
+        key,
+        phase: result.ok
+          ? { phase: "ready", rows: result.rows.map(describeDetailRow) }
+          : { phase: "error", message: result.error },
+      });
+    })();
+
+    return () => {
+      live = false;
+    };
+    // `key` rather than `scope` or `filters`: both objects are rebuilt on
+    // every render of the grid above, and depending on them would refetch for
+    // ever. The key is the only thing that actually changes the query.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+
+  const all = state.phase === "ready" ? state.rows : NO_ROWS;
+  const filtered = useMemo(() => searchDetailRows(all, query), [all, query]);
+  const window = auditWindow(String(page), filtered.length, PAGE_SIZE);
+  const visible = filtered.slice(window.from, window.to + 1);
+
+  const setQuery = (text: string) =>
+    setSearch({ key: key ?? "", text, page: 1 });
+  const setPage = (next: number) =>
+    setSearch({ key: key ?? "", text: query, page: next });
+
+  const mismatch =
+    state.phase === "ready" && scope !== null && all.length !== scope.expected;
+
+  return (
+    <Sheet open={scope !== null} onOpenChange={(open) => !open && onClose()}>
+      <SheetContent
+        side="right"
+        /*
+         * ⚠ `data-[side=right]:w-full`, NOT A BARE `w-full`. The primitive
+         * sizes a right-hand sheet with `data-[side=right]:w-3/4`, and
+         * tailwind-merge treats a base utility and a variant of it as
+         * different keys — so a plain `w-full` here loses to that variant and
+         * the phone gets a 75%-wide sheet with the report showing through
+         * beside it. Matching the variant is what actually overrides it.
+         *
+         * Full width below `sm` (the mobile sheet the spec asks for), then
+         * capped at `2xl` — wider than the primitive's `sm:max-w-sm`, because
+         * a row carries ten fields and that default is too narrow to read one.
+         */
+        className="gap-0 p-0 data-[side=right]:w-full sm:data-[side=right]:max-w-2xl"
+      >
+        <SheetHeader className="border-b">
+          <SheetTitle className="pr-10">{scope?.title ?? "Visits"}</SheetTitle>
+          <SheetDescription>
+            {state.phase === "loading"
+              ? "Loading…"
+              : state.phase === "error"
+                ? "Could not load these visits."
+                : query.trim() !== "" && filtered.length !== all.length
+                  ? `Showing ${filtered.length} of ${all.length} record${all.length === 1 ? "" : "s"}`
+                  : `${all.length} record${all.length === 1 ? "" : "s"}`}
+          </SheetDescription>
+        </SheetHeader>
+
+        {/*
+          ⚠ THE PANEL SAYS SO WHEN IT DISAGREES WITH THE NUMBER THAT WAS
+          CLICKED. This should never render — the RPC's predicate is the
+          grid's — and that is exactly why it is here rather than trusted: the
+          failure it guards is silent, and a client who spots it before we do
+          has no way to tell which of the two figures is right.
+        */}
+        {mismatch && (
+          <p className="border-warning-subtle bg-warning-subtle text-warning-subtle-foreground m-4 flex items-start gap-2 rounded-md border px-3 py-2 text-xs">
+            <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+            <span>
+              This panel lists {all.length} visit{all.length === 1 ? "" : "s"}{" "}
+              but the report counted {scope?.expected}. Please report this —
+              the two should always agree.
+            </span>
+          </p>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2 border-b p-4">
+          <div className="relative min-w-0 flex-1">
+            <SearchIcon
+              className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2"
+              aria-hidden
+            />
+            <Input
+              className="h-10 pl-8"
+              placeholder="Search institute, purpose, status…"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              aria-label="Search these visits"
+            />
+          </div>
+          {scope && (
+            /*
+              ⚠ THE WHOLE CLICKED SCOPE, NOT THE SEARCH RESULT. The search box
+              narrows what is on screen; the download is the number that was
+              clicked, because that number is what the reader is taking away.
+              A download that silently followed the search would be a different
+              figure under the same name.
+            */
+            <Button asChild variant="outline" className="h-10">
+              <a href={fieldDetailExportHref(scope, filters)} download>
+                <FileSpreadsheetIcon className="size-4" aria-hidden />
+                Download Excel
+              </a>
+            </Button>
+          )}
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          {state.phase === "loading" ? (
+            <p className="text-muted-foreground p-4 text-sm">Loading visits…</p>
+          ) : state.phase === "error" ? (
+            <p className="text-danger p-4 text-sm">{state.message}</p>
+          ) : visible.length === 0 ? (
+            <p className="text-muted-foreground p-4 text-sm">
+              {all.length === 0
+                ? "No visits in this scope."
+                : "No visit matches that search."}
+            </p>
+          ) : (
+            <ul className="divide-border divide-y">
+              {visible.map((row) => (
+                <li key={row.planId} className="p-4">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium break-words">
+                        {row.instituteName}
+                      </p>
+                      <p className="text-muted-foreground mt-0.5 text-xs">
+                        {/* Only when the panel can span people — on a single
+                            rep's cell the name is already in the heading. */}
+                        {scope?.multiRep && <>{row.repName} · </>}
+                        {row.date} · {row.purpose}
+                      </p>
+                    </div>
+                    <Badge variant="neutral" className="shrink-0">
+                      {row.status}
+                    </Badge>
+                  </div>
+
+                  <dl className="mt-2 grid grid-cols-3 gap-2 text-xs">
+                    <Fact label="Check-in" value={row.checkin} />
+                    <Fact label="Check-out" value={row.checkout} />
+                    <Fact label="Duration" value={row.duration} />
+                  </dl>
+
+                  {row.remarks && (
+                    <p className="text-muted-foreground mt-2 text-xs break-words">
+                      {row.remarks}
+                    </p>
+                  )}
+
+                  {/* Only when there is one. An empty "Follow-up: —" row on
+                      every closed visit is noise in a list this dense. */}
+                  {row.followUp && (
+                    <p className="mt-2 text-xs">
+                      <span className="text-muted-foreground">Follow-up: </span>
+                      {row.followUp}
+                    </p>
+                  )}
+
+                  {/* Only when a report was actually filed. An arrival with no
+                      visit row has nothing at /review/[id] to open. */}
+                  {row.visitId && (
+                    <Link
+                      prefetch={false}
+                      href={`/review/${row.visitId}`}
+                      className="text-primary mt-2 inline-flex items-center gap-1 text-xs hover:underline"
+                    >
+                      View Complete Visit Report
+                      <ExternalLinkIcon className="size-3" aria-hidden />
+                    </Link>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        {window.pages > 1 && (
+          <div className="flex items-center justify-between gap-2 border-t p-4">
+            <span className="text-muted-foreground text-xs">
+              Page {window.page} of {window.pages}
+            </span>
+            <div className="flex gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                className="h-9"
+                disabled={window.page <= 1}
+                onClick={() => setPage(window.page - 1)}
+              >
+                Previous
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                className="h-9"
+                disabled={window.page >= window.pages}
+                onClick={() => setPage(window.page + 1)}
+              >
+                Next
+              </Button>
+            </div>
+          </div>
+        )}
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+function Fact({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-muted-foreground text-[11px]">{label}</dt>
+      <dd className="truncate tabular-nums">{value}</dd>
+    </div>
+  );
+}

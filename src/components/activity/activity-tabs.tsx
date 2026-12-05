@@ -9,14 +9,15 @@ import {
 } from "@/components/activity/activity-tabs-meta";
 
 /**
- * The container the four reports share.
+ * The container the five reports share.
  *
- * ⚠ CARD SWITCHING IS LOCAL STATE, NOT NAVIGATION. The four report panels
- * (`rep`/`call`/`pipeline`/`institute`) are fetched and rendered server-side
- * once, on the Activity page's own load — this component only decides which
- * ONE is visible, via a plain `useState` and the `hidden` attribute on its
- * siblings. Clicking a card never calls `router.push` and never re-renders
- * the page, which is what "swaps the report in place" means here.
+ * ⚠ CARD SWITCHING IS LOCAL STATE, NOT NAVIGATION. The five report panels
+ * (`rep`/`call`/`pipeline`/`institute`/`field`) are fetched and rendered
+ * server-side once, on the Activity page's own load — this component only
+ * decides which ONE is visible, via a plain `useState` and the `hidden`
+ * attribute on its siblings. Clicking a card never calls `router.push` and
+ * never re-renders the page, which is what "swaps the report in place" means
+ * here.
  *
  * `initialTab` seeds the state from `?tab=`, so a report's own Apply/Clear/
  * sort/page link — which DOES navigate, because it needs fresh server data —
@@ -31,12 +32,14 @@ export function ActivityTabs({
   call,
   pipeline,
   institute,
+  field,
 }: {
   initialTab?: ActivityTabKey;
   rep: React.ReactNode;
   call: React.ReactNode;
   pipeline: React.ReactNode;
   institute: React.ReactNode;
+  field: React.ReactNode;
 }) {
   const [tab, setTab] = useState<ActivityTabKey>(initialTab);
   const panels: Record<ActivityTabKey, React.ReactNode> = {
@@ -44,6 +47,7 @@ export function ActivityTabs({
     call,
     pipeline,
     institute,
+    field,
   };
 
   return (

@@ -69,6 +69,15 @@ const TABLES = [
   "components/report/activity-grid-table.tsx",
   "components/report/daily-status-history.tsx",
   "components/report/daily-status-report-table.tsx",
+  /*
+   * The Daily Field Activity grid (the Activity tab's fifth card). It has the
+   * widest body of any table here — three sub-columns per day, so 95 of them
+   * over a month — and TWO frozen columns rather than one: `stickyFirstColumn`
+   * pins Rep Name and the grid pins Total Meetings itself at `left-40`, which
+   * the frame knows nothing about. It is on this list for the reason the list
+   * exists: a new table must not quietly ship the old inert header.
+   */
+  "components/report/field-activity-table.tsx",
   "components/report/institute-presence-table.tsx",
   "components/report/institute-status-activity-table.tsx",
   "components/report/rep-institute-table.tsx",

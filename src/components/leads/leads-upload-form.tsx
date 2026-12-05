@@ -162,7 +162,7 @@ export function LeadsUploadForm({
             aria-describedby="leads-file-hint"
           />
           <p id="leads-file-hint" className="text-muted-foreground text-xs">
-            The leads sheet is found by its column headings, whichever tab it's on. The file itself is never uploaded or stored — only the rows are
+            The leads sheet is found by its column headings, whichever tab it&rsquo;s on. The file itself is never uploaded or stored — only the rows are
           </p>
         </div>
 

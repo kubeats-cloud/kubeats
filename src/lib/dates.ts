@@ -155,6 +155,35 @@ export function formatTime(value: string | Date | null | undefined): string {
 }
 
 /**
+ * "02:15 PM" — the same instant as `formatTime`, on a 12-hour clock.
+ *
+ * The field activity report is read by a client who asked for arrival and
+ * departure times the way a watch shows them. Everything else in the app uses
+ * `formatTime`'s 24-hour form and keeps it.
+ *
+ * ⚠ DERIVED FROM THE h23 HOUR, NOT ASKED OF A LOCALE, and that is the same
+ * decision the MONTHS table above makes for the same reason. `hour12: true`
+ * would make the day-period text whatever CLDR currently says — "AM", "am",
+ * "a.m." — so the output would depend on which ICU each end happens to ship,
+ * which is precisely how en-GB's September became "Sept" in 2022 and how a
+ * server and a browser come to render the same instant differently. "AM" and
+ * "PM" are literals here and cannot move.
+ *
+ * Midnight is "12:00 AM" and noon is "12:00 PM", the convention a reader
+ * expects; the hour keeps its leading zero so a column of times stays aligned.
+ */
+export function formatTime12(value: string | Date | null | undefined): string {
+  const date = toDate(value);
+  if (!date) return "";
+  const { hour, minute } = fieldsOf(date);
+  const h24 = Number(hour);
+  const suffix = h24 < 12 ? "AM" : "PM";
+  // 0 -> 12, 13..23 -> 1..11, everything else unchanged.
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${String(h12).padStart(2, "0")}:${minute} ${suffix}`;
+}
+
+/**
  * A Postgres `time` column ("14:15:00") or an instant, as "14:15".
  *
  * `formatTime` reads an instant; a bare time has no date to parse, and

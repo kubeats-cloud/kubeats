@@ -3,9 +3,9 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 /**
- * The Activity tab: Rep Activity, Call Activity, Pipeline by Rep and
- * Institute-Wise Activity, consolidated into one admin screen as four
- * switchable cards over one report region.
+ * The Activity tab: Rep Activity, Call Activity, Pipeline by Rep,
+ * Institute-Wise Activity and Daily Field Activity, consolidated into one
+ * admin screen as five switchable cards over one report region.
  *
  * Same testing shape as `call-activity-relocation.test.ts`: the
  * codebase's existing convention for a feature made of mostly wiring is to
@@ -26,6 +26,13 @@ const repBox = read("src/components/activity/rep-activity-box.tsx");
 const callBox = read("src/components/activity/call-activity-box.tsx");
 const pipelineBox = read("src/components/activity/pipeline-box.tsx");
 const instituteBox = read("src/components/activity/institute-activity-box.tsx");
+const fieldBox = read("src/components/activity/field-activity-box.tsx");
+const fieldTable = read("src/components/report/field-activity-table.tsx");
+const fieldFilters = read("src/components/report/field-activity-filters.tsx");
+const fieldGrid = read("src/components/report/field-activity-grid.tsx");
+const fieldPanel = read("src/components/report/field-activity-panel.tsx");
+/** The muted zero treatment, named once so the test cannot drift from it. */
+const COUNT_ZERO = "COUNT_ZERO_CLASS";
 const toolbar = read("src/components/activity/activity-toolbar.tsx");
 const collapsible = read("src/components/activity/collapsible-section.tsx");
 const pipelineExportRoute = read("src/app/api/export/pipeline/route.ts");
@@ -43,8 +50,15 @@ describe("ActivityTabs: card switching is local state, not navigation", () => {
     expect(activityTabs).not.toContain("fetch(");
   });
 
-  it("renders all four panels and hides the other three with `hidden`, never unmounting them", () => {
+  it("renders all five panels and hides the other four with `hidden`, never unmounting them", () => {
     expect(activityTabs).toContain("hidden={tab !== card.key}");
+    // Every panel is a named prop, so a card with no panel is a type error
+    // rather than an empty region.
+    for (const panel of ["rep", "call", "pipeline", "institute", "field"]) {
+      expect(activityTabs).toMatch(
+        new RegExp(`^\\s*${panel}: React\\.ReactNode;$`, "m"),
+      );
+    }
   });
 
   it("Rep Activity is the default tab", () => {
@@ -58,6 +72,7 @@ describe("ActivityTabs: card switching is local state, not navigation", () => {
       ["call", "Call Activity"],
       ["pipeline", "Pipeline by Rep"],
       ["institute", "Institute-Wise Activity"],
+      ["field", "Daily Field Activity"],
     ]) {
       expect(activityTabsMeta).toContain(`key: "${key}"`);
       expect(activityTabsMeta).toContain(`label: "${label}"`);
@@ -82,13 +97,13 @@ describe("ActivityTabs: card switching is local state, not navigation", () => {
   });
 });
 
-describe("the Activity page: fetches all four reports, defaults to Rep Activity", () => {
+describe("the Activity page: fetches all five reports, defaults to Rep Activity", () => {
   it("seeds ActivityTabs from ?tab=, falling back to the default", () => {
     expect(activityPage).toContain("initialTab={initialTab}");
     expect(activityPage).toContain("DEFAULT_ACTIVITY_TAB");
   });
 
-  it("gates on staff, so a team lead gets the same four reports scoped by RLS", () => {
+  it("gates on staff, so a team lead gets the same five reports scoped by RLS", () => {
     expect(activityPage).toContain("const gate = await requireStaff();");
     expect(activityPage).not.toMatch(/requireAdmin/);
   });
@@ -98,18 +113,27 @@ describe("the Activity page: fetches all four reports, defaults to Rep Activity"
     expect(activityPage).toContain("getCallActivityReport(");
     expect(activityPage).toContain("getInstituteStatusModel(");
     expect(activityPage).toContain("getInstituteStatusActivityModel(");
+    expect(activityPage).toContain("getFieldActivityModel(");
   });
 
-  it("uses four disjoint sets of query-param names, so one report's range cannot bleed into another", () => {
+  it("uses five disjoint sets of query-param names, so one report's range cannot bleed into another", () => {
     // Rep Activity: bare start/end. Call Activity: callFrom/callTo/...
     // Pipeline: pipeFrom/pipeTo/pipeSort/pipeDir. Institute-Wise: bare
-    // from/to/sort/dir/page/member/campus/q. None of the four sets share a
-    // key with another.
+    // from/to/sort/dir/page/member/campus/q. Daily Field Activity: fa_*.
+    // None of the five sets share a key with another.
     const sets: Record<string, string[]> = {
       rep: ["start", "end", "repCampus"],
       call: ["callFrom", "callTo", "callMember", "callInstitute", "callStatus", "callSort", "callDir", "callPage"],
       pipeline: ["pipeFrom", "pipeTo", "pipeSort", "pipeDir", "pipeCampus"],
       institute: ["from", "to", "sort", "dir", "page", "member", "campus", "q"],
+      /*
+       * ⚠ EVERY KEY `fa_`-PREFIXED, and the pairwise check below is what makes
+       * that a requirement rather than a convention. Institute-Wise owns the
+       * BARE `from`/`to`/`campus`/`member`, so an unprefixed range on the
+       * Daily Field Activity card would silently re-filter that report every
+       * time somebody applied a month here.
+       */
+      field: ["fa_range", "fa_from", "fa_to", "fa_campus", "fa_tl", "fa_rep"],
     };
     for (const [name, keys] of Object.entries(sets)) {
       for (const key of keys) {
@@ -217,6 +241,7 @@ describe("each report has a persistent toolbar: filters left, Download Excel rig
     ["Call Activity", callBox],
     ["Pipeline by Rep", pipelineBox],
     ["Institute-Wise Activity", instituteBox],
+    ["Daily Field Activity", fieldBox],
   ])("%s uses the shared sticky toolbar", (_name, source) => {
     expect(source).toContain("<ActivityToolbar");
   });
@@ -252,8 +277,8 @@ describe("collapse/minimise keeps the cards and toolbar, hiding only the table",
   });
 
   it("every report wraps only its table in the collapsible region", () => {
-    for (const source of [repBox, callBox, pipelineBox, instituteBox]) {
-      expect(source).toMatch(/<CollapsibleSection[\s\S]*?<CustomisableGrid|<CollapsibleSection[\s\S]*?<InstituteStatusActivityTable/);
+    for (const source of [repBox, callBox, pipelineBox, instituteBox, fieldBox]) {
+      expect(source).toMatch(/<CollapsibleSection[\s\S]*?<CustomisableGrid|<CollapsibleSection[\s\S]*?<InstituteStatusActivityTable|<CollapsibleSection[\s\S]*?<FieldActivityGrid/);
     }
   });
 });
@@ -276,10 +301,302 @@ describe("every outgoing link restates its own tab, never trusting a stale ?tab=
     expect(activityPage).toContain('tab: "rep"');
     expect(activityPage).toContain('tab: "pipeline"');
     expect(activityPage).toContain('tab: "institute"');
+    expect(activityPage).toContain('tab: "field"');
   });
 
   it("Call Activity forces tab via its own extraParams prop rather than trusting useSearchParams()", () => {
     expect(callBox).toContain('extraParams={{ tab: "call" }}');
     expect(callBox).toContain('params.set("tab", "call")');
+  });
+});
+
+describe("Daily Field Activity: the fifth card", () => {
+  it("is registered last, so the four existing cards keep their order", () => {
+    const keys = [...activityTabsMeta.matchAll(/key: "(\w+)"/g)].map((m) => m[1]);
+    expect(keys).toEqual(["rep", "call", "pipeline", "institute", "field"]);
+  });
+
+  it("widens ActivityTabKey rather than replacing a key", () => {
+    for (const key of ["rep", "call", "pipeline", "institute", "field"]) {
+      expect(activityTabsMeta).toContain(`| "${key}"`);
+    }
+  });
+
+  /**
+   * ⚠ ADDING A CARD MUST NOT MOVE THE DEFAULT. Every bookmark, every Apply
+   * link and every reader's habit points at Rep Activity, so an
+   * unparameterised `/activity` has to keep opening there.
+   */
+  it("leaves Rep Activity as the default tab", () => {
+    expect(activityTabsMeta).toContain(
+      'DEFAULT_ACTIVITY_TAB: ActivityTabKey = "rep"',
+    );
+    expect(activityTabsMeta).not.toContain(
+      'DEFAULT_ACTIVITY_TAB: ActivityTabKey = "field"',
+    );
+  });
+
+  it("reads its range server-side and never hands the table an empty one", () => {
+    expect(activityPage).toContain("resolveFieldRange(");
+    expect(activityPage).toContain("searchParams.fa_range");
+    expect(activityPage).toContain("searchParams.fa_from");
+    expect(activityPage).toContain("searchParams.fa_to");
+    // The notice is rendered, so a fallback is never silent.
+    expect(activityPage).toContain("notice={fieldRange.notice}");
+    expect(fieldBox).toContain("notice &&");
+  });
+
+  /**
+   * ⚠ "TODAY" IS THE SERVER'S. A `todayISO()` call inside the table would read
+   * the viewer's own timezone, so a reader in another zone would see a
+   * different column highlighted from the one the server rendered — the
+   * hydration mismatch `dates.ts` exists to prevent, in its quietest form.
+   */
+  it("resolves today on the server and passes it down", () => {
+    expect(activityPage).toContain("const today = todayISO();");
+    expect(activityPage).toContain("today={today}");
+    /*
+     * Asserted as "neither client-side file imports dates.ts" rather than as
+     * "the string todayISO does not appear": both files EXPLAIN in prose why
+     * today is the server's, and a substring check cannot tell a comment from
+     * a call. The import is the thing that would have to exist for either to
+     * read a clock of its own.
+     */
+    for (const source of [fieldTable, fieldFilters]) {
+      expect(source).not.toContain('from "@/lib/dates"');
+    }
+  });
+
+  it("passes every filter through to the RPC rather than filtering rows after", () => {
+    expect(activityPage).toMatch(
+      /getFieldActivityModel\(gate\.supabase,\s*\{[\s\S]*?campus: fieldCampus[\s\S]*?teamLead: fieldTeamLead[\s\S]*?rep: fieldRep/,
+    );
+    // The RPC's own parameter names, written once in the data layer.
+    const lib = read("src/lib/field-activity-report.ts");
+    expect(lib).toContain("p_campus");
+    expect(lib).toContain("p_team_lead");
+    expect(lib).toContain("p_rep");
+  });
+
+  /**
+   * ⚠ HIDING A CONTROL IS TIDINESS, NOT A BOUNDARY. Campus and Team Lead are
+   * hidden from a team lead because neither narrows anything they can see; the
+   * actual guard is `supervises()` inside `field_activity_report()`, which the
+   * integration suite proves by having a team lead pass another lead's id and
+   * get an empty grid. Both halves are asserted so neither can be mistaken for
+   * the other.
+   */
+  it("offers the campus and team-lead filters to an admin only", () => {
+    expect(activityPage).toContain('role={gate.isAdmin ? "admin" : "team_lead"}');
+    expect(fieldBox).toContain('const isAdmin = role === "admin"');
+    expect(fieldBox).toContain("showCampus={isAdmin}");
+    expect(fieldBox).toContain("showTeamLead={isAdmin}");
+    // And the box says out loud that this is not the scoping rule.
+    expect(fieldBox).toMatch(/NOT a security boundary|NOT THIS COMPONENT/);
+  });
+
+  it("derives team leads from the roster, since there is no listTeamLeads()", () => {
+    expect(activityPage).toContain("listTeamMembers()");
+    expect(activityPage).toContain('member.role === "team_lead"');
+    // Only read for an admin: the roster walks every page of profiles, and a
+    // team lead has no team to pick between.
+    expect(activityPage).toMatch(/gate\.isAdmin\s*\?\s*listTeamMembers\(\)/);
+  });
+
+  it("narrows the rep list by the campus filter when one is set", () => {
+    expect(activityPage).toContain("fieldCampus ? listReps(fieldCampus)");
+  });
+
+  /** From/To are gated on the DRAFT preset, so Custom takes one Apply. */
+  it("enables From/To only under a custom range", () => {
+    expect(fieldFilters).toContain('const custom = draftPreset === "custom"');
+    expect(fieldFilters.match(/disabled=\{!custom\}/g) ?? []).toHaveLength(2);
+    // And the dates only reach the URL under custom, so a preset link cannot
+    // carry a stale pair that reads as if it were in force.
+    expect(fieldFilters).toMatch(
+      /if \(next\.preset === "custom"\)[\s\S]*?search\.delete\("fa_from"\)/,
+    );
+  });
+
+  it("applies on a button, not on every change", () => {
+    expect(fieldFilters).toContain('type="submit"');
+    expect(fieldFilters).toContain("event.preventDefault()");
+    expect(fieldFilters).toContain("router.push(");
+  });
+
+  it("restates its own tab, never trusting a stale ?tab=", () => {
+    // Spread first, `tab` last, so the page's own params cannot override it.
+    expect(fieldBox).toContain('extraParams={{ ...extraParams, tab: "field" }}');
+    expect(activityPage).toContain('tab: "field"');
+  });
+
+  it("offers its own Excel export, and no other report's", () => {
+    expect(fieldBox).toContain("<DownloadButton");
+    expect(fieldBox).toContain("/api/export/field-activity?");
+    // The route's own gate and shape are covered in
+    // `field-activity-export-route.test.ts`.
+  });
+
+  /**
+   * ⚠ EVERY MEETINGS FIGURE IS A DOOR, AND A ZERO IS NOT. One `<Count>` serves
+   * all four sites — rep total, cell, grand total, column total — so the
+   * affordance and the zero rule cannot drift between them.
+   */
+  it("makes a non-zero count clickable and leaves a zero inert", () => {
+    expect(fieldTable).toContain("COUNT_LINK_CLASS");
+    expect(fieldTable).toContain("function Count(");
+    expect(fieldTable).toContain("if (value === 0 || !onOpen)");
+    expect(fieldTable).toContain(COUNT_ZERO);
+    // Four call sites, one per clickable figure. Anchored to a line of its
+    // own so the component's own prose (which names `<Count>`) is not counted
+    // as a fifth.
+    expect(fieldTable.match(/^\s*<Count$/gm) ?? []).toHaveLength(4);
+  });
+
+  /**
+   * ⚠ A BUTTON, NOT A LINK, AND NOT A ROUTE. Closing the panel must leave the
+   * report's filters and scroll position untouched — an `<a href>` would
+   * navigate, rebuild a 95-column grid server-side and drop the reader at the
+   * top of it.
+   */
+  it("opens the drill-down as React state rather than navigating", () => {
+    expect(fieldTable).toContain('type="button"');
+    expect(fieldTable).not.toContain('from "next/link"');
+    expect(fieldGrid).toContain("useState<FieldDetailScope | null>(null)");
+    expect(fieldGrid).not.toMatch(/from ["']next\/navigation["']/);
+    expect(fieldPanel).not.toMatch(/router\.(push|replace)\(/);
+  });
+
+  it("passes the report's own filters to the panel, so a Total matches", () => {
+    expect(fieldBox).toContain(
+      "filters={{ campus: campus || null, teamLead: teamLead || null }}",
+    );
+  });
+});
+
+describe("the Daily Field Activity table", () => {
+  it("reuses TableFrame's grouped-header system instead of its own sticky rules", () => {
+    expect(fieldTable).toContain("<TableFrame");
+    expect(fieldTable).toContain("stickyFirstColumn");
+    expect(fieldTable).toContain("table-head-row-1");
+    expect(fieldTable).toContain("table-head-row-2");
+  });
+
+  it("builds a two-level header: the two frozen columns span both rows", () => {
+    expect(fieldTable.match(/rowSpan=\{2\}/g) ?? []).toHaveLength(2);
+    expect(fieldTable).toContain("colSpan={FIELD_SUB_COLUMNS.length}");
+  });
+
+  /**
+   * ⚠ THE SECOND FROZEN COLUMN'S OFFSET DEPENDS ON THE FIRST ONE'S EXACT
+   * WIDTH. The name cell carries no padding of its own and an inner span of
+   * exactly `w-40` instead, so the cell is 10rem wide whatever the rep is
+   * called — and `left-40` on Total Meetings lands flush against it. Put the
+   * padding back on the cell and the two columns overlap on every long name.
+   */
+  it("freezes Rep Name and Total Meetings together, with a matching offset", () => {
+    /*
+     * The widths and the offset must agree at EVERY breakpoint, so they are
+     * compared as strings rather than eyeballed: `w-28 md:w-40` has to pair
+     * with `left-28 md:left-40`, or the second frozen column overlaps the
+     * first on whichever breakpoint was forgotten.
+     */
+    const nameW = /const NAME_W = "([^"]+)"/.exec(fieldTable)?.[1] ?? "";
+    const stickyTotal = /const STICKY_TOTAL = "([^"]+)"/.exec(fieldTable)?.[1] ?? "";
+    expect(nameW).not.toBe("");
+    expect(stickyTotal).toBe(
+      `sticky ${nameW.split(" ").map((c) => c.replace(/\bw-/, "left-").replace("md:w-", "md:left-")).join(" ")}`,
+    );
+
+    // Header corner, body cell, footer cell — all three, or the column tears
+    // apart halfway down a scroll.
+    expect(fieldTable.match(/STICKY_TOTAL,/g) ?? []).toHaveLength(3);
+    expect(fieldTable).toContain("truncate");
+  });
+
+  it("marks today in brand colour rather than tinting a sticky header cell", () => {
+    // A translucent tint on a sticky cell lets the rows scrolling beneath show
+    // through it — the trap ActivityGridTable documents on its own tfoot.
+    expect(fieldTable).toMatch(/group\.isToday &&[\s\S]{0,80}text-primary/);
+    expect(fieldTable).toContain('group.isToday && "bg-primary/5"');
+  });
+
+  it("puts the total row in a tfoot, not as the last rep on the team", () => {
+    expect(fieldTable).toContain("<tfoot>");
+    expect(fieldTable).toContain("model.grandTotal");
+    expect(fieldTable).toContain("group.total");
+    // The frozen cells in the footer are SOLID, for the sticky reason above.
+    expect(fieldTable.match(/bg-secondary/g) ?? []).not.toHaveLength(0);
+  });
+
+  it("shows a working-status label in place of the times, never over a count", () => {
+    expect(fieldTable).toContain("view.context");
+    expect(fieldTable).toContain("colSpan={2}");
+    // The decision lives in the tested pure helper, not in the JSX.
+    expect(fieldTable).toContain("describeCell(");
+    expect(fieldTable).not.toContain("in_office");
+    expect(fieldTable).not.toContain("on_leave");
+  });
+
+  it("marks an open arrival without overwriting the last check-out", () => {
+    // Both rendered, and the marker AFTER the time — so it is additive. An
+    // index comparison rather than a windowed regex, because the comment
+    // between them is longer than any window worth pinning.
+    const time = fieldTable.indexOf("{view.lastCheckout}");
+    const marker = fieldTable.indexOf("view.pendingCheckout &&");
+    expect(time).toBeGreaterThan(-1);
+    expect(marker).toBeGreaterThan(time);
+    expect(fieldTable).toContain("pending check-out");
+  });
+
+  it("formats every time through the data layer, never with its own tz logic", () => {
+    // `describeCell()` has already turned both instants into IST 12-hour
+    // strings, so the table needs no formatter — and importing dates.ts is
+    // what it would have to do to grow one. The named APIs are asserted too,
+    // since an inline `new Intl…` needs no import at all.
+    expect(fieldTable).not.toContain('from "@/lib/dates"');
+    expect(fieldTable).not.toContain("Intl.DateTimeFormat");
+    expect(fieldTable).not.toContain("toLocaleTimeString");
+    expect(fieldTable).not.toContain("toLocaleString");
+  });
+
+  it("breaks out to full width the way the leads screens do, behind md:", () => {
+    expect(fieldBox).toContain("md:w-[72rem]");
+    expect(fieldBox).toContain("md:max-w-[calc(100vw_-_4rem)]");
+    expect(fieldBox).toContain("md:-translate-x-1/2");
+  });
+
+  it("offers a minimise/expand toggle over the table alone", () => {
+    expect(fieldBox).toContain("<CollapsibleSection");
+    expect(fieldBox.indexOf("<ActivityToolbar")).toBeLessThan(
+      fieldBox.indexOf("<CollapsibleSection"),
+    );
+  });
+
+  it("shows the four summary figures above the table", () => {
+    for (const label of [
+      "Total Representatives",
+      "Total Meetings",
+      "Avg Meetings / Rep / Day",
+      "Days with Recorded Field Activity",
+    ]) {
+      expect(fieldBox).toContain(label);
+    }
+    // One decimal, as the client's own sheet has it (49 / (4 x 3) = 4.1).
+    expect(fieldBox).toContain("avgPerRepPerDay.toFixed(1)");
+    expect(fieldBox.indexOf("Total Representatives")).toBeLessThan(
+      fieldBox.indexOf("<CollapsibleSection"),
+    );
+  });
+
+  /**
+   * Institute names belong to the drill-down. The detail RPC joins
+   * `institutes` LEFT and can return a null name for one the caller cannot
+   * read; this grid counts arrivals rather than naming them, so the question
+   * cannot arise here.
+   */
+  it("never renders an institute name", () => {
+    expect(fieldTable).not.toContain("institute_name");
+    expect(fieldTable).not.toContain("instituteName");
   });
 });

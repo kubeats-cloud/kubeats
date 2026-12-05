@@ -52,6 +52,20 @@ export interface SheetSpec {
   widths?: number[];
   /** Rows above this index stay visible when scrolling. Zero-based count. */
   freezeRows?: number;
+  /**
+   * Columns to the left of this index stay visible when scrolling sideways.
+   *
+   * ⚠ ADDITIVE, AND ABSENT MEANS BYTE-IDENTICAL OUTPUT. Every existing writer
+   * omits it, and the pane XML below is unchanged for them down to the
+   * attribute order — which matters because `buildWorkbook` is asserted to be
+   * byte-identical for the same input, and two of the four exports in this app
+   * are compared that way rather than by opening them.
+   *
+   * It exists for the Daily Field Activity grid, which is the first sheet here
+   * wide enough to need it: a month-long range is 95 columns, so a reader
+   * scrolling to the far end loses which rep each row belongs to.
+   */
+  freezeCols?: number;
 }
 
 /* ------------------------------------------------------------------ */
@@ -166,10 +180,41 @@ function sheetXml(spec: SheetSpec): string {
           .join("")}</mergeCells>`
       : "";
 
-  const freeze =
-    spec.freezeRows && spec.freezeRows > 0
-      ? `<sheetViews><sheetView workbookViewId="0"><pane ySplit="${spec.freezeRows}" topLeftCell="A${spec.freezeRows + 1}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`
-      : "";
+  /*
+   * THE FROZEN PANE.
+   *
+   * ⚠ `activePane` IS NOT DECORATION — Excel validates it against which splits
+   * are present, and the wrong value makes the file unreadable rather than
+   * merely unfrozen. The three legal combinations here:
+   *
+   *   ySplit only              bottomLeft   (rows frozen, scroll down)
+   *   xSplit only              topRight     (cols frozen, scroll right)
+   *   both                     bottomRight  (the corner is the live pane)
+   *
+   * `topLeftCell` is the FIRST UNFROZEN cell, so freezeRows=2 + freezeCols=2
+   * is C3 — row 3, column C. Getting it wrong scrolls the sheet to a strange
+   * place on open rather than failing, which is the harder bug to notice.
+   *
+   * ⚠ THE NO-FREEZE AND ROWS-ONLY CASES ARE BYTE-FOR-BYTE WHAT THEY WERE.
+   * `freezeCols` absent takes the `rows` branch below, whose string is the
+   * original one character for character — attribute order included — so every
+   * existing export is unchanged and still compares by checksum.
+   */
+  const fRows = spec.freezeRows && spec.freezeRows > 0 ? spec.freezeRows : 0;
+  const fCols = spec.freezeCols && spec.freezeCols > 0 ? spec.freezeCols : 0;
+
+  let pane = "";
+  if (fRows > 0 && fCols > 0) {
+    pane = `<pane xSplit="${fCols}" ySplit="${fRows}" topLeftCell="${cellRef(fRows, fCols)}" activePane="bottomRight" state="frozen"/>`;
+  } else if (fCols > 0) {
+    pane = `<pane xSplit="${fCols}" topLeftCell="${cellRef(0, fCols)}" activePane="topRight" state="frozen"/>`;
+  } else if (fRows > 0) {
+    pane = `<pane ySplit="${fRows}" topLeftCell="A${fRows + 1}" activePane="bottomLeft" state="frozen"/>`;
+  }
+
+  const freeze = pane
+    ? `<sheetViews><sheetView workbookViewId="0">${pane}</sheetView></sheetViews>`
+    : "";
 
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${freeze}${cols}<sheetData>${rows}</sheetData>${mergeXml}</worksheet>`;
