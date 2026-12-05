@@ -109,8 +109,9 @@ describe("the print pages", () => {
 
   /*
    * ⚠ AND THE STAFF REPORT MUST NOT READ LEADS AT ALL. It goes through
-   * `leads_report()` (0079), whose six columns carry no contact detail — which
-   * is the entire reason a team lead may be on that screen.
+   * `leads_report()` (0079, widened to eight columns by 0082), none of which
+   * carry contact detail — which is the entire reason a team lead may be on
+   * that screen. 0082 added two integers and §4c of it re-asserts that in SQL.
    */
   it("builds the staff report from counts only", () => {
     expect(staffReport).toContain("getLeadsReport");
@@ -324,15 +325,41 @@ describe("the eight Format columns", () => {
   });
 
   /*
+   * ⚠ AND SO DOES THE STAFF REPORT, SINCE MIGRATION 0082 TOOK ITS TABLE TO
+   * SEVEN COLUMNS — Source plus Total, Approved, Pending, Other, Admission and
+   * Verified. This assertion used to say the opposite: the report was this
+   * suite's example of a screen that did NOT want landscape, back when its
+   * table carried four numbers. It opted in by growing, which is the mechanism
+   * working rather than the rule breaking — so what changed is the list of
+   * opted-in routes and not the opt-in itself, and the test below still holds
+   * the line that matters.
+   *
+   * Seven columns against portrait's 190mm is where this stops being a
+   * preference: a printer has no scrollbar, so the two new columns would simply
+   * be cut off the right-hand edge of the PDF with nothing to say they existed.
+   */
+  it("prints the staff report landscape too, by the same attribute", () => {
+    expect(src("app/(app)/leads/report/page.tsx")).toContain(
+      "data-print-landscape",
+    );
+  });
+
+  /*
    * ⚠ AND IT IS NAMED RATHER THAN APPLIED TO `@page` AT LARGE. The `@media
    * print` block is deliberately global — every screen in the app prints
-   * through it — so rotating the bare `@page` would rotate the staff leads
-   * report and every other printed screen, none of which asked for it. The
-   * unnamed rule must therefore still be the portrait 14mm one.
+   * through it — so rotating the bare `@page` would rotate the activity
+   * exports, the institute tables, a visit report and every other printed
+   * screen, none of which asked for it. The unnamed rule must therefore still
+   * be the portrait 14mm one, and a screen that did not opt in must not carry
+   * the attribute.
+   *
+   * `/leads` is the example now that the report has opted in: it is the widest
+   * screen in the app on paper and still prints portrait, because a rep prints
+   * their leads from `/leads/print` and not from the list.
    */
   it("leaves every other printed screen portrait", () => {
     expect(print).toMatch(/@page\s*\{\s*margin:\s*14mm/);
-    expect(src("app/(app)/leads/report/page.tsx")).not.toContain(
+    expect(src("app/(app)/leads/page.tsx")).not.toContain(
       "data-print-landscape",
     );
   });

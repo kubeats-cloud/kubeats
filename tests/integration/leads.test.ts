@@ -608,14 +608,16 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
   });
 
   /* ---------------------------------------------------------------- */
-  /* leads_report() — migration 0079                                   */
+  /* leads_report() — migrations 0079 and 0082                         */
   /* ---------------------------------------------------------------- */
 
   /**
-   * The staff summary. Four things are being proved here and only the first is
-   * about arithmetic:
+   * The staff summary. Five things are being proved here and only the first two
+   * are about arithmetic:
    *
    *   - the counts and the payment split are right;
+   *   - the Admission and Verified counts (0082) are right, and are INDEPENDENT
+   *     of the payment split — a lead may be Admitted with payment pending;
    *   - `supervises()` scopes it — admin sees every rep, a team lead sees only
    *     the reps whose team_lead_id is them, a rep sees nothing;
    *   - the ROW SHAPE carries no contact column, which is what makes it safe to
@@ -630,22 +632,51 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
    * to do with the report.
    */
   describe("leads_report", () => {
-    /** Rep A: SOURCE_A (masked, 2 leads) + SOURCE_B (unmasked, 3 leads). */
+    /**
+     * Rep A: SOURCE_A (masked, 2 leads) + SOURCE_B (unmasked, 3 leads).
+     *
+     * ⚠ THE ADMISSION AND VERIFICATION VALUES ARE CHOSEN TO CROSS THE PAYMENT
+     * SPLIT, NOT TO AGREE WITH IT. `B one` has paid and is NOT admitted;
+     * `B two` has not paid and IS admitted; `B three` paid under a third status
+     * entirely and is verified. So no admission or verified figure below can be
+     * arrived at from `approved`, `pending` or `total` — which is the point,
+     * because deriving one from the other is the plausible-looking wrong change
+     * these counts exist to be protected from.
+     *
+     * Three properties of the predicates ride along in the data rather than in
+     * a test of their own:
+     *
+     *   - `ilike` IS CASE-INSENSITIVE. `B two` carries a lowercase "admitted"
+     *     and must count; the client's CRM is free text and their report author
+     *     may type anything.
+     *   - `ilike` HAS NO WILDCARDS, so it is EQUALITY. "Not Admitted" and
+     *     "Not Verified" must NOT count — a `%Admitted%` pattern would match
+     *     both and silently report the opposite of the truth, which is the
+     *     single worst way this could be wrong.
+     *   - `replace_leads()` BTRIMS EVERY CELL. `B three`'s verification arrives
+     *     padded with spaces and must still count.
+     *
+     * The payment figures are untouched by any of it: every row keeps the
+     * `payment_status` it had before 0082, so the assertions above this seed
+     * still describe the same fixture.
+     */
     const seed = async () => {
       const replaced = await admin.rpc("replace_leads", {
         p_rows: [
-          // SOURCE_A — masked. One approved, one pending.
-          { source_name: SOURCE_A, name: "A one", mobile: "9000000001", payment_status: "Payment Approved" },
-          { source_name: SOURCE_A, name: "A two", mobile: "9000000002", payment_status: "Payment Pending" },
+          // SOURCE_A — masked. One approved, one pending. Both admitted; one
+          // verified. Masking must move none of the four.
+          { source_name: SOURCE_A, name: "A one", mobile: "9000000001", payment_status: "Payment Approved", admission_status: "Admitted", verification_status: "Verified" },
+          { source_name: SOURCE_A, name: "A two", mobile: "9000000002", payment_status: "Payment Pending", admission_status: "Admitted" },
           // SOURCE_B — not masked. One approved, one pending, and one with a
           // THIRD status, which must land in total and in neither split.
-          { source_name: SOURCE_B, name: "B one", mobile: "9000000003", payment_status: "Payment Approved" },
-          { source_name: SOURCE_B, name: "B two", mobile: "9000000004", payment_status: "Payment Pending" },
-          { source_name: SOURCE_B, name: "B three", mobile: "9000000005", payment_status: "Refund Initiated" },
+          { source_name: SOURCE_B, name: "B one", mobile: "9000000003", payment_status: "Payment Approved", admission_status: "Not Admitted", verification_status: "Verified" },
+          { source_name: SOURCE_B, name: "B two", mobile: "9000000004", payment_status: "Payment Pending", admission_status: "admitted", verification_status: "Not Verified" },
+          { source_name: SOURCE_B, name: "B three", mobile: "9000000005", payment_status: "Refund Initiated", verification_status: "   Verified   " },
           // No source at all. It belongs to nobody, so it must appear in NO
           // rep's row — the report joins through the mapping, and a null
-          // source joins to nothing.
-          { source_name: "", name: "Orphan", mobile: "9000000006", payment_status: "Payment Approved" },
+          // source joins to nothing. Admitted AND verified, so a broken join
+          // would overstate both new counts and not just `total`.
+          { source_name: "", name: "Orphan", mobile: "9000000006", payment_status: "Payment Approved", admission_status: "Admitted", verification_status: "Verified" },
         ],
         p_masked_sources: [SOURCE_A],
       });
@@ -670,6 +701,8 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
       total: number;
       approved: number;
       pending: number;
+      admission: number;
+      verified: number;
     };
 
     const mine = (rows: ReportRow[]) =>
@@ -700,6 +733,98 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
     });
 
     /*
+     * ⚠ THE TWO COUNTS MIGRATION 0082 ADDED, FROM THE LEADS' OWN FIELDS.
+     *
+     *   SOURCE_A  2 leads, both "Admitted", one "Verified"   -> 2 and 1
+     *   SOURCE_B  3 leads: "Not Admitted", "admitted",
+     *             (none); "Verified", "Not Verified",
+     *             "   Verified   "                           -> 1 and 2
+     *
+     * Every one of those six values is doing a job — see the seed's header for
+     * which. The figures are asserted per source rather than only in total,
+     * because the screen renders a row per source and a count that is right
+     * overall and wrong on one line is the failure a client spots.
+     */
+    it("counts Admitted and Verified from the leads' own status fields", async () => {
+      const report = await admin.rpc("leads_report");
+      expect(report.error).toBeNull();
+
+      const bySource = new Map(
+        mine((report.data ?? []) as ReportRow[]).map((r) => [r.source_name, r]),
+      );
+
+      expect(bySource.get(SOURCE_A)).toMatchObject({
+        total: 2,
+        admission: 2,
+        verified: 1,
+      });
+      expect(bySource.get(SOURCE_B)).toMatchObject({
+        total: 3,
+        // "admitted" counts (ilike is case-insensitive); "Not Admitted" does
+        // NOT (ilike with no wildcard is equality, not a substring match).
+        admission: 1,
+        // "Verified" and "   Verified   " both count — replace_leads() btrims
+        // every cell — and "Not Verified" does not.
+        verified: 2,
+      });
+    });
+
+    /*
+     * ⚠ INDEPENDENT OF THE PAYMENT SPLIT, WHICH IS THE WHOLE REASON THESE ARE
+     * SEPARATE COLUMNS. A lead may be Admitted with payment still pending, and
+     * paid without being admitted — so the two pairs must be able to disagree,
+     * and on SOURCE_B they do in both directions at once:
+     *
+     *   B one   Payment Approved   Not Admitted    paid, not admitted
+     *   B two   Payment Pending    admitted        admitted, not paid
+     *
+     * Asserted as "the figures are not equal and not derivable" rather than by
+     * inspecting SQL, because the wrong implementation this guards against —
+     * counting `payment_status ilike 'Payment Approved'` into `admission`
+     * because that column actually has data — produces a number that looks
+     * entirely plausible on a screen. Migration 0082 §4e is the same assertion
+     * made against the function body.
+     */
+    it("does not derive either count from payment_status", async () => {
+      const report = await admin.rpc("leads_report");
+      const bySource = new Map(
+        mine((report.data ?? []) as ReportRow[]).map((r) => [r.source_name, r]),
+      );
+
+      const b = bySource.get(SOURCE_B)!;
+      // One paid, one admitted, and they are not the same lead.
+      expect(b.approved).toBe(1);
+      expect(b.admission).toBe(1);
+      expect(b.verified).toBe(2);
+      // `verified` exceeds both payment counts, so it cannot be either of them
+      // or any subset of them.
+      expect(b.verified).toBeGreaterThan(b.approved);
+      expect(b.verified).toBeGreaterThan(b.pending);
+
+      // And on SOURCE_A admission exceeds approved, the other way round from
+      // what a payment-derived figure could ever produce.
+      const a = bySource.get(SOURCE_A)!;
+      expect(a.admission).toBeGreaterThan(a.approved);
+    });
+
+    /*
+     * Both counts are bounded by `total` for the same reason the payment pair
+     * is: `ilike` on a bare literal, so an unrecognised value is in `total` and
+     * in neither new column. There is deliberately no "not admitted"
+     * remainder — see LeadsReportSource in src/lib/leads-report.ts for why the
+     * screen derives one for payment and not for these.
+     */
+    it("keeps both counts within the total", async () => {
+      const report = await admin.rpc("leads_report");
+      for (const row of (report.data ?? []) as ReportRow[]) {
+        expect(row.admission).toBeLessThanOrEqual(row.total);
+        expect(row.verified).toBeLessThanOrEqual(row.total);
+        expect(row.admission).toBeGreaterThanOrEqual(0);
+        expect(row.verified).toBeGreaterThanOrEqual(0);
+      }
+    });
+
+    /*
      * ⚠ MASKING MUST NOT MOVE A COUNT. SOURCE_A is masked and SOURCE_B is not;
      * if the report ever started reading `masked`, a supervisor comparing two
      * reps would see one of them apparently doing less work for a reason that
@@ -712,6 +837,12 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
       const maskedRow = rows.find((r) => r.source_name === SOURCE_A);
       expect(maskedRow?.total).toBe(2);
       expect(maskedRow?.approved).toBe(1);
+      // ⚠ AND NOT THE NEW COUNTS EITHER. 0081's comment on `my_leads()` is
+      // explicit that masking hides how to CONTACT a lead and not what stage
+      // their application is at, so a masked source's admission and
+      // verification figures are exactly as readable as any other's.
+      expect(maskedRow?.admission).toBe(2);
+      expect(maskedRow?.verified).toBe(1);
 
       // And the masking itself is still in force on the rep's own read, so
       // this is not passing because somebody turned the mask off.
@@ -734,12 +865,14 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
 
       for (const row of rows) {
         expect(Object.keys(row).sort()).toEqual([
+          "admission",
           "approved",
           "pending",
           "rep_id",
           "rep_name",
           "source_name",
           "total",
+          "verified",
         ]);
       }
     });
@@ -753,6 +886,12 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
       expect(rows.every((r) => r.source_name !== null && r.source_name !== "")).toBe(
         true,
       );
+      // ⚠ AND NOT INTO THE NEW COUNTS EITHER. The orphan is Admitted and
+      // Verified, so a join that picked it up would read 4 and 4 here rather
+      // than 3 and 3 — and would do it without moving `total` if somebody ever
+      // counted the two new columns off a different join.
+      expect(mine(rows).reduce((sum, r) => sum + r.admission, 0)).toBe(3);
+      expect(mine(rows).reduce((sum, r) => sum + r.verified, 0)).toBe(3);
     });
 
     /*
@@ -783,11 +922,14 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
         expect(rows).toHaveLength(2);
         expect(rows.every((r) => r.rep_id === repAId)).toBe(true);
         // The same counts the admin saw — the scope narrows which REPS, never
-        // which leads of theirs.
+        // which leads of theirs. All six, so a count that only an admin can
+        // see correctly would fail here rather than on a team lead's screen.
         expect(rows.find((r) => r.source_name === SOURCE_B)).toMatchObject({
           total: 3,
           approved: 1,
           pending: 1,
+          admission: 1,
+          verified: 2,
         });
 
         // ⚠ And rep B, who is NOT on their team, is still absent. This is the
@@ -1087,11 +1229,18 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
     });
 
     /*
-     * ⚠ AND THE COUNTS-ONLY REPORT IS UNMOVED. `leads_report()` (0079) is what
-     * a TEAM LEAD reads, and it is safe for them precisely because its row shape
+     * ⚠ AND THE COUNTS-ONLY REPORT IS UNMOVED. `leads_report()` is what a TEAM
+     * LEAD reads, and it is safe for them precisely because its row shape
      * cannot carry contact detail. 0081 rewrote two functions over the same
-     * table; this is the assertion that it did not widen the third. Six columns,
-     * none of them one of the eight, and the arithmetic still right.
+     * table; this is the assertion that it did not widen the third.
+     *
+     * ⚠ 0082 LATER DID WIDEN IT, BY TWO INTEGERS, SO THE EXPECTED LIST IS
+     * EIGHT. What this test is actually about has not changed and is worth
+     * stating because the number did: none of the eight FORMAT columns may
+     * appear in the shape. `verification_status` is one of them and `verified`
+     * is a COUNT OF IT — a different thing, which is exactly why the loop below
+     * checks `Object.keys(EXPECTED)` rather than trusting the sorted list
+     * above to catch it.
      */
     it("leaves leads_report counts-only and unaffected", async () => {
       const report = await admin.rpc("leads_report");
@@ -1105,12 +1254,14 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
 
       for (const row of ours) {
         expect(Object.keys(row).sort()).toEqual([
+          "admission",
           "approved",
           "pending",
           "rep_id",
           "rep_name",
           "source_name",
           "total",
+          "verified",
         ]);
         for (const column of Object.keys(EXPECTED)) {
           expect(column in row, column).toBe(false);
@@ -1122,6 +1273,18 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
       const bySource = new Map(ours.map((r) => [r.source_name, r]));
       expect(bySource.get(SOURCE_A)).toMatchObject({ total: 1, approved: 1, pending: 0 });
       expect(bySource.get(SOURCE_B)).toMatchObject({ total: 1, approved: 0, pending: 1 });
+
+      /*
+       * ⚠ AND THE REPORT'S `verified` READS THE SAME COLUMN `my_leads()` JUST
+       * RETURNED. This block's own fixture puts `verification_status:
+       * "Verified"` on SOURCE_A's single lead and nothing on SOURCE_B's, so one
+       * and zero is the only pair of answers that can come from 0081's column.
+       * It is the one place in the suite where the format column and the count
+       * of it are asserted against the same seeded row, which is what would
+       * catch 0082 having been pointed at the wrong column entirely.
+       */
+      expect(bySource.get(SOURCE_A)).toMatchObject({ verified: 1 });
+      expect(bySource.get(SOURCE_B)).toMatchObject({ verified: 0 });
     });
   });
 

@@ -4,15 +4,17 @@ import { createClient } from "@/lib/supabase/server";
 import { logError } from "@/lib/errors";
 
 /**
- * The staff leads summary: per rep, per source, how many and what payment split.
+ * The staff leads summary: per rep, per source, how many and what split.
  *
- * ⚠ THIS FILE NEVER SEES A LEAD. `leads_report()` (migration 0079) returns six
- * columns — two identifiers and four integers — and there is no contact detail
- * anywhere in the shape to withhold, mask or forget to withhold. That is the
- * whole reason a team lead may read this at all, and it is why the report is a
- * separate RPC rather than a grouping applied to `my_leads()` or to a widened
- * policy on `leads`: either of those would have put four hundred and eighty
- * phone numbers into the payload of a screen that renders counts.
+ * ⚠ THIS FILE NEVER SEES A LEAD. `leads_report()` (migration 0079, widened by
+ * 0082) returns eight columns — two identifiers and six integers — and there is
+ * no contact detail anywhere in the shape to withhold, mask or forget to
+ * withhold. That is the whole reason a team lead may read this at all, and it is
+ * why the report is a separate RPC rather than a grouping applied to
+ * `my_leads()` or to a widened policy on `leads`: either of those would have put
+ * four hundred and eighty phone numbers into the payload of a screen that
+ * renders counts. 0082 widened the shape by two INTEGERS and that property is
+ * unchanged — its §4c re-asserts the negative check 0079 wrote.
  *
  * SCOPING IS THE RPC's, AND NOTHING HERE RE-FILTERS. `leads_report()` is
  * SECURITY DEFINER with `where public.supervises(m.rep_id)` as its only
@@ -38,6 +40,29 @@ export interface LeadsReportRow {
   total: number;
   approved: number;
   pending: number;
+  /**
+   * The two counts migration 0082 added, and they are NOT a payment split.
+   *
+   * `admission` counts `leads.admission_status ilike 'Admitted'` (the column is
+   * 0078's) and `verified` counts `leads.verification_status ilike 'Verified'`
+   * (0081's). Neither predicate mentions `payment_status`: a lead may be
+   * Admitted with payment still pending, so these are different questions about
+   * the same person and neither is derivable from `approved`.
+   *
+   * ⚠ BOTH READ 0 UNTIL THE CLIENT'S EXPORT CARRIES THOSE COLUMNS, and that is
+   * the expected state rather than a bug — both are free text out of their CRM
+   * and both are empty in every environment today. A zero means "the upload did
+   * not carry that value". The one wrong fix is pointing either at
+   * `payment_status` because that column has data; 0082 §4e asserts in SQL that
+   * nobody has.
+   *
+   * Like the payment pair they are `ilike` on a bare literal with no wildcards,
+   * so anything unrecognised is in `total` and in neither — `admission <= total`
+   * and `verified <= total` always. Unlike the payment pair the remainder is NOT
+   * surfaced: see `LeadsReportSource` for why there is no `other` twin here.
+   */
+  admission: number;
+  verified: number;
 }
 
 export interface LeadsReportSource {
@@ -45,6 +70,8 @@ export interface LeadsReportSource {
   total: number;
   approved: number;
   pending: number;
+  admission: number;
+  verified: number;
   /**
    * Everything that is neither approved nor pending.
    *
@@ -53,6 +80,16 @@ export interface LeadsReportSource {
    * is arithmetic on figures that already reconcile. A third column in SQL
    * would be a bucket the client never asked for and a second place for the
    * vocabulary to drift.
+   *
+   * ⚠ IT IS THE PAYMENT REMAINDER AND NOTHING ELSE — THERE IS NO `notAdmitted`
+   * OR `notVerified` TWIN, DELIBERATELY. `other` exists because `approved` and
+   * `pending` are a SPLIT: they are meant to partition the payment statuses,
+   * so a leftover means an unrecognised value and the screen has to account for
+   * the gap or it looks broken. `admission` and `verified` are not a split and
+   * never were — each is one count of one state, and `total - admission` is
+   * simply "every lead not yet Admitted", which is the normal condition of a
+   * pipeline rather than a discrepancy. Deriving and rendering it would invent a
+   * figure the client never asked for and imply the two were exhaustive.
    */
   other: number;
 }
@@ -65,15 +102,28 @@ export interface LeadsReportRep {
   total: number;
   approved: number;
   pending: number;
+  admission: number;
+  verified: number;
   other: number;
 }
 
 export interface LeadsReportModel {
   reps: LeadsReportRep[];
-  /** Every rep summed — the figure the client reads first. */
+  /**
+   * Every rep summed — the figures the client reads first.
+   *
+   * Rendered twice on `/leads/report` and that is not a duplication to tidy
+   * away: once as the summary tiles at the top, which are what somebody opening
+   * the screen reads, and once as the grand-total row at the foot, which is
+   * where a reader who has just worked down the per-rep cards expects the sum to
+   * be. Both read THESE fields, so the two cannot disagree — the failure worth
+   * preventing is a footer that re-sums `reps` itself and drifts from the tiles.
+   */
   total: number;
   approved: number;
   pending: number;
+  admission: number;
+  verified: number;
   other: number;
 }
 
@@ -98,6 +148,14 @@ export type LeadsReportResult =
  * screen looking broken when `approved + pending` does not add up to `total`,
  * which it frequently will not.
  *
+ * `admission` AND `verified` ARE SUMMED AND NEVER DERIVED. They arrive counted
+ * from the lead's own fields (migration 0082) and this function only adds them
+ * up — per rep, then across reps. They are additive over a disjoint partition:
+ * the RPC's rows are grouped by rep AND source, and a lead belongs to exactly
+ * one source, so no lead is counted into two rows and summing cannot
+ * double-count. `other` is the one figure here that is arithmetic rather than a
+ * sum, and `LeadsReportSource` says why it has no twin for these two.
+ *
  * A NULL `rep_name` becomes "Unnamed member", the same fallback
  * `listTeamMembers()` uses. It means a profile row with no name, not a missing
  * rep — `leads_report()` inner-joins `profiles`, so a row exists for every
@@ -115,6 +173,13 @@ export function shapeLeadsReport(
       total: row.total,
       approved: row.approved,
       pending: row.pending,
+      // ⚠ PASSED THROUGH, NOT DERIVED, UNLIKE `other` BELOW. Both come straight
+      // off the RPC, which counts them from the lead's own `admission_status`
+      // and `verification_status`. There is no arithmetic to do and none that
+      // would be correct: neither is a remainder of the other, and neither can
+      // be computed from `total`, `approved` or `pending`.
+      admission: row.admission,
+      verified: row.verified,
       // Clamped at zero. It cannot go negative while the RPC's two filtered
       // counts are subsets of `total` — but this is arithmetic on numbers from
       // another process, and a negative count rendered on a client's report is
@@ -128,6 +193,8 @@ export function shapeLeadsReport(
       existing.total += source.total;
       existing.approved += source.approved;
       existing.pending += source.pending;
+      existing.admission += source.admission;
+      existing.verified += source.verified;
       existing.other += source.other;
       continue;
     }
@@ -139,6 +206,8 @@ export function shapeLeadsReport(
       total: source.total,
       approved: source.approved,
       pending: source.pending,
+      admission: source.admission,
+      verified: source.verified,
       other: source.other,
     });
   }
@@ -150,6 +219,8 @@ export function shapeLeadsReport(
     total: reps.reduce((sum, rep) => sum + rep.total, 0),
     approved: reps.reduce((sum, rep) => sum + rep.approved, 0),
     pending: reps.reduce((sum, rep) => sum + rep.pending, 0),
+    admission: reps.reduce((sum, rep) => sum + rep.admission, 0),
+    verified: reps.reduce((sum, rep) => sum + rep.verified, 0),
     other: reps.reduce((sum, rep) => sum + rep.other, 0),
   };
 }

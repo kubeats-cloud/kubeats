@@ -141,8 +141,11 @@ export default async function LeadsPrintPage(props: PageProps<"/leads/print">) {
       it the right-hand columns are cut off with nothing to say they existed.
       It is an attribute on THIS route's root rather than a global `@page`
       declaration because that media block is deliberately global — rotating the
-      bare `@page` would rotate the staff report and every other printed screen
-      too. Both halves are asserted in tests/unit/leads-print.test.ts.
+      bare `@page` would rotate the activity exports, the institute tables and
+      every other printed screen too, none of which asked for it. `/leads/report`
+      opts in the same way, by carrying the same attribute, since migration 0082
+      took its table to seven columns. Both halves are asserted in
+      tests/unit/leads-print.test.ts.
     */
     <div className={WIDE} data-print-landscape>
       {/* Opens the print dialog once, after the first paint. The button below

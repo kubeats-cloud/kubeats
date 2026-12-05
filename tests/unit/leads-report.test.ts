@@ -28,6 +28,10 @@ const row = (
   total: 0,
   approved: 0,
   pending: 0,
+  // Migration 0082's two counts. Defaulted to zero like the rest, so every
+  // test written before they existed still describes the case it meant to.
+  admission: 0,
+  verified: 0,
   ...over,
 });
 
@@ -170,6 +174,8 @@ describe("shapeLeadsReport", () => {
       total: 0,
       approved: 0,
       pending: 0,
+      admission: 0,
+      verified: 0,
       other: 0,
     });
   });
@@ -187,5 +193,175 @@ describe("shapeLeadsReport", () => {
     ]);
     expect(model.reps[0].sources[0].other).toBe(0);
     expect(model.other).toBe(0);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+
+/**
+ * Migration 0082's Admission and Verified counts, through all three levels.
+ *
+ * ⚠ WHAT IS BEING TESTED HERE IS ADDITION, AND NOTHING ELSE. The counts
+ * themselves are `count(l.id) filter (where l.admission_status ilike
+ * 'Admitted')` inside a SECURITY DEFINER function, so WHICH leads they count —
+ * and that they are independent of `payment_status` — is proven against real
+ * rows in tests/integration/leads.test.ts. `shapeLeadsReport()` only sums what
+ * arrives, so that is what these assert: per source, per rep, and across reps.
+ *
+ * The three levels are asserted separately rather than once at the top, because
+ * they are three separate pieces of code — the per-source object, the
+ * accumulation onto an existing rep, and the final `reduce` — and the screen
+ * renders all three. A figure that is right overall and wrong on one rep's line
+ * is the failure a reader would spot first and trust least.
+ */
+describe("shapeLeadsReport — admission and verified", () => {
+  it("passes both counts through onto each source", () => {
+    const model = shapeLeadsReport([
+      row({
+        rep_id: "r1",
+        source_name: "Google Ads",
+        total: 10,
+        approved: 4,
+        pending: 6,
+        admission: 3,
+        verified: 7,
+      }),
+    ]);
+
+    expect(model.reps[0].sources[0]).toMatchObject({
+      sourceName: "Google Ads",
+      total: 10,
+      admission: 3,
+      verified: 7,
+    });
+  });
+
+  it("sums both counts into the rep's own subtotal", () => {
+    const model = shapeLeadsReport([
+      row({ rep_id: "r1", source_name: "Google Ads", total: 10, admission: 3, verified: 7 }),
+      row({ rep_id: "r1", source_name: "Website", total: 5, admission: 2, verified: 1 }),
+    ]);
+
+    const rep = model.reps[0];
+    expect(rep.total).toBe(15);
+    expect(rep.admission).toBe(5);
+    expect(rep.verified).toBe(8);
+  });
+
+  it("sums both counts across every rep into the grand total", () => {
+    const model = shapeLeadsReport([
+      row({ rep_id: "r1", rep_name: "Asha Rao", source_name: "Google Ads", total: 10, admission: 3, verified: 7 }),
+      row({ rep_id: "r1", rep_name: "Asha Rao", source_name: "Website", total: 5, admission: 2, verified: 1 }),
+      row({ rep_id: "r2", rep_name: "Binod Kumar", source_name: "Walk-in", total: 4, admission: 4, verified: 0 }),
+    ]);
+
+    expect(model.total).toBe(19);
+    expect(model.admission).toBe(9);
+    expect(model.verified).toBe(8);
+    // And the per-rep lines the grand total is made of, so a failure says which
+    // of the two sums went wrong.
+    expect(model.reps.map((rep) => rep.admission)).toEqual([5, 4]);
+    expect(model.reps.map((rep) => rep.verified)).toEqual([8, 0]);
+  });
+
+  /*
+   * ⚠ THE TWO COUNTS ARE INDEPENDENT OF THE PAYMENT SPLIT, AND THIS IS THE
+   * ASSERTION THAT SAYS SO IN TYPESCRIPT.
+   *
+   * A lead may be Admitted with payment still pending, or verified with no
+   * payment at all. So the figures legitimately cross: here every one of the
+   * eight leads is Admitted while only one has paid, and none is verified.
+   * Nothing in the model may reconcile the two — the wrong change this guards
+   * against is somebody "fixing" a column of zeros by deriving it from
+   * `approved`, which is exactly the shape of mistake that reads plausible on a
+   * screen. Migration 0082 §4e asserts the same thing against the SQL body.
+   */
+  it("does not reconcile either count against the payment split", () => {
+    const model = shapeLeadsReport([
+      row({
+        rep_id: "r1",
+        source_name: "Google Ads",
+        total: 8,
+        approved: 1,
+        pending: 7,
+        admission: 8,
+        verified: 0,
+      }),
+    ]);
+
+    const source = model.reps[0].sources[0];
+    expect(source.admission).toBe(8);
+    expect(source.verified).toBe(0);
+    // Untouched by admission being higher than approved.
+    expect(source.approved).toBe(1);
+    expect(source.pending).toBe(7);
+    expect(model.admission).toBe(8);
+    expect(model.approved).toBe(1);
+  });
+
+  /*
+   * ⚠ `other` IS STILL THE PAYMENT REMAINDER AND THE TWO NEW COUNTS MUST NOT
+   * ENTER IT. `other` is `total - approved - pending`; if either new count ever
+   * found its way into that expression the remainder would go wrong — and would
+   * go wrong QUIETLY, as a number that still looks like a number. Here the
+   * payment remainder is 3 while admission is 8 and verified is 5, so any
+   * contamination changes the answer.
+   */
+  it("keeps the payment remainder free of both new counts", () => {
+    const model = shapeLeadsReport([
+      row({
+        rep_id: "r1",
+        source_name: "Google Ads",
+        total: 10,
+        approved: 4,
+        pending: 3,
+        admission: 8,
+        verified: 5,
+      }),
+    ]);
+
+    expect(model.reps[0].sources[0].other).toBe(3);
+    expect(model.reps[0].other).toBe(3);
+    expect(model.other).toBe(3);
+  });
+
+  /*
+   * ⚠ ZERO IS THE EXPECTED STATE TODAY, NOT AN EMPTY ONE. Both columns are free
+   * text out of the client's CRM and neither carries a value in any environment
+   * yet, so this is what the live screen renders: real totals, two zeros. They
+   * must come through as the number 0 rather than as null or undefined, because
+   * the page formats them with `toLocaleString` and `undefined` renders "NaN" —
+   * which is how a correct zero would reach a client's PDF looking like a bug.
+   */
+  it("carries a genuine zero rather than a missing figure", () => {
+    const model = shapeLeadsReport([
+      row({ rep_id: "r1", source_name: "Google Ads", total: 480, approved: 300, pending: 180 }),
+    ]);
+
+    const source = model.reps[0].sources[0];
+    expect(source.admission).toBe(0);
+    expect(source.verified).toBe(0);
+    expect(model.admission).toBe(0);
+    expect(model.verified).toBe(0);
+    expect(Number.isNaN(model.admission)).toBe(false);
+    expect(Number.isNaN(model.verified)).toBe(false);
+  });
+
+  /* A mapped source with no leads at all reports zero on all six counts, for
+     the reason the LEFT JOIN exists. */
+  it("reports zero on both counts for a mapped source with no leads", () => {
+    const model = shapeLeadsReport([
+      row({ rep_id: "r1", source_name: "Dormant Source" }),
+    ]);
+
+    expect(model.reps[0].sources[0]).toMatchObject({
+      sourceName: "Dormant Source",
+      total: 0,
+      approved: 0,
+      pending: 0,
+      admission: 0,
+      verified: 0,
+      other: 0,
+    });
   });
 });
