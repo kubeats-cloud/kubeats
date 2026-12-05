@@ -98,6 +98,23 @@ export async function GET(request: NextRequest) {
           key: isInstituteActivitySortKey(rawSort) ? rawSort : "institute",
           dir,
         },
+        /*
+         * The screen's institute search, so the file is the table it came from.
+         *
+         * ⚠ THE SAME `?q=` THE ADMIN BRANCH BELOW ALREADY READ, and the same
+         * parameter `instituteActivityExportHref()` has always written — only
+         * the rep branch could not act on it, because its RPC had nowhere to
+         * put it until migration 0083 added `p_search`. It now goes to that
+         * one function at `p_page = 0`, which is the same function the screen
+         * read at `p_page = 1`, so a searched report and its download cannot
+         * count different institutes.
+         *
+         * No validation beyond the normalisation inside the model: this is a
+         * containment match, not an identifier, and `strpos` treats every
+         * character a caller can send as a literal. The length cap is the
+         * model's.
+         */
+        search: params.get("q") ?? undefined,
         view,
       })
     : await buildInstituteStatusActivityExport({

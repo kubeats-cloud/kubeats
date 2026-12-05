@@ -3,8 +3,13 @@ import { areasFor } from "@/lib/place-cache";
 import { cellFor } from "@/lib/places";
 
 import { createClient } from "@/lib/supabase/server";
+import { todayISO } from "@/lib/dates";
 import { logError } from "@/lib/errors";
 import { instituteNameOr } from "@/lib/institute-scope";
+import {
+  matchesInstituteSearch,
+  normaliseInstituteSearch,
+} from "@/lib/institute-search";
 import { periodRange, type Period } from "@/lib/periods";
 import { ACTIVITIES, activityLabelFor } from "@/lib/validation/visit";
 import { TYPE_LABELS, type InstituteType } from "@/lib/validation/institute";
@@ -95,7 +100,36 @@ export interface PlannedVisit {
 export interface ActivityReport {
   memberId: string;
   memberName: string;
+  /**
+   * The range actually counted over.
+   *
+   * ⚠ BOTH ENDS ARE EMPTY STRINGS FOR ALL TIME, which is the one shape a
+   * reader of this field has to handle. Every other mode resolves to two real
+   * dates; `period=all` deliberately sends no bound to any query, and a
+   * fabricated "0001-01-01 to 9999-12-31" would be a range nobody chose
+   * appearing in a heading and in an export filename.
+   */
   range: { start: string; end: string };
+
+  /** Whether this report was counted with no date bound at all. */
+  allTime: boolean;
+
+  /**
+   * The institute-name search the report was narrowed by, normalised as the
+   * database normalised it. '' when there was none.
+   */
+  search: string;
+
+  /**
+   * How many of the rep's institutes the search matched.
+   *
+   * ⚠ NULL WHEN THERE IS NO SEARCH, and that is a different answer from 0. No
+   * search means "every institute, no resolution step ran"; 0 means "the
+   * reader typed something and nothing matched", which is why every count
+   * below is zero and is worth saying on screen rather than leaving to look
+   * like a quiet month.
+   */
+  searchMatches: number | null;
 
   totalVisits: number;
   institutesCovered: number;
@@ -117,7 +151,16 @@ export interface ActivityReport {
   byActivity: ActivityCount[];
   byInstitute: InstituteVisits[];
 
-  /** Every month of the year containing the selected period. */
+  /**
+   * Every month of every year the counted range touches.
+   *
+   * ONE YEAR IS THE ORDINARY CASE and gives exactly the twelve buckets this
+   * always gave, labelled "Jan".."Dec". A custom range that crosses a year
+   * boundary — and all-time, which usually does — gives twelve per year,
+   * labelled with the year so two Decembers can be told apart. `key` is always
+   * `YYYY-MM`, so a caller can read the span off the first and last entries
+   * rather than being told it separately.
+   */
   byMonth: PeriodBucket[];
   /** Every year this rep has logged anything in, oldest first. */
   byYear: PeriodBucket[];
@@ -207,55 +250,317 @@ export function isPending(visit: {
   return visit.lifecycle_status === "Set" && visit.closed_at === null;
 }
 
+/**
+ * What to count over, when the three period tabs are not the answer.
+ *
+ * ⚠ ADDITIVE, AND EVERY FIELD IS OPTIONAL. Passing nothing gives exactly the
+ * old behaviour — `periodRange(period, periodStart)` — which is what
+ * `/team/[memberId]` does and must keep doing. `period`/`periodStart` stay in
+ * the signature as the fallback rather than being replaced, so the member hub
+ * needed no change at all.
+ */
+export interface ActivityReportScope {
+  /**
+   * An explicit inclusive range, used INSTEAD OF `periodRange()`.
+   *
+   * This is what `?period=custom&from=&to=` resolves to. Already validated by
+   * the caller — this function puts it straight into `.gte()`/`.lte()`.
+   */
+  range?: { start: string; end: string };
+  /**
+   * No date bound at all, on any query. `?period=all`.
+   *
+   * ⚠ NOT "a very wide range". A fabricated 1000-year window would drop any
+   * row whose date fell outside it and would print dates nobody chose into the
+   * heading and the filename. Omitting the bound is both truer and cheaper.
+   * Takes precedence over `range` if somehow both arrive.
+   */
+  allTime?: boolean;
+  /**
+   * Narrow every read to these institutes, from the institute-name search.
+   *
+   * ⚠ `undefined` AND `[]` MEAN DIFFERENT THINGS. Undefined is "no search, do
+   * not narrow"; an empty array is "the reader searched and nothing matched",
+   * which is a zeroed report and not an unfiltered one. The empty case is
+   * short-circuited below rather than sent to PostgREST as `in.()`.
+   */
+  instituteIds?: readonly string[];
+  /** The normalised search these ids came from, carried onto the report. */
+  search?: string;
+}
+
+/**
+ * Every year the counted range touches, as four-character strings.
+ *
+ * ONE ENTRY IS THE ORDINARY CASE. A custom range can cross a year boundary and
+ * all-time usually does, which is precisely what `periodStart.slice(0, 4)` —
+ * the single year this used to read — could not express: a 1 December to 15
+ * January range reported December's visits under January's column and lost the
+ * other year entirely.
+ */
+function yearsSpanning(
+  start: string,
+  end: string,
+): string[] {
+  const first = Number(start.slice(0, 4));
+  const last = Number(end.slice(0, 4));
+  if (!Number.isFinite(first) || !Number.isFinite(last) || last < first) {
+    return [start.slice(0, 4)];
+  }
+  const years: string[] = [];
+  for (let year = first; year <= last; year += 1) years.push(String(year));
+  return years;
+}
+
+/**
+ * The month buckets for a set of years, newest-last, with the counts filled in.
+ *
+ * A single year keeps the bare "Jan".."Dec" labels this always printed; more
+ * than one appends the year, because "Dec" twice in one list is unreadable.
+ */
+function monthBuckets(
+  years: readonly string[],
+  counts: Map<string, number>,
+): PeriodBucket[] {
+  const multi = years.length > 1;
+  return years.flatMap((year) =>
+    MONTH_LABELS.map((label, index) => {
+      const key = `${year}-${String(index + 1).padStart(2, "0")}`;
+      return {
+        key,
+        label: multi ? `${label} ${year.slice(2)}` : label,
+        visits: counts.get(key) ?? 0,
+      };
+    }),
+  );
+}
+
+/**
+ * The institutes of this rep's own whose name, city or area contains `search`.
+ *
+ * ⚠ THE SAME SET THE RPC's `p_search` PRODUCES, and that is the requirement
+ * rather than a convenience. `/report` narrows the summary cards from here and
+ * the institute-wise table from `audit_rep_institute_activity`; if the two
+ * resolved different institutes, one screen would show counts for a set its own
+ * table did not list, and both numbers would look plausible.
+ *
+ * So the predicate comes from `lib/institute-search.ts` — the one definition,
+ * mirroring 0083's SQL clause — and the row set comes from the same place the
+ * RPC's `registry` CTE reads: this rep's own, undeleted. `registered_by` rather
+ * than "institutes they visited" because that IS the RPC's registry, and
+ * because after 0028 a rep can only visit their own anyway.
+ *
+ * Filtered in TypeScript, not in the query, because PostgREST cannot express
+ * `strpos(lower(concat_ws(...)))` — see that module's header for why the
+ * `ilike`-through-`or` alternative was refused. The read is `id,name,city,area`
+ * over one rep's registry, which is a couple of hundred rows at most.
+ */
+async function searchedInstituteIds(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  memberId: string,
+  search: string,
+): Promise<{ ok: true; ids: string[] } | { ok: false }> {
+  const { data, error } = await supabase
+    .from("institutes")
+    .select("id, name, city, area")
+    .eq("registered_by", memberId)
+    .is("deleted_at", null);
+
+  if (error) {
+    logError("report:institute-search", error);
+    return { ok: false };
+  }
+
+  const rows = (data ?? []) as {
+    id: string;
+    name: string | null;
+    city: string | null;
+    area: string | null;
+  }[];
+
+  return {
+    ok: true,
+    ids: rows.filter((row) => matchesInstituteSearch(row, search)).map((row) => row.id),
+  };
+}
+
+/** A report that counted nothing, for the "searched and nothing matched" case. */
+function emptyReport(
+  memberId: string,
+  memberName: string,
+  range: { start: string; end: string },
+  allTime: boolean,
+  search: string,
+  searchMatches: number | null,
+): ActivityReport {
+  const years = allTime
+    ? [todayISO().slice(0, 4)]
+    : yearsSpanning(range.start, range.end);
+  return {
+    memberId,
+    memberName,
+    range,
+    allTime,
+    search,
+    searchMatches,
+    totalVisits: 0,
+    institutesCovered: 0,
+    meetingsHeld: 0,
+    completed: 0,
+    pending: 0,
+    reported: 0,
+    unreported: 0,
+    byActivity: ACTIVITIES.map((a) => ({ key: a.key, label: a.label, visits: 0 })),
+    byInstitute: [],
+    byMonth: monthBuckets(years, new Map()),
+    byYear: [],
+    plannedVisits: [],
+  };
+}
+
 export async function getActivityReport(
   memberId: string,
   memberName: string,
   period: Period,
   periodStart: string,
+  scope: ActivityReportScope = {},
 ): Promise<{ ok: true; report: ActivityReport } | { ok: false }> {
   const supabase = await createClient();
-  const { start, end } = periodRange(period, periodStart);
-  const year = periodStart.slice(0, 4);
+
+  /*
+   * THE RANGE, FROM WHICHEVER OF THE THREE SOURCES APPLIES.
+   *
+   * all-time wins, then an explicit range, then the period grid. `bounded` is
+   * null only for all-time, and is what every `.gte()`/`.lte()` below is
+   * guarded on — the bound is OMITTED rather than widened, so a visit dated
+   * outside any window a caller could have invented is still counted.
+   */
+  const allTime = scope.allTime === true;
+  const bounded = allTime ? null : (scope.range ?? periodRange(period, periodStart));
+  // Empty strings for all time: see ActivityReport.range for why this is not a
+  // fabricated pair of sentinel dates.
+  const range = bounded ?? { start: "", end: "" };
+
+  const search = normaliseInstituteSearch(scope.search);
+  /*
+   * The institute filter.
+   *
+   * Resolved BEFORE the five reads rather than alongside them, because four of
+   * them take the ids as a filter. One extra round trip, and only when a reader
+   * has actually typed something.
+   */
+  let instituteIds: readonly string[] | undefined = scope.instituteIds;
+  if (instituteIds === undefined && search !== "") {
+    const resolved = await searchedInstituteIds(supabase, memberId, search);
+    if (!resolved.ok) return { ok: false };
+    instituteIds = resolved.ids;
+  }
+  const searchMatches = instituteIds === undefined ? null : instituteIds.length;
+
+  /*
+   * Nothing matched, so nothing is counted — and no query is sent.
+   *
+   * `.in("institute_id", [])` is a filter PostgREST renders as `in.()`, which
+   * is at best an empty result and at worst a 400; either way five round trips
+   * to learn what is already known. The zeroed report is the honest answer and
+   * the screen says WHY it is zero, from `searchMatches === 0`.
+   */
+  if (instituteIds !== undefined && instituteIds.length === 0) {
+    return {
+      ok: true,
+      report: emptyReport(memberId, memberName, range, allTime, search, 0),
+    };
+  }
+
+  // Which years the month rollup covers. For all-time there is no range to read
+  // them off, so they come from the data itself, below.
+  const rollupYears = bounded ? yearsSpanning(bounded.start, bounded.end) : null;
+
+  /*
+   * THE FIVE READS, BUILT WITH `let` AND CONDITIONAL CHAINING.
+   *
+   * The same idiom `activity-export.ts` uses for its own optional member and
+   * campus filters, and for a reason beyond consistency: a generic helper that
+   * took a builder and returned it narrowed makes TypeScript instantiate
+   * PostgREST's result type through one more layer than it can cope with
+   * (TS2589, "type instantiation is excessively deep"). Written out, each query
+   * keeps its own inferred row type and the filters read in the order they
+   * apply.
+   *
+   * Two optional filters, and which reads take which is deliberate:
+   *
+   *   the date range   every read EXCEPT the year rollup, which is "ever"
+   *   the institutes   every read, including the year rollup
+   */
+  let inRangeQuery = supabase
+    .from("visits")
+    .select(
+      "date, activity, lifecycle_status, closed_at, reported_at, institute_id, daily_plan_id, institutes(name, type)",
+    )
+    .eq("member", memberId);
+  if (bounded) {
+    inRangeQuery = inRangeQuery.gte("date", bounded.start).lte("date", bounded.end);
+  }
+  if (instituteIds) inRangeQuery = inRangeQuery.in("institute_id", instituteIds);
+
+  // Rule 7's meetings half, which never comes from the visits log.
+  let plansHeldQuery = supabase
+    .from("daily_plans")
+    .select("id", { count: "exact", head: true })
+    .eq("member", memberId)
+    .eq("meetings_actual", 1);
+  if (bounded) {
+    plansHeldQuery = plansHeldQuery.gte("date", bounded.start).lte("date", bounded.end);
+  }
+  if (instituteIds) plansHeldQuery = plansHeldQuery.in("institute_id", instituteIds);
+
+  /*
+   * The month-by-month rollup, across every year the range touches. Only the
+   * date is needed, so this stays cheap however many visits there are.
+   *
+   * For all-time this is unbounded, which makes it the same read as `allVisits`
+   * below — kept as its own query rather than collapsed, because the bounded
+   * case is the common one and reads ONE year rather than the whole history.
+   */
+  let monthQuery = supabase.from("visits").select("date").eq("member", memberId);
+  if (rollupYears) {
+    monthQuery = monthQuery
+      .gte("date", `${rollupYears[0]}-01-01`)
+      .lte("date", `${rollupYears[rollupYears.length - 1]}-12-31`);
+  }
+  if (instituteIds) monthQuery = monthQuery.in("institute_id", instituteIds);
+
+  /*
+   * The year-by-year rollup, over everything this rep has ever logged.
+   *
+   * Deliberately NEVER date-bounded — "every year you logged anything in" is
+   * the question, and bounding it would reduce the card to the one or two years
+   * already on screen. It IS institute-narrowed, though: with a search applied
+   * the honest answer is "every year you logged anything AT THESE INSTITUTES",
+   * and leaving it unfiltered would be the one card on the screen still
+   * counting the whole registry.
+   */
+  let allVisitsQuery = supabase.from("visits").select("date").eq("member", memberId);
+  if (instituteIds) allVisitsQuery = allVisitsQuery.in("institute_id", instituteIds);
+
+  // The planned visits themselves, which is where the presence record lives.
+  let plannedQuery = supabase
+    .from("daily_plans")
+    .select(
+      "id, date, purpose, institute_id, checkin_at, checkin_lat, checkin_lng, checkin_accuracy, checkin_location_manual, checkin_manual_reason, checkout_at, checkout_lat, checkout_lng, checkout_accuracy, checkout_missing, institutes(name)",
+    )
+    .eq("member", memberId);
+  if (bounded) {
+    plannedQuery = plannedQuery.gte("date", bounded.start).lte("date", bounded.end);
+  }
+  if (instituteIds) plannedQuery = plannedQuery.in("institute_id", instituteIds);
 
   const [inRange, plansHeld, yearVisits, allVisits, plannedRows] = await Promise.all([
-    // The selected period, with everything the breakdowns need.
-    supabase
-      .from("visits")
-      .select(
-        "date, activity, lifecycle_status, closed_at, reported_at, institute_id, daily_plan_id, institutes(name, type)",
-      )
-      .eq("member", memberId)
-      .gte("date", start)
-      .lte("date", end)
-      .order("date", { ascending: false }),
-    // Rule 7's meetings half, which never comes from the visits log.
-    supabase
-      .from("daily_plans")
-      .select("id", { count: "exact", head: true })
-      .eq("member", memberId)
-      .eq("meetings_actual", 1)
-      .gte("date", start)
-      .lte("date", end),
-    // The month-by-month rollup across the selected year. Only the date is
-    // needed, so this stays cheap however many visits there are.
-    supabase
-      .from("visits")
-      .select("date")
-      .eq("member", memberId)
-      .gte("date", `${year}-01-01`)
-      .lte("date", `${year}-12-31`),
-    // The year-by-year rollup, over everything this rep has ever logged.
-    supabase.from("visits").select("date").eq("member", memberId),
-    // The planned visits themselves, which is where the presence record lives.
-    supabase
-      .from("daily_plans")
-      .select(
-        "id, date, purpose, institute_id, checkin_at, checkin_lat, checkin_lng, checkin_accuracy, checkin_location_manual, checkin_manual_reason, checkout_at, checkout_lat, checkout_lng, checkout_accuracy, checkout_missing, institutes(name)",
-      )
-      .eq("member", memberId)
-      .gte("date", start)
-      .lte("date", end)
-      .order("date", { ascending: false }),
+    inRangeQuery.order("date", { ascending: false }),
+    plansHeldQuery,
+    monthQuery,
+    allVisitsQuery,
+    plannedQuery.order("date", { ascending: false }),
   ]);
 
   for (const [context, result] of [
@@ -314,10 +619,27 @@ export async function getActivityReport(
     const key = row.date.slice(0, 7);
     monthCounts.set(key, (monthCounts.get(key) ?? 0) + 1);
   }
-  const byMonth: PeriodBucket[] = MONTH_LABELS.map((label, index) => {
-    const key = `${year}-${String(index + 1).padStart(2, "0")}`;
-    return { key, label, visits: monthCounts.get(key) ?? 0 };
-  });
+  /*
+   * For a bounded range the years come from the RANGE, so a quiet month inside
+   * it still gets its empty bucket — "nothing happened in February" and
+   * "February is not in this report" are different answers.
+   *
+   * For all-time there is no range to read them off, so they come from the data
+   * itself. An all-time report for a rep who has logged nothing would otherwise
+   * have no buckets at all and `Bars` would have nothing to scale against; the
+   * current year is the readable fallback, and is what `emptyReport()` uses for
+   * the same reason.
+   */
+  const byMonth: PeriodBucket[] = monthBuckets(
+    rollupYears ??
+      (monthCounts.size > 0
+        ? yearsSpanning(
+            [...monthCounts.keys()].sort()[0],
+            [...monthCounts.keys()].sort().at(-1)!,
+          )
+        : [todayISO().slice(0, 4)]),
+    monthCounts,
+  );
 
   const yearCounts = new Map<string, number>();
   for (const row of allVisits.data ?? []) {
@@ -413,7 +735,10 @@ export async function getActivityReport(
     report: {
       memberId,
       memberName,
-      range: { start, end },
+      range,
+      allTime,
+      search,
+      searchMatches,
       totalVisits: visits.length,
       institutesCovered: institutes.size,
       meetingsHeld: plansHeld.count ?? 0,

@@ -17,6 +17,7 @@ import { PageHeader } from "@/components/page-header";
 import { SectionTitle } from "@/components/section-title";
 import { EmptyState, ErrorState } from "@/components/states";
 import { InstituteStatusBadge } from "@/components/institutes/status-badge";
+import { CallHistory } from "@/components/institutes/call-history";
 import { StatusTimeline } from "@/components/institutes/status-timeline";
 import { VisitPhotoThumb } from "@/components/visits/visit-photo";
 import {
@@ -30,6 +31,7 @@ import { SlabsPanel } from "@/components/institutes/slabs-panel";
 import { listSlabSets, isEmpanelled } from "@/lib/slabs";
 import { activityLabel } from "@/lib/activities";
 import { listStatusCatalogue, listCallStatusCatalogue } from "@/lib/statuses";
+import { listCallReports } from "@/lib/call-reports";
 import { getCurrentUser, isAdmin, isStaff } from "@/lib/auth";
 import { getOpenFollowUps } from "@/lib/visits";
 import { instituteCounts, workedItBy } from "@/lib/institute-hub";
@@ -125,6 +127,7 @@ export default async function InstituteDetailPage(
     reps,
     counsellorList,
     slabList,
+    callList,
   ] = await Promise.all([
       getInstituteVisits(id),
       getInstituteStatusHistory(id),
@@ -141,6 +144,23 @@ export default async function InstituteDetailPage(
       // from the sets rather than stored, so revoking the last approved one
       // drops the badge with no second write. See lib/slabs.ts.
       listSlabSets(id),
+      /*
+       * The calls filed against this institute — the other half of the history
+       * this page already told.
+       *
+       * The visit track was here from the start and the status timeline has
+       * carried call-status CHANGES since 0072, but the calls themselves were
+       * only ever readable from /review/[id]?kind=call, which is staff-only —
+       * so the rep who made a call could not read their own remarks back, and a
+       * call that changed no status left no trace on this page at all.
+       *
+       * `listCallReports()` already took an institute filter and already
+       * selected every column rendered; this is that read pointed at one
+       * school. Scoped by RLS through `follow_up_tasks_select`, which reaches
+       * the institute and asks `supervises(registered_by)` — the same question
+       * that decided whether this page rendered at all.
+       */
+      listCallReports({ institute: id }),
     ]);
   const total = class12Total(institute.class12);
 
@@ -619,6 +639,23 @@ export default async function InstituteDetailPage(
           </Card>
         </>
       )}
+
+      {/*
+        CALL HISTORY, above the visit history and below the status timeline.
+
+        Placed here rather than after the visits because the timeline directly
+        above interleaves both tracks: a reader who has just seen "call status →
+        Not interested" in it should find the call that said so in the next
+        section, not past a visit list of unbounded length.
+      */}
+      <SectionTitle>Call history</SectionTitle>
+      <div className="mb-6">
+        {!callList.ok ? (
+          <ErrorState message="We could not load this institute's calls just now." />
+        ) : (
+          <CallHistory calls={callList.reports} callCatalogue={callCatalogue} />
+        )}
+      </div>
 
       <SectionTitle>Visit history</SectionTitle>
       {!history.ok ? (

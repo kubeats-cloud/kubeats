@@ -13,6 +13,7 @@ import {
   type StatusActivityVisit,
   type StatusColumn,
 } from '@/lib/institute-activity-counts';
+import { normaliseInstituteSearch } from '@/lib/institute-search';
 import { pipelineRangeSchema, rangeIsActive, type PipelineRange, type SortDirection } from '@/lib/validation/pipeline-report';
 import type { ActivityType } from '@/lib/validation/weekly';
 
@@ -30,6 +31,15 @@ export interface InstituteActivityModel {
   rows: InstituteActivityRow[];
   range: PipelineRange;
   rangeActive: boolean;
+  /**
+   * The search the rows were narrowed by, normalised exactly as the RPC
+   * normalises it — trimmed, and '' when there was none.
+   *
+   * Returned rather than left to the caller so the Excel link and the "N
+   * matching institutes" line read the search the QUERY actually used, not the
+   * raw parameter off the URL. The two differ for a box holding only spaces.
+   */
+  search: string;
   sort: InstituteActivitySort;
   totalInstitutes: number;
   reconciliationFailed: boolean;
@@ -50,6 +60,22 @@ export interface InstituteActivityQuery {
   range?: PipelineRange;
   sort?: {key?: string; dir?: string};
   page?: string;
+  /**
+   * Institute-name search, passed straight to the RPC as `p_search` (0083).
+   *
+   * ⚠ IN SQL, NOT IN THE BROWSER, AND THAT IS THE WHOLE REASON 0083 EXISTS.
+   * This one function answers four questions at once — the fifty rows on
+   * screen, `totalInstitutes` (which prints "N matching institutes"), `pages`,
+   * and the SQL `totals` footer summed over EVERY match. A search applied to
+   * `model.rows` after the fact would narrow the first and leave the other
+   * three counting institutes the reader cannot see, and would have no effect
+   * at all on the .xlsx, which calls the same function at `p_page = 0`.
+   *
+   * Matching is on name + city + area, folded and trimmed, byte-identical to
+   * the admin report's own `p_search`. Null, '' and whitespace all mean "no
+   * search", so an absent value is exactly today's answer.
+   */
+  search?: string;
   /** Ask the RPC for every matching row (`p_page = 0`) instead of one page. */
   allRows?: boolean;
 }
@@ -140,6 +166,10 @@ export async function getInstituteActivityModel(query: InstituteActivityQuery = 
   const rawPage = Number(query.page);
   const page = Number.isSafeInteger(rawPage) && rawPage > 0 && rawPage <= 2147483647 ? rawPage : 1;
   const allRows = query.allRows === true;
+  // Normalised the way the RPC normalises it, through the one shared helper, so
+  // the ids `getActivityReport()` resolves for the summary cards and the rows
+  // this function returns for the table cannot be narrowed by different text.
+  const search = normaliseInstituteSearch(query.search);
   const client = await createClient();
   const {data,error} = await client.rpc('audit_rep_institute_activity', {
     p_from: range.from ?? null, p_to: range.to ?? null,
@@ -147,6 +177,10 @@ export async function getInstituteActivityModel(query: InstituteActivityQuery = 
     // `0` is the RPC's all-rows mode; it ignores the page window and still
     // returns the same SQL totals either way.
     p_page: allRows ? 0 : page,
+    // 0083. Sent on every call, '' meaning "no search" — the RPC's own
+    // `coalesce(trim(p_search),'') = ''` short-circuit, so this is identical to
+    // omitting it and there is no second code path to keep in step.
+    p_search: search,
   });
   if (error || !data) {
     logError('institute-activity:rep-sql', error ?? 'Missing aggregate');
@@ -174,7 +208,7 @@ export async function getInstituteActivityModel(query: InstituteActivityQuery = 
   }));
   const {meeting,session,campus_visit,olympiad,application,admission,
     totalActivities,meetingsCompleted,followUpsOwned,followUpsPending,totalVisits} = result.totals;
-  return {ok: true, model: {rows,range,sort,rangeActive: rangeIsActive(range),
+  return {ok: true, model: {rows,range,search,sort,rangeActive: rangeIsActive(range),
     totals: {byActivity: {meeting,session,campus_visit,olympiad,application,admission},
       totalActivities,meetingsCompleted,followUpsOwned,followUpsPending,totalVisits},
     totalInstitutes: result.total, page: result.page, pages: result.pages,
@@ -204,7 +238,10 @@ export async function getInstituteStatusActivityModel(
   const client = await createClient();
   const {data,error} = await client.rpc('audit_institute_activity', {
     p_from: range.from ?? null, p_to: range.to ?? null,
-    p_search: (query.search ?? '').trim().slice(0,120),
+    // The shared helper rather than an inline `.trim().slice(0,120)`: the two
+    // reports must normalise a reader's text identically, and this WAS that
+    // expression — see `normaliseInstituteSearch()`, which is it, named.
+    p_search: normaliseInstituteSearch(query.search),
     p_member: query.member || null, p_campus: query.campus || null,
     p_sort: sort.key, p_desc: sort.dir === 'desc',
     p_page: allRows ? 0 : page,

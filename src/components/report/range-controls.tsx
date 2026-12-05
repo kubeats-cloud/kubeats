@@ -32,6 +32,7 @@ export function RangeControls({
   idPrefix = "range",
   paramNames,
   clearable = false,
+  minYear,
   className,
 }: {
   start: string;
@@ -86,6 +87,26 @@ export function RangeControls({
    * this defaults to false.
    */
   clearable?: boolean;
+  /**
+   * The earliest year either input may name. Off by default.
+   *
+   * ⚠ ONLY `/report`'s Custom range passes this, and the reason is a real
+   * failure rather than tidiness: a `type="date"` input hands back `0026-11-02`
+   * when somebody types "26" into the year box. It is a real calendar date, it
+   * passes every other check here, and the report it produces is EMPTY — which
+   * looks exactly like a quiet month, so the reader concludes "nobody did
+   * anything" rather than "I mistyped the year".
+   *
+   * Two layers, because neither alone is enough: `min` on the input is what
+   * stops most browsers submitting it at all, and the validity test below is
+   * what catches the ones that do and the value typed straight into the URL.
+   * The server refuses it a third time — `parseReportDate()` in
+   * `lib/report-range.ts` holds the same floor — so this is the message, not
+   * the boundary.
+   *
+   * Absent everywhere else, so every existing caller is byte-identical.
+   */
+  minYear?: number;
   /** Replaces the control's own bottom margin, which a toolbar already owns. */
   className?: string;
 }) {
@@ -94,11 +115,17 @@ export function RangeControls({
   const [end, setEnd] = useState(initialEnd);
 
   const bothEnds = start !== "" && end !== "";
+  // A year below the floor, on either end. Read off the string rather than
+  // parsed: `new Date("0026-11-02")` is a valid date and that is the problem.
+  const tooEarly =
+    minYear !== undefined &&
+    [start, end].some(
+      (value) => value !== "" && Number(value.slice(0, 4)) < minYear,
+    );
   // An optional range is valid while either end is blank; what is never valid
   // is a range that runs backwards.
-  const valid = optional
-    ? !bothEnds || start <= end
-    : bothEnds && start <= end;
+  const valid =
+    !tooEarly && (optional ? !bothEnds || start <= end : bothEnds && start <= end);
   const dirty = start !== initialStart || end !== initialEnd;
   const anything = start !== "" || end !== "";
 
@@ -143,6 +170,7 @@ export function RangeControls({
           id={`${idPrefix}-start`}
           type="date"
           className="h-11"
+          min={minYear === undefined ? undefined : `${minYear}-01-01`}
           value={start}
           onChange={(event) => setStart(event.target.value)}
         />
@@ -155,6 +183,7 @@ export function RangeControls({
           id={`${idPrefix}-end`}
           type="date"
           className="h-11"
+          min={minYear === undefined ? undefined : `${minYear}-01-01`}
           value={end}
           onChange={(event) => setEnd(event.target.value)}
         />
@@ -183,10 +212,19 @@ export function RangeControls({
           Clear
         </Button>
       )}
-      {!valid && (
+      {/* The mistyped year gets its OWN sentence. "The start date has to be on
+          or before the end date" is true of 0026-11-02 and tells the reader
+          nothing about what is actually wrong with it. */}
+      {tooEarly ? (
         <p className="text-danger w-full text-xs">
-          The start date has to be on or before the end date.
+          Check the year — dates before {minYear} are not ones we can report on.
         </p>
+      ) : (
+        !valid && (
+          <p className="text-danger w-full text-xs">
+            The start date has to be on or before the end date.
+          </p>
+        )
       )}
       {hint && valid && (
         <p className="text-muted-foreground w-full text-xs">{hint}</p>
