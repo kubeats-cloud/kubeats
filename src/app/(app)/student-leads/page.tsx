@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { PlusIcon } from "lucide-react";
+import { PlusIcon, UploadIcon } from "lucide-react";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { EmptyState, ErrorState } from "@/components/states";
@@ -112,12 +112,28 @@ export default async function StudentLeadsPage(
         put a lead on a rep.
       */}
       {!staff && (
-        <Button asChild className="mb-6 h-11">
-          <Link href="/student-leads/new">
-            <PlusIcon className="size-4" aria-hidden />
-            Add a lead
-          </Link>
-        </Button>
+        <div className="mb-6 flex flex-wrap items-center gap-3">
+          <Button asChild className="h-11">
+            <Link href="/student-leads/new">
+              <PlusIcon className="size-4" aria-hidden />
+              Add a lead
+            </Link>
+          </Button>
+          {/*
+            ⚠ A LINK, NOT A DIALOG, and the reason is the bundle rather than
+            the layout: the import screen carries the .xlsx parser, which is
+            the heaviest thing in this feature. A dialog would put it into the
+            bundle of the list a rep opens several times a day to serve the one
+            visit in fifty where they are importing. `/leads/manage` makes the
+            same argument for the Meritto upload.
+          */}
+          <Button asChild variant="outline" className="h-11">
+            <Link href="/student-leads/import">
+              <UploadIcon className="size-4" aria-hidden />
+              Import from a spreadsheet
+            </Link>
+          </Button>
+        </div>
       )}
 
       {!result.ok ? (

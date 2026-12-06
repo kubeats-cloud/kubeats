@@ -189,11 +189,17 @@ export async function listStudentLeads(
    * up to the parent rows.
    *
    * AND IT IS CONDITIONAL, deliberately. Applied always, an inner join would
-   * DROP any lead whose status the reader cannot see — a lead sitting at a
-   * status an admin has since retired, since `lead_statuses_select` (0087)
-   * asks `is_active` for a non-admin. Losing the row entirely is worse than
-   * showing it with an unresolved status, so the default stays a left join
-   * and the inner one is used only where the question demands it.
+   * DROP any lead whose status the reader cannot see, rather than showing it
+   * with an unresolved one — and losing the row entirely is the worse of the
+   * two. So the default stays a left join and the inner one is used only
+   * where the question demands it.
+   *
+   * ⚠ WHAT MAKES A STATUS UNREADABLE NARROWED IN 0089. Until then the common
+   * case was RETIREMENT: `lead_statuses_select` gated reads on `is_active`,
+   * so an admin retiring a status made every lead at it show no status to its
+   * own owner. 0089 Part A dropped that gate because it was a bug. What
+   * remains is the CAMPUS SCOPE, which 0089 left alone — a status scoped away
+   * from this reader is still not returned, so the conditional stands.
    */
   const innerStatus = filters.categories.length === 1;
 
@@ -279,15 +285,17 @@ export async function listStudentLeads(
        * ⚠ A NULL STATUS EMBED IS A READABILITY ANSWER, NOT A MISSING ROW —
        * the distinction institute-scope.ts insists on. `status_id` is NOT
        * NULL with a foreign key, so the status always EXISTS; what can happen
-       * is that `lead_statuses_select` (0087) does not return it, which for a
-       * non-admin means the status has since been RETIRED or is scoped to
-       * another campus.
+       * is that `lead_statuses_select` does not return it.
+       *
+       * ⚠ THAT IS NOW RARE, AND 0089 IS WHY. Under 0087's policy the common
+       * cause was RETIREMENT — the read was gated on `is_active`, so retiring
+       * a status blanked it on every lead that used it. 0089 Part A dropped
+       * that gate. What is left is the campus scope: a status scoped away
+       * from this reader. Rarer, and still possible, so the fallback stays.
        *
        * "Status unavailable" rather than "Not in your campus", which an
-       * earlier version said: the campus case is the rarer of the two, and
-       * naming the wrong cause is worse than naming none. A rep whose lead
-       * sits at a retired status needs to know the label cannot be shown, not
-       * to be told something false about campuses.
+       * earlier version said: naming a cause this cannot actually distinguish
+       * is worse than naming none.
        */
       statusName: status?.name ?? "Status unavailable",
       statusCategory: (status?.category === "closed"

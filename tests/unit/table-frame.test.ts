@@ -108,6 +108,16 @@ const TABLES = [
    * that are not on it. What the two genuinely share is this frame, the `p-0`
    * plus inner-span width recipe for the frozen cell, and the column picker.
    */
+  /*
+   * The bulk import's preview (0089) — the rows and their verdicts, shown
+   * BEFORE anything is written. On this list for the reason the list exists.
+   *
+   * It does NOT freeze a column, unlike the listing beside it: five columns
+   * of a few dozen rows, read top to bottom once and then acted on, so there
+   * is nothing to scroll sideways past and nothing to keep anchored. The
+   * `stickyFirstColumn` list below is deliberately not widened for it.
+   */
+  "components/student-leads/student-lead-import-form.tsx",
   "components/student-leads/student-leads-table.tsx",
   "components/report/activity-grid-table.tsx",
   "components/report/daily-status-history.tsx",

@@ -505,6 +505,28 @@ describe("the wiring the rest of Pass 2 rests on", () => {
     }
   });
 
+  /**
+   * ⚠ THE PICKER FILTERS `is_active` IN-QUERY, WHICH IS NOW THE ONLY PLACE IT
+   * IS ASKED. 0089 Part A dropped that condition from the three read
+   * POLICIES, so a lead sitting at a retired programme, status or sub-status
+   * still displays it to its owner — the bug that fix exists for. The line
+   * moved rather than disappearing: `is_active` governs what a picker OFFERS,
+   * and this is the query that offers it.
+   *
+   * Flipping the policy without adding this filter would mean a rep being
+   * offered a status an admin had deliberately withdrawn, which is the
+   * failure in the other direction.
+   */
+  it("filters the catalogue to active rows in-query, now the policy does not", () => {
+    const start = reads.indexOf("export async function listStudentLeadCatalogue");
+    const body = reads.slice(start, reads.indexOf("\n}\n", start));
+    // One per catalogue: statuses, sub-statuses, programmes.
+    expect(body.match(/\.eq\("is_active", true\)/g) ?? []).toHaveLength(3);
+    for (const table of ["lead_statuses", "lead_sub_statuses", "programs"]) {
+      expect(body, table).toContain(`.from("${table}")`);
+    }
+  });
+
   /** A rep's submitted campus is ignored; it comes from `my_campus()`. */
   it("never sends a campus for a rep", () => {
     expect(actions).toContain("p_campus_id: null");
@@ -580,9 +602,17 @@ describe("the wiring the rest of Pass 2 rests on", () => {
    * that lies. `!inner` is what pushes the predicate up to the parent rows.
    *
    * AND IT MUST STAY CONDITIONAL. Applied always, the inner join would DROP a
-   * lead whose status the reader cannot see — one sitting at a status an
-   * admin has since retired, since `lead_statuses_select` asks `is_active`
-   * for a non-admin. Losing the row is worse than showing it unresolved.
+   * lead whose status the reader cannot see rather than showing it
+   * unresolved, and losing the row is the worse of the two.
+   *
+   * ⚠ THE REASON FOR THAT NARROWED IN 0089 AND DID NOT GO AWAY. Until then
+   * the common case was a RETIRED status: `lead_statuses_select` gated reads
+   * on `is_active`, so retiring one made every lead at it unreadable. 0089
+   * dropped that gate precisely because it was a bug — see Part A of that
+   * migration — so retirement no longer hides a row. What still can is the
+   * CAMPUS SCOPE, which 0089 left untouched: a status scoped away from the
+   * reader's campus is not returned, and an unconditional inner join would
+   * silently drop those leads from the list.
    *
    * Found by using the filter, not by a test, which is why there is one now.
    */
