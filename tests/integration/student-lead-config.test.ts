@@ -316,13 +316,20 @@ suite("0087 student lead config RLS and RPCs", () => {
   /* ---------------------------------------------------------------- */
 
   /**
-   * ⚠ THE TEST 0086's SUITE COULD NOT HAVE. `institute_statuses_select` returns
-   * retired statuses to everybody and the app filters them, because a rep still
-   * has to RENDER a badge for a status since retired. Nothing in this module has
-   * that requirement, so `is_active` is in the POLICY — and that has to be
-   * proven from a rep's own session rather than trusted.
+   * ⚠ REWRITTEN FOR 0089, WHICH REVERSED 0087's ANSWER HERE. 0087 put
+   * `is_active` in these three SELECT policies, so a retired row was invisible
+   * to a rep. 0088 then gave `student_leads` FKs into the catalogues, and a
+   * lead SITS at a status an admin may retire at any time: with the gate in the
+   * policy, the embed came back null and the rep's own list showed "Status
+   * unavailable" against a lead whose status was perfectly well recorded.
+   * 0089 Part A dropped the gate for exactly that reason, and moved it to the
+   * picker: `listStudentLeadCatalogue()` asks `is_active` in-query (asserted in
+   * tests/unit/student-lead-schema.test.ts), and the import resolves names
+   * against the ACTIVE catalogues only. What this test proves now is the new
+   * half, from a rep's own session: a retired row it may already reference
+   * stays READABLE, while the campus scope — the actual boundary — is intact.
    */
-  it("hides a retired programme and status from a rep, and keeps both for an admin", async () => {
+  it("keeps a retired programme and status readable, so a lead at one still displays", async () => {
     const retired = await Promise.all([
       admin.from("programs").update({ is_active: false }).eq("id", programId),
       admin.from("lead_statuses").update({ is_active: false }).eq("id", statusId),
@@ -335,10 +342,11 @@ suite("0087 student lead config RLS and RPCs", () => {
       canSeeProgram(admin),
       canSeeStatus(admin),
     ]);
-    expect(repProgram).toBe(false);
-    expect(repStatus).toBe(false);
-    // An admin must still see what they retired, or there is no way to restore
-    // it — which is why `listLeadStatusRows()` is not a catalogue read.
+    // Readable by the rep in scope — this is the row a lead's badge renders
+    // from, and 0089 exists because hiding it blanked that badge.
+    expect(repProgram).toBe(true);
+    expect(repStatus).toBe(true);
+    // And by the admin, who retires and restores.
     expect(adminProgram).toBe(true);
     expect(adminStatus).toBe(true);
 
@@ -353,12 +361,13 @@ suite("0087 student lead config RLS and RPCs", () => {
   });
 
   /**
-   * A sub-status has no campus and no `is_global`: its policy is
-   * `is_admin() or is_active`, and the SCOPE comes from the parent being
-   * unreadable. 0087's difference 4, which is a deliberate departure from
-   * status_fields_select copying its parent's clauses inline.
+   * A sub-status has no campus and no `is_global`: since 0089 its policy is
+   * `using (true)` — readable to everyone, retired or not — and the SCOPE comes
+   * from the parent being unreadable. 0087's difference 4, which is a
+   * deliberate departure from status_fields_select copying its parent's
+   * clauses inline.
    */
-  it("hides a retired sub-status from a rep but never scopes one by campus", async () => {
+  it("keeps a retired sub-status readable to a rep but never scopes one by campus", async () => {
     const seenWhileActive = await repB
       .from("lead_sub_statuses")
       .select("id")
@@ -375,7 +384,9 @@ suite("0087 student lead config RLS and RPCs", () => {
       repB.from("lead_sub_statuses").select("id").eq("id", subStatusId),
       admin.from("lead_sub_statuses").select("id").eq("id", subStatusId),
     ]);
-    expect(rep.data?.length).toBe(0);
+    // 0089 dropped `is_active` from this policy too, so a lead at a retired
+    // sub-status still renders it to its owner.
+    expect(rep.data?.length).toBe(1);
     expect(byAdmin.data?.length).toBe(1);
 
     const restored = await admin

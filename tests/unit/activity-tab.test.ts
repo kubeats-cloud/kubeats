@@ -45,8 +45,13 @@ describe("ActivityTabs: card switching is local state, not navigation", () => {
   });
 
   it("switches the visible report with useState, not a fetch", () => {
-    expect(activityTabs).toContain("useState<ActivityTabKey>(initialTab)");
-    expect(activityTabs).toMatch(/onClick=\{\(\)\s*=>\s*setTab\(card\.key\)\}/);
+    // State is keyed on the PANEL set, not every tab: the link-out card has no
+    // panel to switch to (see activity-tabs-meta.ts). The handler is a no-op
+    // for a link card, which is why the cast lives inside it.
+    expect(activityTabs).toContain("useState<ActivityPanelKey>(initialTab)");
+    expect(activityTabs).toMatch(
+      /onClick=\{[\s\S]*?setTab\(card\.key as ActivityPanelKey\)/,
+    );
     expect(activityTabs).not.toContain("fetch(");
   });
 
@@ -62,7 +67,8 @@ describe("ActivityTabs: card switching is local state, not navigation", () => {
   });
 
   it("Rep Activity is the default tab", () => {
-    expect(activityTabsMeta).toContain('DEFAULT_ACTIVITY_TAB: ActivityTabKey = "rep"');
+    // Typed as a panel key so a link-out card can never be the default.
+    expect(activityTabsMeta).toContain('DEFAULT_ACTIVITY_TAB: ActivityPanelKey = "rep"');
     expect(activityTabs).toContain("DEFAULT_ACTIVITY_TAB");
   });
 
@@ -310,10 +316,22 @@ describe("every outgoing link restates its own tab, never trusting a stale ?tab=
   });
 });
 
-describe("Daily Field Activity: the fifth card", () => {
-  it("is registered last, so the four existing cards keep their order", () => {
+describe("Daily Field Activity: the fifth panel, with Student Lead Report last", () => {
+  it("keeps the five panels in order and appends the link-out card", () => {
     const keys = [...activityTabsMeta.matchAll(/key: "(\w+)"/g)].map((m) => m[1]);
-    expect(keys).toEqual(["rep", "call", "pipeline", "institute", "field"]);
+    expect(keys).toEqual([
+      "rep",
+      "call",
+      "pipeline",
+      "institute",
+      "field",
+      "studentLeads",
+    ]);
+    // The sixth is a LINK, not a panel — that is why it can be appended last
+    // without touching the `panels` record.
+    expect(activityTabsMeta).toMatch(
+      /key: "studentLeads",[\s\S]*?href: "\/student-leads\/report"/,
+    );
   });
 
   it("widens ActivityTabKey rather than replacing a key", () => {
@@ -329,10 +347,10 @@ describe("Daily Field Activity: the fifth card", () => {
    */
   it("leaves Rep Activity as the default tab", () => {
     expect(activityTabsMeta).toContain(
-      'DEFAULT_ACTIVITY_TAB: ActivityTabKey = "rep"',
+      'DEFAULT_ACTIVITY_TAB: ActivityPanelKey = "rep"',
     );
     expect(activityTabsMeta).not.toContain(
-      'DEFAULT_ACTIVITY_TAB: ActivityTabKey = "field"',
+      'DEFAULT_ACTIVITY_TAB: ActivityPanelKey = "field"',
     );
   });
 

@@ -84,6 +84,8 @@ suite("0090 student lead report: flag-driven metrics and reassignment", () => {
   let warmStatus = ""; // open, is_interested
   let coolStatus = ""; // open, no flags
   let sealedStatus = ""; // closed, is_admission_confirmed
+  /** Which of the three are open, so `seed()` can satisfy FO048. */
+  const openStatusIds = new Set<string>();
   let programId = "";
   let otherProgramId = "";
 
@@ -137,6 +139,11 @@ suite("0090 student lead report: flag-driven metrics and reassignment", () => {
   /**
    * Create a lead directly, so a case can choose its own `created_at`. The RPC
    * is exercised by Pass 2's suite; what is under test here is the counting.
+   *
+   * ⚠ FO048 REFUSES AN OPEN LEAD WITH NO DATE, even from the service role — so
+   * a seed for an open status supplies one unless the case picks its own. The
+   * date is deliberately far-future and meaningless: the report's follow-up
+   * counts come from `student_follow_ups` (see `owe()`), not from this column.
    */
   const seed = async (args: {
     repId: string;
@@ -150,12 +157,18 @@ suite("0090 student lead report: flag-driven metrics and reassignment", () => {
       rep_id: args.repId,
       campus_id: args.campusId,
       status_id: args.statusId,
-      program_id: args.programId ?? programId,
+      // NOT `?? programId`: an explicit null means "this lead has no
+      // programme", which is exactly what the grouping-label case seeds.
+      program_id: args.programId === undefined ? programId : args.programId,
       student_name: `${tag} student`,
       created_by: args.repId,
     };
     if (args.createdAt) row.created_at = args.createdAt;
-    if (args.followUpDate !== undefined) row.follow_up_date = args.followUpDate;
+    if (args.followUpDate !== undefined) {
+      row.follow_up_date = args.followUpDate;
+    } else if (openStatusIds.has(args.statusId)) {
+      row.follow_up_date = "2099-12-31";
+    }
     const { data, error } = await service
       .from("student_leads")
       .insert(row)
@@ -230,8 +243,12 @@ suite("0090 student lead report: flag-driven metrics and reassignment", () => {
       .from("lead_statuses")
       .insert([
         { name: `${tag} warm`, category: "open", tone: "warning", is_interested: true },
-        { name: `${tag} cool`, category: "open", tone: "neutral" },
-        { name: `${tag} sealed`, category: "closed", tone: "success" },
+        // PostgREST builds a bulk INSERT from the UNION of keys, so a column
+        // present on one object and absent from another is inserted as NULL
+        // rather than taking its DEFAULT. `is_interested` is NOT NULL, so it is
+        // stated on every row.
+        { name: `${tag} cool`, category: "open", tone: "neutral", is_interested: false },
+        { name: `${tag} sealed`, category: "closed", tone: "success", is_interested: false },
       ])
       .select("id, name");
     if (statuses.error) throw statuses.error;
@@ -239,6 +256,7 @@ suite("0090 student lead report: flag-driven metrics and reassignment", () => {
     coolStatus = statuses.data.find((r) => r.name === `${tag} cool`)!.id;
     sealedStatus = statuses.data.find((r) => r.name === `${tag} sealed`)!.id;
     statusIds.push(warmStatus, coolStatus, sealedStatus);
+    openStatusIds.add(warmStatus).add(coolStatus);
 
     const programs = await service
       .from("programs")
@@ -412,7 +430,16 @@ suite("0090 student lead report: flag-driven metrics and reassignment", () => {
   /* ---------------------------------------------------------------- */
 
   it("shows a team lead their own reps and not a stranger's", async () => {
-    await seed({ repId: repBId, campusId: campusA, statusId: warmStatus });
+    // Pinned to midday of today's IST date, so the date-range cases below do
+    // not depend on the wall-clock hour this file happens to run at: before
+    // 05:30 IST, "now" is the previous UTC day, and the range is UTC-day
+    // arithmetic.
+    await seed({
+      repId: repBId,
+      campusId: campusA,
+      statusId: warmStatus,
+      createdAt: `${await appToday()}T12:00:00Z`,
+    });
 
     const rows = await report(lead);
     // repA reports to this team lead, so their row is here.
@@ -428,24 +455,35 @@ suite("0090 student lead report: flag-driven metrics and reassignment", () => {
   });
 
   it("shows an admin every rep, across campuses", async () => {
-    await seed({ repId: repCId, campusId: campusB, statusId: coolStatus });
+    await seed({
+      repId: repCId,
+      campusId: campusB,
+      statusId: coolStatus,
+      createdAt: `${await appToday()}T12:00:00Z`,
+    });
     const rows = await report(admin);
     expect(rowFor(rows, repAId)?.total).toBe(3);
     expect(rowFor(rows, repBId)?.total).toBe(1);
     expect(rowFor(rows, repCId)?.total).toBe(1);
   });
 
-  it("shows a rep only themselves, so the RPC is safe to leave granted", async () => {
-    const rows = await report(repB);
-    expect(rowFor(rows, repBId)?.total).toBe(1);
-    expect(rowFor(rows, repAId)).toBeUndefined();
-    /*
-     * The function is SECURITY DEFINER and reads every lead in the table, so
-     * `supervises()` inside it is the ONLY thing narrowing the answer. A rep
-     * asking for somebody else's rep id gets an empty report rather than
-     * their figures — the filter narrows a scope it cannot widen.
-     */
-    expect(rowFor(await report(repB, { p_rep: repAId }), repAId)).toBeUndefined();
+  /**
+   * ⚠ THE REPORT IS A SUPERVISOR'S SCREEN, NOT A REP'S. `STAFF_PATHS` admits
+   * only an admin and a team lead to `/student-leads/report`, and the RPC
+   * enforces the same line itself rather than leaning on the route: it is
+   * SECURITY DEFINER and scans every lead, so a rep who called it directly
+   * would otherwise be handed their team's pipeline. Naming their own id, or
+   * anybody's, does not open it either — the refusal is before the arguments.
+   */
+  it("refuses a rep outright — the gate, not a scoped-empty report", async () => {
+    const plain = await repB.rpc("student_lead_report", {});
+    expect(plain.error?.code).toBe("42501");
+
+    const self = await repB.rpc("student_lead_report", { p_rep: repBId });
+    expect(self.error?.code).toBe("42501");
+
+    const someoneElse = await repB.rpc("student_lead_report", { p_rep: repAId });
+    expect(someoneElse.error?.code).toBe("42501");
   });
 
   /* ---------------------------------------------------------------- */
@@ -514,12 +552,16 @@ suite("0090 student lead report: flag-driven metrics and reassignment", () => {
       campusId: campusB,
       statusId: coolStatus,
       followUpDate: overdueBy,
+      // Inside `today`'s UTC day whatever hour the file runs at — see the
+      // pinned seed in the team-lead case.
+      createdAt: `${today}T12:00:00Z`,
     });
     const two = await seed({
       repId: repCId,
       campusId: campusB,
       statusId: coolStatus,
       followUpDate: soon,
+      createdAt: `${today}T12:00:00Z`,
     });
     await owe(one, repCId, overdueBy);
     await owe(two, repCId, soon);
@@ -603,10 +645,17 @@ suite("0090 student lead report: flag-driven metrics and reassignment", () => {
       }
     }
 
-    // An unknown grouping falls back to the default rather than erroring: the
-    // value arrives from a URL somebody may have hand-edited.
-    const fallback = await report(admin, { p_group_by: "nonsense" });
-    expect(rowFor(fallback, repAId)).toBeDefined();
+    /*
+     * ⚠ AN UNKNOWN GROUPING IS REFUSED HERE, NOT CLAMPED. The clamp lives in
+     * the app: `readStudentLeadGrouping()` maps a hand-edited `?group_by=` to
+     * "rep" before the RPC is called (tests/unit/student-lead-report-print.ts's
+     * unit neighbours cover it). A DIRECT caller sending anything else gets
+     * 23514 rather than a silently different report.
+     */
+    const refused = await admin.rpc("student_lead_report", {
+      p_group_by: "nonsense",
+    });
+    expect(refused.error?.code).toBe("23514");
   });
 
   it("labels a lead with no programme rather than dropping it", async () => {
@@ -742,7 +791,7 @@ suite("0090 student lead report: flag-driven metrics and reassignment", () => {
       .select("change_type, old_value, new_value")
       .eq("lead_id", moving);
     if (history.error) throw history.error;
-    const reassigned = history.data!.find((h) => h.change_type === "rep");
+    const reassigned = history.data!.find((h) => h.change_type === "reassigned");
     expect(reassigned).toBeDefined();
     expect(reassigned?.new_value).toContain(`${tag} rep`);
 

@@ -387,8 +387,11 @@ begin
            and lower(btrim(ss.name)) = lower(btrim(v_row ->> 'sub_status'))
          limit 1;
         if v_sub is null then
+          -- Worded as the preview words it (validation/student-lead-import.ts),
+          -- so a row refused here after passing the browser check reports the
+          -- same reason rather than a second phrasing of it.
           v_reason := format(
-            'Sub Status "%s" is not on the list for status "%s".',
+            'Sub Status "%s" does not belong to status "%s".',
             btrim(v_row ->> 'sub_status'), btrim(v_row ->> 'status'));
           raise exception using errcode = 'check_violation';
         end if;
