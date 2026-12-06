@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   LEAD_FILTER_FIELDS,
+  LEAD_RANGE_FIELD,
+  LEAD_SCALAR_FILTER_KEYS,
   LEAD_SEARCH_FIELDS,
   describeLeadFilters,
   emptyLeadFilters,
@@ -11,7 +13,9 @@ import {
   leadFiltersActive,
   leadFiltersActiveCount,
   leadProgramOptions,
+  leadRangeActive,
   leadSourceOptions,
+  parseLeadRangeDate,
   readLeadFilters,
   type LeadFilterKey,
   type LeadFilters,
@@ -468,6 +472,233 @@ describe("filterLeads, composing", () => {
  * given — that is the Verification dropdown's job, and `does not match a
  * categorical column` below is what holds the line.
  */
+/* ------------------------------------------------------------------ */
+/* The registration-date range                                         */
+/* ------------------------------------------------------------------ */
+
+/**
+ * ⚠ THE ONE FILTER THAT IS AN ORDER COMPARISON RATHER THAN A MEMBERSHIP TEST,
+ * over the one column that deliberately has no categorical filter and no sort
+ * header. `LEAD_COLUMNS` refuses Registration Date a sort because the values
+ * are TEXT in whatever spelling Meritto's report author's locale produced, and
+ * sorting those as strings orders them by day of month. Filtering is a
+ * different question with a correct answer: parse day-first, compare as
+ * `YYYY-MM-DD`, and be explicit about what happens to a cell that will not
+ * parse.
+ *
+ * ⚠ AND THAT LAST PART IS WHERE THE QUIET FAILURE LIVES. A range that INCLUDED
+ * the rows it could not read would put leads on a sheet headed "1-30 November"
+ * that are not in November and may not be from this year — and the rep has no
+ * way to tell from the paper. A range that silently guessed MONTH-first would
+ * be worse: `03/04/2026` is a real date under both readings, five weeks apart,
+ * so a third of a month would move in or out of the list with nothing to show
+ * it had.
+ */
+describe("parseLeadRangeDate", () => {
+  it("reads a day-first date", () => {
+    expect(parseLeadRangeDate("28/11/2026")).toBe("2026-11-28");
+    // Single digits, as a spreadsheet routinely writes them.
+    expect(parseLeadRangeDate("3/4/2026")).toBe("2026-04-03");
+    // Surrounding whitespace is the sheet's, not a value.
+    expect(parseLeadRangeDate("  28/11/2026 ")).toBe("2026-11-28");
+  });
+
+  /* ⚠ DAY-FIRST, PINNED. This is the case that fails if anybody "helpfully"
+     teaches it to try month-first as a fallback: 03/04/2026 is the 3rd of
+     April, never the 4th of March. The second line is the proof it is not
+     guessing per value — 13 cannot be a month, so a parser that fell back
+     would have to treat the two differently. */
+  it("never reads a date month-first", () => {
+    expect(parseLeadRangeDate("03/04/2026")).toBe("2026-04-03");
+    expect(parseLeadRangeDate("13/04/2026")).toBe("2026-04-13");
+  });
+
+  it("is unparseable when the cell is blank or absent", () => {
+    for (const value of [null, "", "   "]) {
+      expect(parseLeadRangeDate(value)).toBeNull();
+    }
+  });
+
+  /* ⚠ NOTHING GOES NEAR `new Date(value)`. That constructor reads "03/04/2026"
+     as March 4th from the host's own ICU, calls "28/11/2026" Invalid Date, and
+     resolves a bare date against the runtime's zone — the nightly hydration
+     outage `dates.ts` documents. So every one of these is a null rather than a
+     date in some other order. */
+  it("is unparseable for any other spelling", () => {
+    for (const value of [
+      "2026-11-28",
+      "28-11-2026",
+      "28/11/26",
+      "Nov 28 2026",
+      "28/11/2026 10:30",
+      "//",
+    ]) {
+      expect(parseLeadRangeDate(value), value).toBeNull();
+    }
+  });
+
+  /* Calendar-validated, so a nonsense day is unparseable rather than rolling
+     forward into the next month — which is what `new Date()` would have done
+     with 31/02 and is a date nobody wrote down. */
+  it("is unparseable for a day that does not exist", () => {
+    expect(parseLeadRangeDate("31/02/2026")).toBeNull();
+    expect(parseLeadRangeDate("00/11/2026")).toBeNull();
+    expect(parseLeadRangeDate("28/13/2026")).toBeNull();
+    expect(parseLeadRangeDate("32/01/2026")).toBeNull();
+    // And a real leap day still parses.
+    expect(parseLeadRangeDate("29/02/2024")).toBe("2024-02-29");
+    expect(parseLeadRangeDate("29/02/2026")).toBeNull();
+  });
+});
+
+describe("filterLeads, the registration-date range", () => {
+  /** Three leads spread over two months, plus the two rows the rule is about. */
+  const set = [
+    lead({ id: "early", registrationDate: "01/11/2026" }),
+    lead({ id: "mid", registrationDate: "15/11/2026" }),
+    lead({ id: "late", registrationDate: "01/12/2026" }),
+    lead({ id: "blank", registrationDate: null }),
+    lead({ id: "junk", registrationDate: "sometime last year" }),
+  ];
+
+  /* ⚠ BOTH ENDS INCLUSIVE. A rep asking for the 1st to the 30th means the 1st
+     and the 30th, and a half-open range would drop a whole day off one end of
+     every query with nothing on screen to say which. */
+  it("keeps the rows inside an inclusive from..to and drops the rest", () => {
+    expect(
+      ids(filterLeads(set, filters({ from: "2026-11-01", to: "2026-11-30" }))),
+    ).toEqual(["early", "mid"]);
+    // The boundary itself, both ends, on one day.
+    expect(
+      ids(filterLeads(set, filters({ from: "2026-11-01", to: "2026-11-01" }))),
+    ).toEqual(["early"]);
+    expect(
+      ids(filterLeads(set, filters({ from: "2026-12-01", to: "2026-12-01" }))),
+    ).toEqual(["late"]);
+  });
+
+  it("takes one end on its own as an open-ended range", () => {
+    expect(ids(filterLeads(set, filters({ from: "2026-11-15" })))).toEqual([
+      "mid",
+      "late",
+    ]);
+    expect(ids(filterLeads(set, filters({ to: "2026-11-14" })))).toEqual(["early"]);
+  });
+
+  /*
+   * ⚠ THE RULE THIS BLOCK EXISTS FOR, AND IT MIRRORS `present()` EXACTLY: a
+   * blank or unparseable date is EXCLUDED while the range is active and
+   * INCLUDED when it is not. A row that cannot be shown to be inside the range
+   * must not be printed on a sheet headed with that range; a column nobody is
+   * asking about must not cost a rep rows.
+   */
+  it("excludes a blank or unparseable date while the range is active", () => {
+    const inside = ids(
+      filterLeads(set, filters({ from: "2020-01-01", to: "2030-01-01" })),
+    );
+    expect(inside).toEqual(["early", "mid", "late"]);
+    expect(inside).not.toContain("blank");
+    expect(inside).not.toContain("junk");
+    // One end alone is still "active", so the same exclusion applies.
+    expect(ids(filterLeads(set, filters({ from: "2020-01-01" })))).not.toContain(
+      "blank",
+    );
+    expect(ids(filterLeads(set, filters({ to: "2030-01-01" })))).not.toContain(
+      "junk",
+    );
+  });
+
+  it("includes every row when no range is set", () => {
+    expect(ids(filterLeads(set, filters()))).toEqual([
+      "early",
+      "mid",
+      "late",
+      "blank",
+      "junk",
+    ]);
+    // A blank string is "no bound", not a bound of the epoch.
+    expect(ids(filterLeads(set, filters({ from: "", to: "" })))).toHaveLength(5);
+  });
+
+  /*
+   * ⚠ AN UNUSABLE BOUND IS NO BOUND. These arrive from an address bar, and a
+   * bookmark is allowed to be stale — so a value that is not `YYYY-MM-DD` is
+   * discarded rather than filtering every row away or throwing. The third one
+   * is the trap: it is the format the COLUMN uses, which is exactly what
+   * somebody hand-editing the URL would try.
+   */
+  it("ignores a bound that is not a date", () => {
+    for (const bogus of ["last tuesday", "2026-13-01x", "01/11/2026", "2026-11"]) {
+      expect(ids(filterLeads(set, filters({ from: bogus }))), bogus).toHaveLength(5);
+    }
+  });
+
+  /* An inverted range honestly finds nothing rather than quietly swapping the
+     ends and showing a selection nobody asked for. */
+  it("finds nothing when the ends are the wrong way round", () => {
+    expect(
+      ids(filterLeads(set, filters({ from: "2026-12-01", to: "2026-11-01" }))),
+    ).toEqual([]);
+  });
+
+  /*
+   * ⚠ AND IT COMPOSES WITH THE CATEGORICAL FILTERS AS ITS OWN INDEPENDENT
+   * `return false`, which is the regression this whole file owns: a range that
+   * replaced the other filters rather than narrowing alongside them would make
+   * the PDF longer than the screen.
+   */
+  it("narrows alongside a categorical filter rather than replacing it", () => {
+    const mixed = [
+      lead({ id: "a", city: "Surat", registrationDate: "05/11/2026" }),
+      lead({ id: "b", city: "Rajkot", registrationDate: "05/11/2026" }),
+      lead({ id: "c", city: "Surat", registrationDate: "05/12/2026" }),
+    ];
+    expect(
+      ids(
+        filterLeads(
+          mixed,
+          filters({ city: ["Surat"], from: "2026-11-01", to: "2026-11-30" }),
+        ),
+      ),
+    ).toEqual(["a"]);
+  });
+
+  it("narrows alongside the search box too", () => {
+    const mixed = [
+      lead({ id: "a", name: "Asha Patel", registrationDate: "05/11/2026" }),
+      lead({ id: "b", name: "Asha Mehta", registrationDate: "05/12/2026" }),
+      lead({ id: "c", name: "Ravi Shah", registrationDate: "05/11/2026" }),
+    ];
+    expect(
+      ids(filterLeads(mixed, filters({ q: "asha", to: "2026-11-30" }))),
+    ).toEqual(["a"]);
+  });
+
+  /* The whole row still comes back untouched, the same guarantee the generic
+     over `LeadFilterRow` gives every other filter. */
+  it("returns the original rows", () => {
+    const [kept] = filterLeads(set, filters({ from: "2026-11-01" }));
+    expect(kept).toBe(set[0]);
+  });
+});
+
+describe("leadRangeActive", () => {
+  it("is true for either end and false for neither", () => {
+    expect(leadRangeActive(filters())).toBe(false);
+    expect(leadRangeActive(filters({ from: "2026-11-01" }))).toBe(true);
+    expect(leadRangeActive(filters({ to: "2026-11-30" }))).toBe(true);
+    expect(
+      leadRangeActive(filters({ from: "2026-11-01", to: "2026-11-30" })),
+    ).toBe(true);
+  });
+
+  /* A bound the filter would ignore must not light the Clear all button or the
+     count pill either — the three have to agree about what is narrowing. */
+  it("is false for a bound that is not a date", () => {
+    expect(leadRangeActive(filters({ from: "last tuesday" }))).toBe(false);
+  });
+});
+
 describe("filterLeads, the search box", () => {
   const set = [
     lead({ id: "a", name: "Asha Rao", applicationId: "APP-1001" }),
@@ -709,6 +940,51 @@ describe("leadFilterParams", () => {
     ]);
   });
 
+  /*
+   * ⚠ THE RANGE RIDES ON THE SAME ARRAY, OR THE PDF IGNORES IT. This is the
+   * only thing that carries a filter into the printout and the pager, and a
+   * range is the narrowing a reader can least afford it to drop: the rows on a
+   * sheet filtered to November look exactly like the rows on a sheet of the
+   * whole year.
+   */
+  it("carries each end of the range under its own key", () => {
+    expect(
+      leadFilterParams(filters({ from: "2026-11-01", to: "2026-11-30" })),
+    ).toEqual([
+      ["from", "2026-11-01"],
+      ["to", "2026-11-30"],
+    ]);
+    expect(leadFilterParams(filters({ from: "2026-11-01" }))).toEqual([
+      ["from", "2026-11-01"],
+    ]);
+    expect(leadFilterParams(filters({ to: "2026-11-30" }))).toEqual([
+      ["to", "2026-11-30"],
+    ]);
+  });
+
+  /* An unusable bound is not round-tripped: `?from=` or `?from=last+tuesday`
+     would come back out of `readLeadFilters()` as nothing anyway, so writing
+     it would only mean a URL that looks like it is filtering and is not. */
+  it("writes no parameter for a blank or unusable bound", () => {
+    expect(leadFilterParams(filters({ from: "", to: "" }))).toEqual([]);
+    expect(leadFilterParams(filters({ from: "last tuesday" }))).toEqual([]);
+  });
+
+  it("keeps the range alongside the search and the multi-selects", () => {
+    const chosen = filters({
+      q: "asha",
+      city: ["Surat", "Rajkot"],
+      from: "2026-11-01",
+      to: "2026-11-30",
+    });
+    const query = new URLSearchParams(leadFilterParams(chosen)).toString();
+    expect(query).toBe(
+      "q=asha&from=2026-11-01&to=2026-11-30&city=Surat&city=Rajkot",
+    );
+    // And back again, which is what the printout does with it.
+    expect(readLeadFilters(paramsToObject(query))).toEqual(chosen);
+  });
+
   it("is what the Download PDF link's query string is built from", () => {
     const query = new URLSearchParams(
       leadFilterParams(filters({ source: ["Google Ads"], program: ["B.Tech"] })),
@@ -760,6 +1036,30 @@ describe("readLeadFilters", () => {
     expect(readLeadFilters({ city: ["", "Surat", ""] }).city).toEqual(["Surat"]);
   });
 
+  /*
+   * ⚠ THE RANGE IS READ LIKE `q`: ONE STRING EACH, AN ARRAY IGNORED. One date
+   * control means one date, so `?from=a&from=b` is nonsense a hand-edited URL
+   * can produce and guessing which end was meant would be worse than opening
+   * with no bound.
+   */
+  it("reads each end of the range as one string", () => {
+    expect(readLeadFilters({ from: "2026-11-01", to: "2026-11-30" })).toEqual(
+      filters({ from: "2026-11-01", to: "2026-11-30" }),
+    );
+    expect(readLeadFilters({ from: ["2026-11-01", "2026-12-01"] }).from).toBe("");
+  });
+
+  /* ⚠ AND IT VALIDATES THE SHAPE RATHER THAN TRUSTING IT, the same tolerance
+     `readLeadSort()` extends to a stale bookmark. A bound that is not
+     `YYYY-MM-DD` is dropped, so the panel opens with an empty date box rather
+     than one showing nothing and a list filtered to nothing. */
+  it("drops a bound that is not a date", () => {
+    for (const bogus of ["", "   ", "last tuesday", "01/11/2026", "2026-11"]) {
+      expect(readLeadFilters({ from: bogus }).from, bogus).toBe("");
+      expect(readLeadFilters({ to: bogus }).to, bogus).toBe("");
+    }
+  });
+
   it("ignores a parameter that is not a filter", () => {
     const read = readLeadFilters({ page: "3", mobile: "9876543210" });
     expect(read).toEqual(emptyLeadFilters());
@@ -789,6 +1089,28 @@ describe("leadFiltersActive and leadFiltersActiveCount", () => {
     ).toBe(2);
   });
 
+  /* ⚠ THE RANGE IS ONE FILTER WHETHER ONE END IS SET OR BOTH. "One per
+     narrowing field" is what the pill on the Filters toggle means, and the same
+     narrowing must not read as 1 or 2 depending on whether the reader happened
+     to fill in the second box. */
+  it("counts the range as one, either end or both", () => {
+    expect(leadFiltersActiveCount(filters({ from: "2026-11-01" }))).toBe(1);
+    expect(leadFiltersActiveCount(filters({ to: "2026-11-30" }))).toBe(1);
+    expect(
+      leadFiltersActiveCount(filters({ from: "2026-11-01", to: "2026-11-30" })),
+    ).toBe(1);
+    expect(
+      leadFiltersActiveCount(
+        filters({ from: "2026-11-01", city: ["Surat"], q: "asha" }),
+      ),
+    ).toBe(3);
+  });
+
+  it("ignores a bound the filter itself would ignore", () => {
+    expect(leadFiltersActiveCount(filters({ from: "last tuesday" }))).toBe(0);
+    expect(leadFiltersActive(filters({ to: "" }))).toBe(false);
+  });
+
   it("counts the search as one", () => {
     expect(leadFiltersActiveCount(filters({ q: "asha" }))).toBe(1);
     expect(leadFiltersActiveCount(filters({ q: "asha", city: ["Surat"] }))).toBe(2);
@@ -805,6 +1127,8 @@ describe("leadFiltersActive and leadFiltersActiveCount", () => {
       filters({ q: "asha" }),
       filters({ city: ["Surat"] }),
       filters({ q: "asha", examGiven: ["Yes"] }),
+      filters({ from: "2026-11-01" }),
+      filters({ to: "2026-11-30", city: ["Surat"] }),
     ]) {
       expect(leadFiltersActive(state)).toBe(leadFiltersActiveCount(state) > 0);
     }
@@ -828,9 +1152,52 @@ describe("describeLeadFilters", () => {
     ]);
   });
 
+  /*
+   * ⚠ THE RANGE IS NAMED ON THE SHEET, AND IT IS THE CLAUSE THE PRINTOUT MOST
+   * NEEDS. Every other narrowing is legible in the rows themselves — a reader
+   * holding eleven leads can see they are all from one city — and a date range
+   * is not: nothing on the paper distinguishes "November only" from "all of it"
+   * except this line.
+   *
+   * ⚠ THE BOUNDS ARE PRINTED AS `YYYY-MM-DD`, WHICH IS NOT THE SPELLING THE
+   * COLUMN UNDERNEATH USES, and both halves of that are deliberate. It is what
+   * the URL carries, so the sheet and the link that made it agree; and it is
+   * unambiguous, where the column is whatever Meritto's report author's locale
+   * produced — re-spelling "2026-04-03" as "03/04/2026" onto paper would put
+   * exactly the reading that cannot be assumed in front of the reader.
+   */
+  it("names the range, with each end spelled out", () => {
+    expect(
+      describeLeadFilters(filters({ from: "2026-11-01", to: "2026-11-30" })),
+    ).toEqual(["registration date “2026-11-01 to 2026-11-30”"]);
+    expect(describeLeadFilters(filters({ from: "2026-11-01" }))).toEqual([
+      "registration date “from 2026-11-01”",
+    ]);
+    expect(describeLeadFilters(filters({ to: "2026-11-30" }))).toEqual([
+      "registration date “to 2026-11-30”",
+    ]);
+  });
+
+  /* Between the columns and the search: it is about a column, so it reads with
+     them, and the search stays the last qualification. */
+  it("puts the range after the columns and before the search", () => {
+    expect(
+      describeLeadFilters(
+        filters({ city: ["Surat"], from: "2026-11-01", q: "asha" }),
+      ),
+    ).toEqual([
+      "city “Surat”",
+      "registration date “from 2026-11-01”",
+      "search “asha”",
+    ]);
+  });
+
   it("says nothing when nothing is narrowing", () => {
     expect(describeLeadFilters(filters())).toEqual([]);
     expect(describeLeadFilters(filters({ q: "  " }))).toEqual([]);
+    // A bound the filter ignores must not be printed as one that narrowed the
+    // sheet — the header would then describe a selection nobody made.
+    expect(describeLeadFilters(filters({ from: "last tuesday" }))).toEqual([]);
   });
 
   /* The clause reads mid-sentence, after "filtered by", so the heading is
@@ -874,11 +1241,56 @@ describe("the filter table is the only list", () => {
     expect(new Set(labels).size).toBe(labels.length);
   });
 
-  /* `LeadFilters`' own properties ARE the table's keys plus `q`. A filter typed
-     into the interface by hand and left out of the table would compile and be
-     invisible to every consumer below. */
-  it("is exactly what LeadFilters carries, plus the search", () => {
-    expect(Object.keys(emptyLeadFilters()).sort()).toEqual(["q", ...keys].sort());
+  /*
+   * `LeadFilters`' own properties ARE the table's keys plus the scalars. A
+   * filter typed into the interface by hand and left out of BOTH lists would
+   * compile and be invisible to every consumer below.
+   *
+   * ⚠ THE SCALARS COME FROM `LEAD_SCALAR_FILTER_KEYS` RATHER THAN BEING TYPED
+   * OUT HERE, which is what keeps this a derivation rather than a second place
+   * to remember a filter. It used to read `["q", ...keys]`, with `q` written
+   * out — fine while `q` was the only non-categorical filter, and exactly what
+   * would have had to be edited by hand when the registration-date range added
+   * `from` and `to`. A fourth scalar is now one entry in that list and is
+   * checked here, in the PDF guard below, and in `readLeadFilters()`, by
+   * construction.
+   */
+  it("is exactly what LeadFilters carries: the table's keys plus the scalars", () => {
+    expect(Object.keys(emptyLeadFilters()).sort()).toEqual(
+      [...LEAD_SCALAR_FILTER_KEYS, ...keys].sort(),
+    );
+  });
+
+  /* And the scalars are these three, named — a count would pass when one was
+     swapped for another. `q` is the search box; `from` and `to` are the two ends
+     of the registration-date range. */
+  it("has these three scalar filters and no more", () => {
+    expect([...LEAD_SCALAR_FILTER_KEYS]).toEqual(["q", "from", "to"]);
+  });
+
+  /*
+   * ⚠ THE RANGE REACHES THE PDF TOO, asserted the same way the categorical
+   * fields are two cases down. It is the clause most likely to be missed,
+   * because a range is the one narrowing invisible in the rows themselves: a
+   * sheet filtered to November looks exactly like a sheet of every month.
+   */
+  it("emits a parameter for each end of the range", () => {
+    expect(
+      leadFilterParams(filters({ from: "2026-11-01", to: "2026-11-30" })),
+    ).toEqual([
+      ["from", "2026-11-01"],
+      ["to", "2026-11-30"],
+    ]);
+  });
+
+  /* The range reads from the one field, and that field is deliberately NOT a
+     row in the categorical table — see `LeadScalarFilters`. */
+  it("ranges over registrationDate, which has no categorical filter", () => {
+    expect(LEAD_RANGE_FIELD).toBe("registrationDate");
+    expect(keys).not.toContain("registrationDate");
+    expect(LEAD_FILTER_FIELDS.map((def) => def.field)).not.toContain(
+      LEAD_RANGE_FIELD,
+    );
   });
 
   /*

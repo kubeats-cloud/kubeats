@@ -9,6 +9,11 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { FormNotice } from "@/components/form-notice";
+import {
+  OptionSearchControls,
+  identityText,
+  useOptionSearch,
+} from "@/components/leads/option-search-controls";
 import { replaceLeads } from "@/lib/lead-actions";
 import type { AdminState } from "@/lib/admin-form-state";
 import { parseLeadSheet, type LeadRow } from "@/lib/validation/lead";
@@ -45,6 +50,9 @@ import { readSheetGrid, XlsxReadError } from "@/lib/xlsx-read";
  * about to mask BEFORE anything is irreversible.
  */
 
+/** Stable empty list, so the search hook's memo survives a render with no file. */
+const EMPTY_SOURCES: readonly string[] = [];
+
 type Parsed = {
   rows: LeadRow[];
   sources: string[];
@@ -75,12 +83,31 @@ export function LeadsUploadForm({
 
   const known = new Set(knownSources);
 
+  /*
+   * ⚠ READ BEFORE THE HOOK BELOW, AND THEREFORE BEFORE THE `ready` GUARD. The
+   * mask list only renders once a file has parsed, but `useOptionSearch()` is a
+   * hook and cannot be called conditionally — so the parsed sources are pulled
+   * out here and the empty case passes an empty list. `EMPTY_SOURCES` is a
+   * module constant rather than a fresh `[]` so the hook's memo is not
+   * invalidated on every render while no file is loaded.
+   *
+   * The array inside a `ready` stage is the one `setStage()` stored, so its
+   * identity is stable for as long as that file is loaded — which is what makes
+   * the filter below recompute on a keystroke and on nothing else.
+   */
+  const sources = stage.status === "ready" ? stage.parsed.sources : EMPTY_SOURCES;
+  const search = useOptionSearch(sources, identityText);
+
   async function handleFile(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
 
     setResult(null);
     setStage({ status: "reading" });
+    // A new file is a new source list, so last file's search term must not
+    // narrow it — and a term that matches nothing in the new list would look
+    // like an upload that found no sources.
+    search.reset();
 
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -137,8 +164,46 @@ export function LeadsUploadForm({
   function startAgain() {
     setStage({ status: "idle" });
     setResult(null);
+    search.reset();
     if (fileInput.current) fileInput.current.value = "";
   }
+
+  /*
+   * ⚠ MASK ALL MEANS "THE SOURCES ON SCREEN", AND IT ADDS RATHER THAN REPLACES —
+   * the same rule, for the same reason, as the rep picker's Select all. With no
+   * search typed `search.visible` is every source, so the plain reading holds;
+   * with "goog" typed it is the Google rows, which is the only honest meaning of
+   * "all" when the reader can see two of twenty-three.
+   */
+  const maskAllVisible = () =>
+    setMasked((current) => new Set([...current, ...search.visible]));
+
+  /*
+   * ⚠ AND UNMASK ALL CLEARS THE LOT, HIDDEN TICKS INCLUDED. The asymmetry is
+   * deliberate and it is the safe direction on this screen: the dangerous
+   * mistake here is a source left masked by accident (a rep cannot see a phone
+   * number and nobody knows why), not one left unmasked, and "Deselect all"
+   * sparing ticks the reader cannot see would be exactly that mistake. The line
+   * under the list says so when a search is hiding any of them.
+   */
+  const unmaskAll = () => setMasked(new Set());
+
+  const everyVisibleMasked =
+    search.visible.length > 0 &&
+    search.visible.every((source) => masked.has(source));
+
+  /**
+   * Ticked, but filtered out of view — what the warning under the list counts.
+   *
+   * Read off `masked` rather than off `sources`, so it is the number of TICKS
+   * the reader cannot see. `masked` only ever holds sources from the current
+   * file — `handleFile()` prunes it to the parsed list — so there is no stale
+   * tick from a previous upload to inflate it.
+   */
+  const visibleSources = new Set(search.visible);
+  const hiddenMaskedCount = [...masked].filter(
+    (source) => !visibleSources.has(source),
+  ).length;
 
   const ready = stage.status === "ready";
   const newSources = ready
@@ -202,8 +267,38 @@ export function LeadsUploadForm({
                 A ticked source&rsquo;s leads reach its reps with the phone and
                 email withheld. The rest of the row is unchanged.
               </p>
-              <ul className="border-border divide-border divide-y rounded-md border">
-                {stage.parsed.sources.map((source) => (
+              {/*
+                ⚠ THE SEARCH AND THE TWO BUTTONS ARE SHARED WITH THE REP PICKER
+                (`option-search-controls.tsx`), AND THIS LIST STAYS INLINE. A
+                popover would be the wrong shape here for the reason the two
+                steps are separate at all: this is the last screen before an
+                irreversible Replace, so what the admin is about to hide has to
+                be readable WITHOUT opening anything. The shared piece is the
+                header strip and the "which options am I looking at" question —
+                not the shell around it.
+
+                Below eight sources none of the three controls render, which is
+                the same threshold `filter-multi-select.tsx` uses and is imported
+                from the same constant.
+              */}
+              {search.searchable && (
+                <OptionSearchControls
+                  label="sources"
+                  listId="leads-mask-list"
+                  query={search.query}
+                  setQuery={search.setQuery}
+                  onSelectAll={maskAllVisible}
+                  onDeselectAll={unmaskAll}
+                  selectAllDisabled={everyVisibleMasked}
+                  deselectAllDisabled={masked.size === 0}
+                  disabled={saving}
+                />
+              )}
+              <ul
+                id="leads-mask-list"
+                className="border-border divide-border divide-y rounded-md border"
+              >
+                {search.visible.map((source) => (
                   <li key={source}>
                     <label className="hover:bg-accent flex min-h-11 cursor-pointer items-center gap-3 px-3 text-sm">
                       <Checkbox
@@ -219,13 +314,40 @@ export function LeadsUploadForm({
                         }}
                       />
                       <span className="min-w-0 flex-1 truncate">{source}</span>
+                      {/*
+                        ⚠ THE "New" BADGE SURVIVES THE SEARCH UNCHANGED. It is
+                        read from `known`, which is the CATALOGUE the server sent
+                        — not from anything the search touches — so a filtered
+                        row is still marked new. A badge computed from the
+                        visible list would have quietly stopped appearing the
+                        moment somebody typed.
+                      */}
                       {!known.has(source) && (
                         <Badge variant="warning">New</Badge>
                       )}
                     </label>
                   </li>
                 ))}
+                {search.visible.length === 0 && (
+                  <li className="text-muted-foreground px-3 py-6 text-center text-sm">
+                    No source matches that.
+                  </li>
+                )}
               </ul>
+              {/*
+                ⚠ WHAT IS TICKED OUT OF SIGHT IS SAID OUT LOUD, because this
+                list is one button away from an irreversible write and the ticks
+                are what decide whether four hundred phone numbers reach a rep.
+                A search that hides a masked source would otherwise make the
+                Replace button's own count the only honest thing on screen.
+              */}
+              {search.searching && hiddenMaskedCount > 0 && (
+                <p role="status" className="text-muted-foreground text-xs">
+                  {hiddenMaskedCount}{" "}
+                  {hiddenMaskedCount === 1 ? "ticked source is" : "ticked sources are"}{" "}
+                  hidden by the search and will still be masked.
+                </p>
+              )}
             </div>
 
             {/*

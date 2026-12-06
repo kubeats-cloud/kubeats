@@ -15,6 +15,7 @@ import {
   type LeadFilterKey,
   type LeadFilterOptions,
   type LeadFilters,
+  type LeadScalarFilterKey,
   type LeadSort,
 } from "@/lib/validation/lead-filters";
 
@@ -40,6 +41,14 @@ import {
  * `validation/lead-filters.ts` holds, so a thirteenth filter is one row there
  * and appears here with its heading, its parameter and its options already
  * wired.
+ *
+ * ⚠ TWO CONTROLS ARE WRITTEN OUT BY HAND, AND BOTH ARE SCALARS RATHER THAN
+ * CATEGORICAL FILTERS: the free-text search, and the registration-date range
+ * added below it. Neither is a list of values a rep ticks, so neither is a row
+ * in that table and neither can be derived from it — see `LeadScalarFilters`
+ * for why a range in the field table would be handed an option list it cannot
+ * fill. They are the three keys of `LEAD_SCALAR_FILTER_KEYS` and there is no
+ * fourth place for a filter to live.
  *
  * ⚠ ONLY THE FIELDS THAT HAVE DATA GET A CONTROL, which is this pass's dynamic
  * half and replaces a worse answer. The old Program picker was rendered
@@ -147,6 +156,29 @@ export function LeadsFilters({
     push({ ...filters, [key]: values });
 
   const setQuery = (q: string) => push({ ...filters, q });
+
+  /*
+   * ⚠ ONE SETTER FOR THE TWO DATE BOXES, AND IT REWRITES ONLY ITS OWN END.
+   * `{ ...filters, [key]: value }` is the whole-filter-state equivalent of the
+   * review page's `URLSearchParams.set(key, …)` — every other filter, the
+   * search and the sort are carried through untouched, and `push()` below turns
+   * the result back into a URL with the SHARED builder.
+   *
+   * ⚠ THAT IS WHY `RangeControls` IS NOT USED HERE, however exactly it matches
+   * the shape of these two inputs. Its `extraParams` is a
+   * `Record<string, string>`, which cannot express `?city=Surat&city=Rajkot` —
+   * the second value of a repeated key overwrites the first — so wiring these
+   * dates through it would have silently collapsed every multi-select on this
+   * panel to its last value the moment a reader picked a date. The repeated
+   * keys survive here because `leadViewParams()` returns ENTRIES; see
+   * `push()`'s own note.
+   *
+   * CLEARING A BOX IS ALLOWED AND MEANS "no bound": an empty `type="date"`
+   * reads as "", `leadFilterParams()` then writes no parameter, and the range
+   * stops narrowing rather than becoming a bound of the epoch.
+   */
+  const setBound = (key: Extract<LeadScalarFilterKey, "from" | "to">, value: string) =>
+    push({ ...filters, [key]: value });
 
   /** Every field that has something to offer, in the table's own order. */
   const live = LEAD_FILTER_FIELDS.filter((def) => options[def.key].length > 0);
@@ -257,6 +289,70 @@ export function LeadsFilters({
           </form>
         </div>
 
+        {/*
+          ⚠ THE REGISTRATION-DATE RANGE, AND IT IS OUTSIDE THE `live` GRID ON
+          PURPOSE. Every control in that grid is rendered only when the column
+          has values to offer, because a multi-select with an empty option list
+          can answer no question. A RANGE has no option list — it is two date
+          boxes — so there is nothing for it to be empty of, and hiding it when
+          this rep's snapshot happens to carry no registration dates would mean
+          the control appearing and disappearing between uploads for no reason a
+          reader could see. It filters nothing when both boxes are blank, which
+          is the honest version of the same thing.
+
+          ⚠ A PLAIN `type="date"` PAIR, WHICH IS THE REVIEW PAGE'S PATTERN
+          (`visit-review.tsx`) RATHER THAN THIS SCREEN'S OWN `FilterMultiSelect`.
+          Two bounds are not a list of values to tick, so none of that control's
+          machinery — the option list, the search field, the count pill — has
+          anything to do here.
+
+          ⚠ AND IT IS THE ONE FILTER ON THIS PANEL WHOSE COLUMN DOES NOT SORT.
+          `LEAD_COLUMNS` refuses Registration Date a sort header because the
+          values are text in somebody else's locale's spelling and sorting them
+          as strings orders them by day of month. Filtering is a different
+          question and has a correct answer: `parseLeadRangeDate()` reads them
+          day-first, with no month/day guessing, and a cell it cannot read is
+          excluded while the range is active. See its note.
+        */}
+        <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="space-y-2">
+            <Label htmlFor="leads-from">Registered from</Label>
+            <Input
+              id="leads-from"
+              type="date"
+              className="h-11"
+              /*
+               * Controlled from the URL, unlike the search box above — and for
+               * the opposite reason. That one is uncontrolled because typing
+               * into it must NOT navigate per character; a date picker fires
+               * one change when a day is chosen, so there is no cascade to
+               * avoid and no `useEffect` chasing the URL.
+               */
+              value={filters.from}
+              max={filters.to || undefined}
+              onChange={(event) => setBound("from", event.target.value)}
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="leads-to">Registered to</Label>
+            <Input
+              id="leads-to"
+              type="date"
+              className="h-11"
+              value={filters.to}
+              /*
+               * `min` / `max` pin the two boxes to each other so the picker
+               * cannot offer a From after its To. It is a CONVENIENCE, not the
+               * rule: a hand-edited URL can still invert them, and
+               * `filterLeads()` then honestly returns nothing rather than
+               * quietly swapping the ends and showing a range nobody asked for.
+               */
+              min={filters.from || undefined}
+              onChange={(event) => setBound("to", event.target.value)}
+            />
+          </div>
+        </div>
+
         {live.length > 0 && (
           /*
             A responsive grid rather than `flex-wrap`, so twelve controls line
@@ -294,11 +390,16 @@ export function LeadsFilters({
           error and not an edge case worth hiding. It happens to a rep whose
           whole snapshot carries only names and contact details, and saying so
           is better than a search box floating alone with no explanation.
+
+          It names the two controls that ARE still here, the search and the date
+          range, rather than claiming there is nothing to filter by at all —
+          which it used to, truthfully, before the range existed.
         */}
         {live.length === 0 && (
           <p className="text-muted-foreground mt-3 text-sm">
-            Your leads carry no source, program or status values yet, so there is
-            nothing to filter by. Search by name or application ID above.
+            Your leads carry no source, program or status values yet, so there
+            are no lists to pick from. Search by name or application ID, or
+            narrow by registration date, above.
           </p>
         )}
       </div>

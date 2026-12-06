@@ -28,6 +28,17 @@
  * `leads-filter.test.ts` asserts that derivation directly, so the guard is
  * checked rather than merely described.
  *
+ * ⚠ WITH EXACTLY THREE EXCEPTIONS, AND THEY ARE NAMED IN ONE PLACE TOO. `q`,
+ * `from` and `to` are NOT rows in that table and cannot be: a free-text box and
+ * a date range are not a `string[]` of values a rep ticked from a list, so every
+ * consumer of the table — Set membership, `distinctSorted()` option lists, one
+ * multi-select per row — is the wrong machinery for them. They live in
+ * `LeadScalarFilters` below, which is the second list and the last one, and
+ * `LEAD_SCALAR_FILTER_KEYS` is what the test's derivation guard checks the
+ * model's keys against. So the rule is not "one list" but "two lists and no
+ * third place": a filter is categorical and is a row, or it is scalar and is a
+ * key, and either way the keys of `LeadFilters` prove which.
+ *
  * ⚠ THERE IS NO MOBILE OR EMAIL FILTER, AND THE REASON IS MASKING. `my_leads()`
  * (migration 0081 §3) returns both as NULL for a masked row, so for those rows
  * the values are not withheld from the screen — they are absent from the
@@ -127,8 +138,15 @@ export const LEAD_SEARCH_FIELDS = ["name", "applicationId"] as const;
 export type LeadSearchField = (typeof LEAD_SEARCH_FIELDS)[number];
 
 /**
- * The shape a row must have to be filtered — every field the twelve read plus
- * the two the search reads, and nothing else.
+ * The shape a row must have to be filtered — every field the twelve read, the
+ * two the search reads, the one the date range reads, and nothing else.
+ *
+ * ⚠ `registrationDate` IS IN HERE AND NOT IN `LEAD_FILTER_FIELDS`, which is the
+ * range's one structural footprint. It is a field the filter READS without
+ * being a field the panel offers a list of values for — see
+ * `LeadScalarFilters` for why a range cannot be a row in that table — so it
+ * has to be named in the row contract or a caller could hand `filterLeads()`
+ * rows with no date in them and have the range silently drop every one.
  *
  * ⚠ A STRUCTURAL CONTRACT RATHER THAN AN IMPORT OF `MyLead`, so this module
  * stays free of any dependency on the server-only one. `MyLead` satisfies it,
@@ -140,7 +158,7 @@ export type LeadSearchField = (typeof LEAD_SEARCH_FIELDS)[number];
  * table of em dashes for data that was there.
  */
 export type LeadFilterRow = {
-  readonly [K in LeadFilterField | LeadSearchField]: string | null;
+  readonly [K in LeadFilterField | LeadSearchField | LeadRangeField]: string | null;
 };
 
 /**
@@ -157,13 +175,136 @@ export type LeadFilterRow = {
  * for the same reason — no row's value can be blank-and-selected, because
  * `distinctSorted()` cannot offer a blank to select.
  */
-export type LeadFilters = { q: string } & { [K in LeadFilterKey]: string[] };
+export type LeadFilters = LeadScalarFilters & { [K in LeadFilterKey]: string[] };
+
+/**
+ * The three filters that are NOT categorical, and therefore NOT rows in
+ * `LEAD_FILTER_FIELDS`.
+ *
+ * ⚠ `from` AND `to` ARE HANDLED LIKE `q`, NOT LIKE A FIELD, AND THAT IS THE
+ * WHOLE DESIGN DECISION IN THIS BLOCK. A row in the field table means "a
+ * `string[]` of values a rep ticked from a list of what their own rows contain",
+ * and every consumer of that table — `filterLeads()`'s Set membership,
+ * `leadFilterOptions()`'s `distinctSorted()`, the panel's one multi-select per
+ * row — is written against exactly that shape. A RANGE is none of it: there are
+ * two values rather than a list, neither is a value any row holds, there is no
+ * option list to offer (the distinct values of a date column are nearly one per
+ * row, which is why Registration Date never got a categorical filter), and the
+ * test is an ORDER comparison rather than equality. Adding it as a thirteenth
+ * row would have given it an option list it cannot fill and a Set test it
+ * cannot pass, and `leadFilterOptions()` would have started offering four
+ * hundred dates.
+ *
+ * So the range joins `q` on the scalar side: one explicit line in each of
+ * `emptyLeadFilters()`, `filterLeads()`, `leadFilterParams()`,
+ * `readLeadFilters()` and `describeLeadFilters()`, and the keys of this type are
+ * what `leads-filter.test.ts`'s derivation guard checks the model against — so
+ * a FOURTH scalar cannot be added here and forgotten in the PDF either.
+ */
+export type LeadScalarFilters = {
+  /** The free-text box. */
+  q: string;
+  /** Inclusive lower bound on `registrationDate`, as `YYYY-MM-DD`. */
+  from: string;
+  /** Inclusive upper bound on `registrationDate`, as `YYYY-MM-DD`. */
+  to: string;
+};
+
+/** The scalar keys, so every consumer below iterates one list rather than three. */
+export const LEAD_SCALAR_FILTER_KEYS = ["q", "from", "to"] as const;
+
+export type LeadScalarFilterKey = (typeof LEAD_SCALAR_FILTER_KEYS)[number];
 
 /** Nothing selected, nothing typed: the state `/leads` opens in. */
 export function emptyLeadFilters(): LeadFilters {
-  const filters = { q: "" } as LeadFilters;
+  const filters = { q: "", from: "", to: "" } as LeadFilters;
   for (const def of LEAD_FILTER_FIELDS) filters[def.key] = [];
   return filters;
+}
+
+/* ------------------------------------------------------------------ */
+/* The registration-date range                                         */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The field the range filters on. One name, so the filter and the clause the
+ * printout writes cannot end up describing different columns.
+ */
+export const LEAD_RANGE_FIELD = "registrationDate" as const;
+
+/** The `MyLead` property the range reads. One field, so no list. */
+export type LeadRangeField = typeof LEAD_RANGE_FIELD;
+
+/** `<input type="date">`'s own format, which is also what the URL carries. */
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * ⚠ DAY/MONTH/YEAR, PINNED, WITH NO MONTH/DAY GUESSING.
+ *
+ * Migration 0081 stores `registration_date` as TEXT because Meritto writes
+ * whatever the report author's locale produced, and `LEAD_COLUMNS` records why
+ * the column therefore does not SORT. A range has to parse it anyway, so the
+ * one thing that must not happen is a guess: `03/04/2026` is a real date under
+ * both readings, five weeks apart, and a parser that tried both would silently
+ * include or exclude a third of a month depending on which it preferred. The
+ * client's exports are Indian and are day-first, so day-first is what is
+ * written down here — and anything that does not match is treated as
+ * UNPARSEABLE rather than as a date in some other order.
+ *
+ * ⚠ NO `new Date(value)` ANYWHERE NEAR IT. That constructor reads
+ * `"03/04/2026"` as March 4th (US order, from the host's own ICU), parses
+ * `"28/11/2026"` as Invalid Date, and resolves a bare date string against the
+ * runtime's timezone — which is the nightly hydration outage `dates.ts`'s header
+ * documents at length. The regex and the arithmetic below touch neither the
+ * locale nor the zone.
+ */
+const DMY_DATE = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/;
+
+const pad = (value: number) => String(value).padStart(2, "0");
+
+/**
+ * One `registrationDate` cell as `YYYY-MM-DD`, or null if it is blank or is not
+ * a day-first date.
+ *
+ * ⚠ CALENDAR-VALIDATED, so `31/02/2026` is unparseable rather than rolling
+ * forward to March 3rd. `Date.UTC` is used for the arithmetic ONLY — in UTC, so
+ * no host zone can shift the day — and the result is checked field by field,
+ * which is what catches the roll-over. Nothing here formats a date for a
+ * screen, which is `dates.ts`'s job and is why this does not call into it:
+ * `lead-filters.ts` is the pure module both the server pages and the client
+ * panel import, and it imports nothing from the app.
+ */
+export function parseLeadRangeDate(value: string | null): string | null {
+  const match = DMY_DATE.exec((value ?? "").trim());
+  if (!match) return null;
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  const year = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const at = new Date(Date.UTC(year, month - 1, day));
+  if (
+    at.getUTCFullYear() !== year ||
+    at.getUTCMonth() !== month - 1 ||
+    at.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return `${year}-${pad(month)}-${pad(day)}`;
+}
+
+/**
+ * One end of the range as the URL gave it, or "" if it is not a usable bound.
+ *
+ * A hand-edited `?from=last+tuesday` is discarded rather than carried into the
+ * panel as a date control showing nothing, and rather than silently filtering
+ * every row out. Same tolerance `readLeadSort()` extends to a stale bookmark.
+ */
+const readBound = (value: string | null | undefined): string =>
+  typeof value === "string" && ISO_DATE.test(value.trim()) ? value.trim() : "";
+
+/** Whether the range is narrowing anything at all. */
+export function leadRangeActive(filters: LeadFilters): boolean {
+  return readBound(filters.from) !== "" || readBound(filters.to) !== "";
 }
 
 /**
@@ -230,6 +371,16 @@ export function filterLeads<T extends LeadFilterRow>(
   const needle = filters.q.trim().toLowerCase();
 
   /*
+   * ⚠ THE RANGE IS RESOLVED ONCE, AND AN UNUSABLE BOUND IS NO BOUND. Both ends
+   * are compared as `YYYY-MM-DD` STRINGS, which is a correct chronological
+   * order for that format and needs no Date objects in the row loop — four
+   * hundred rows would otherwise construct four hundred Dates per keystroke.
+   */
+  const from = readBound(filters.from);
+  const to = readBound(filters.to);
+  const ranged = from !== "" || to !== "";
+
+  /*
    * Only the filters that are actually narrowing, resolved once rather than per
    * row. Twelve `Set`s over ~480 rows is nothing either way; what this really
    * buys is that the row loop below cannot accidentally treat an empty
@@ -244,6 +395,27 @@ export function filterLeads<T extends LeadFilterRow>(
     for (const [field, chosen] of active) {
       const value = lead[field as keyof T] as string | null;
       if (!present(value) || !chosen.has(value)) return false;
+    }
+    /*
+     * ⚠ A BLANK OR UNPARSEABLE DATE IS EXCLUDED WHILE THE RANGE IS ACTIVE AND
+     * INCLUDED WHEN IT IS NOT, which is exactly `present()`'s rule for a
+     * categorical filter one line up — and it is the only defensible answer. A
+     * row whose registration date is missing, or is in a format this parser
+     * will not guess at, cannot be shown to be inside "1–30 November"; keeping
+     * it would make the count a lie and would put rows on a printed sheet that
+     * is headed with the range they are not in. With no range set the column is
+     * not being asked about at all, so nothing is dropped.
+     *
+     * The DATE is what is bounded, not a timestamp: both ends are inclusive, so
+     * `from=to=2026-11-28` keeps the leads registered that day.
+     */
+    if (ranged) {
+      const on = parseLeadRangeDate(
+        lead[LEAD_RANGE_FIELD as keyof T] as string | null,
+      );
+      if (on === null) return false;
+      if (from !== "" && on < from) return false;
+      if (to !== "" && on > to) return false;
     }
     if (needle) {
       const hit = LEAD_SEARCH_FIELDS.some((field) => {
@@ -283,6 +455,18 @@ export function leadFilterParams(filters: LeadFilters): [string, string][] {
   const params: [string, string][] = [];
   const q = filters.q.trim();
   if (q) params.push(["q", q]);
+  /*
+   * ⚠ THE RANGE RIDES HERE OR IT RIDES NOWHERE. This is the only thing that
+   * carries a filter into the printout, the pager and the Download PDF link —
+   * so a range that narrowed the screen and was left out of this would print a
+   * sheet headed "1-30 November" with the whole year in it. Each end is written
+   * only when it is a usable bound, so `?from=` never appears and a hand-typed
+   * nonsense value is not round-tripped.
+   */
+  const from = readBound(filters.from);
+  const to = readBound(filters.to);
+  if (from) params.push(["from", from]);
+  if (to) params.push(["to", to]);
   for (const def of LEAD_FILTER_FIELDS) {
     for (const value of filters[def.key]) {
       // A blank would be a parameter that matches nothing (see `present()`),
@@ -322,6 +506,16 @@ export function readLeadFilters(
   const filters = emptyLeadFilters();
   const raw = searchParams.q;
   filters.q = typeof raw === "string" ? raw.trim() : "";
+  /*
+   * ⚠ READ LIKE `q`, NOT LIKE A FIELD: one string each, and an ARRAY IS
+   * IGNORED. `?from=a&from=b` is nonsense a hand-edited URL can produce, and
+   * one date control means one date — guessing which of the two was meant would
+   * be worse than opening with no bound. `readBound()` also discards anything
+   * that is not `YYYY-MM-DD`, so a stale bookmark loses the range rather than
+   * filtering every row away.
+   */
+  filters.from = readBound(typeof searchParams.from === "string" ? searchParams.from : "");
+  filters.to = readBound(typeof searchParams.to === "string" ? searchParams.to : "");
   for (const def of LEAD_FILTER_FIELDS) {
     const value = searchParams[def.key];
     const list = typeof value === "string" ? [value] : Array.isArray(value) ? value : [];
@@ -333,12 +527,21 @@ export function readLeadFilters(
 /** Whether anything is narrowing the list — what the Clear all button needs. */
 export function leadFiltersActive(filters: LeadFilters): boolean {
   if (filters.q.trim() !== "") return true;
+  if (leadRangeActive(filters)) return true;
   return LEAD_FILTER_FIELDS.some((def) => filters[def.key].length > 0);
 }
 
 /** How many filters are narrowing the list, for the panel's own summary. */
 export function leadFiltersActiveCount(filters: LeadFilters): number {
   let count = filters.q.trim() === "" ? 0 : 1;
+  /*
+   * ⚠ THE RANGE COUNTS AS ONE, WHETHER ONE END IS SET OR BOTH. "One per
+   * narrowing field" is what the badge on the Filters toggle means, and a range
+   * is one question about one column — counting From and To separately would
+   * make the same narrowing read as 1 or 2 depending on whether the reader
+   * happened to fill in both boxes.
+   */
+  if (leadRangeActive(filters)) count += 1;
   for (const def of LEAD_FILTER_FIELDS) {
     if (filters[def.key].length > 0) count += 1;
   }
@@ -373,6 +576,30 @@ export function describeLeadFilters(filters: LeadFilters): string[] {
       clauses.push(`${def.label.toLowerCase()} “${values.join(", ")}”`);
     }
   }
+  /*
+   * ⚠ THE RANGE IS NAMED ON THE SHEET, AND IT IS THE CLAUSE THE PRINTOUT MOST
+   * NEEDS. A date range is the one narrowing that is invisible in the rows
+   * themselves: a reader holding a sheet of eleven leads can see they are all
+   * from one city, and cannot possibly see that November was asked for and
+   * December was not.
+   *
+   * ⚠ THE BOUNDS ARE PRINTED AS `YYYY-MM-DD`, WHICH IS NOT WHAT THE COLUMN
+   * UNDERNEATH SHOWS, AND THAT IS DELIBERATE TWICE OVER. First, it is what the
+   * URL carries, so the sheet's header and the link that produced it say the
+   * same thing. Second, it is unambiguous: the Registration Date column is
+   * whatever spelling Meritto's report author's locale produced (0081 stores it
+   * as text for that reason), so re-spelling the bounds into that same
+   * day-first format would put "03/04/2026" on a page where it is precisely the
+   * reading that cannot be assumed. This module also imports nothing from the
+   * app — `dates.ts` owns every date a SCREEN formats and is not reachable from
+   * here, by design; see the module header.
+   */
+  const from = readBound(filters.from);
+  const to = readBound(filters.to);
+  if (from && to) clauses.push(`registration date “${from} to ${to}”`);
+  else if (from) clauses.push(`registration date “from ${from}”`);
+  else if (to) clauses.push(`registration date “to ${to}”`);
+
   const q = filters.q.trim();
   // Last, because it is the one clause that is not a column: it reads as the
   // final qualification rather than as another field.

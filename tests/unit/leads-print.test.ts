@@ -425,6 +425,162 @@ describe("the rep's filter panel and the Program column", () => {
 /* ------------------------------------------------------------------ */
 
 /**
+ * The registration-date range, on the screen and on the paper.
+ *
+ * ⚠ IT IS IN THIS FILE RATHER THAN ONLY IN `leads-filter.test.ts` FOR THE
+ * REASON THAT FILE EXISTS AT ALL: the model being right is one thing, and both
+ * screens going through it is another. `filterLeads()` honouring a range proves
+ * nothing if `/leads/print` never reads `?from=` — the rep then gets a sheet
+ * headed "filtered by registration date 1-30 November" with the whole year
+ * printed underneath, and nothing fails anywhere.
+ *
+ * ⚠ AND THE CONTROL IS THE REVIEW PAGE'S PLAIN `type="date"` PAIR, NOT
+ * `RangeControls`. That component takes `extraParams: Record<string, string>`,
+ * which cannot express `?city=Surat&city=Rajkot` — a record's second value for
+ * a key overwrites the first — so wiring these two dates through it would have
+ * silently collapsed every multi-select on this panel to its last value the
+ * moment a reader picked a date. The repeated keys survive because the panel
+ * pushes through `leadViewHref()`, whose params are ENTRIES. The negative
+ * assertion below is the one that would catch somebody "reusing the existing
+ * range control".
+ */
+describe("the rep's registration-date range", () => {
+  const page = src("app/(app)/leads/page.tsx");
+  const repPrint = src("app/(app)/leads/print/page.tsx");
+  const controls = src("components/leads/leads-filters.tsx");
+  const list = src("components/leads/leads-table.tsx");
+  const model = src("lib/validation/lead-filters.ts");
+
+  const code = (source: string) =>
+    source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+
+  /*
+   * ⚠ ONE READER, SO THE RANGE CANNOT BE READ ON ONE SCREEN AND NOT THE OTHER.
+   * Both pages already call `readLeadFilters(searchParams)` — asserted in the
+   * filter-panel block above — and the range is inside `LeadFilters`, so this
+   * pins the half that could still have gone wrong: that the two ends are read
+   * THERE rather than picked apart by either page for itself.
+   */
+  it("reads from and to in the one shared reader, not in either page", () => {
+    expect(page).toContain("readLeadFilters(searchParams)");
+    expect(repPrint).toContain("readLeadFilters(searchParams)");
+    expect(model).toContain("filters.from = readBound(");
+    expect(model).toContain("filters.to = readBound(");
+    for (const file of [page, repPrint]) {
+      expect(code(file)).not.toContain("searchParams.from");
+      expect(code(file)).not.toContain("searchParams.to");
+    }
+  });
+
+  /* And it rides between the two on the SAME builder every other filter uses,
+     so the Download PDF link carries the range and the printout reads it back. */
+  it("rides to the printout on the one shared builder", () => {
+    expect(page).toContain("leadViewParams(filters, sort)");
+    expect(repPrint).toContain("leadViewParams(filters, sort)");
+    expect(model).toContain('params.push(["from", from])');
+    expect(model).toContain('params.push(["to", to])');
+  });
+
+  /*
+   * ⚠ NAMED ON THE PRINTED HEADER, through the shared describer rather than a
+   * clause the print page writes. A date range is the one narrowing invisible
+   * in the rows themselves, so a sheet that is filtered by it and does not say
+   * so is indistinguishable from an unfiltered one.
+   */
+  it("is named on the printed header by the shared describer", () => {
+    expect(repPrint).toContain("describeLeadFilters(filters)");
+    expect(repPrint).toContain("filtered by");
+    expect(model).toContain("registration date");
+  });
+
+  /* ⚠ A PLAIN FROM/TO PAIR ON THE PANEL — and NOT `RangeControls`, whose
+     record-shaped extraParams would drop every repeated multi-select key. */
+  it("renders a plain From/To date pair and never RangeControls", () => {
+    expect(controls).toContain('type="date"');
+    expect(controls).toContain('htmlFor="leads-from"');
+    expect(controls).toContain('htmlFor="leads-to"');
+    expect(controls).toContain('setBound("from"');
+    expect(controls).toContain('setBound("to"');
+    expect(code(controls)).not.toContain("RangeControls");
+    expect(code(controls)).not.toContain("extraParams");
+  });
+
+  /* It pushes through the shared href like every other control on the panel,
+     so picking a date keeps the sort, the search and the ticked values. */
+  it("pushes through the shared view href, keeping the other filters", () => {
+    expect(controls).toContain("leadViewHref(next, sort)");
+    expect(controls).toContain("push({ ...filters, [key]: value })");
+  });
+
+  /*
+   * ⚠ THE RANGE IS A SCALAR, NOT A THIRTEENTH CATEGORICAL FILTER. A row in
+   * `LEAD_FILTER_FIELDS` means a `string[]` of values a rep ticked from a list
+   * of what their own rows contain — so a range added there would have been
+   * handed an option list it cannot fill, and `leadFilterOptions()` would have
+   * started offering four hundred dates as a dropdown.
+   */
+  it("keeps the range out of the categorical field table", () => {
+    expect(model).toContain("export type LeadScalarFilters");
+    expect(model).toContain('export const LEAD_SCALAR_FILTER_KEYS = ["q", "from", "to"]');
+    expect(model).not.toContain('key: "from", label:');
+    expect(model).not.toContain('key: "registrationDate", label: "Registration Date", field:');
+  });
+
+  /*
+   * ⚠ NO SERVER-ONLY DATE PARSER IN THE CLIENT PANEL. `dates.ts` is the app's
+   * one date FORMATTER and `lead-filters.ts` is the pure module both the server
+   * pages and this client panel import — it reads nothing and imports nothing
+   * from the app, which is what lets the panel have it at all. A `dates.ts`
+   * import here would also be the wrong tool: formatting is not parsing, and
+   * `formatDate()` handed "28/11/2026" prints "Invalid Date".
+   */
+  it("parses the column in the pure module, with no app import anywhere near it", () => {
+    expect(model).toContain("export function parseLeadRangeDate");
+    for (const file of [model, controls]) {
+      expect(code(file)).not.toContain('from "@/lib/dates"');
+      expect(code(file)).not.toContain('from "@/lib/weeks"');
+      expect(code(file)).not.toContain("server-only");
+    }
+    expect(code(controls)).not.toContain('from "@/lib/leads"');
+    expect(code(controls)).toContain('from "@/lib/validation/lead-filters"');
+    // And the parse is day-first and never hands the string to `new Date`.
+    expect(model).toContain("const DMY_DATE = /^(\\d{1,2})\\/(\\d{1,2})\\/(\\d{4})$/");
+    expect(code(model)).not.toMatch(/new Date\((?!Date\.UTC)/);
+  });
+
+  /*
+   * ⚠ THE COLUMN ITSELF IS UNTOUCHED: still printed exactly as the spreadsheet
+   * wrote it, through no formatter, on both screens. Filtering by a date is not
+   * a reason to start RE-SPELLING one — 0081 stores the column as text because
+   * Meritto writes whatever their report author's locale produced, and a
+   * formatter handed a string it cannot parse prints "Invalid Date" onto paper
+   * where a readable value had been.
+   */
+  it("leaves the Registration Date column rendering as the sheet wrote it", () => {
+    for (const file of [list, repPrint]) {
+      expect(file).toMatch(/>\s*Registration Date\s*</);
+      expect(file).toContain('lead.registrationDate ?? "—"');
+      expect(file).not.toContain("formatDate(lead.registrationDate");
+    }
+    // And it still does not sort — the values are text in somebody else's
+    // locale's spelling, so a string order is an order by day of month.
+    expect(model).toContain(
+      '{ key: "registrationDate", label: "Registration Date", fields: ["registrationDate"], sortField: null, hideable: true }',
+    );
+  });
+
+  /* The printout is still unpaginated and the mask is still intact: this pass
+     added a filter and must not have disturbed either. */
+  it("leaves the printout unpaginated and the mask intact", () => {
+    expect(repPrint).not.toContain("auditWindow");
+    expect(repPrint).toContain("Hidden");
+    expect(code(controls)).not.toContain("lead.masked");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+
+/**
  * Migration 0081's eight Format columns, on both of the rep's screens.
  *
  * ⚠ THE SAME DIVISION OF LABOUR AS THE PROGRAM BLOCK ABOVE. What the eight
