@@ -3,19 +3,21 @@ import { redirect } from "next/navigation";
 import { PrinterIcon, UsersRoundIcon } from "lucide-react";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
-import { TableFrame } from "@/components/ui/table-frame";
 import { EmptyState, ErrorState } from "@/components/states";
 import { LeadsFilters } from "@/components/leads/leads-filters";
+import { LeadsTable } from "@/components/leads/leads-table";
 import { getCurrentUser, isStaff } from "@/lib/auth";
 import { auditWindow } from "@/lib/audit-pagination";
 import { formatDateTime } from "@/lib/dates";
 import {
+  blankLeadColumns,
   filterLeads,
   leadFilterOptions,
-  leadFilterParams,
+  leadViewParams,
   myLeads,
   readLeadFilters,
+  readLeadSort,
+  sortLeads,
 } from "@/lib/leads";
 
 export const metadata = { title: "Leads" };
@@ -141,6 +143,13 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
    * shapes Next hands over, and is the same call `/leads/print` makes.
    */
   const filters = readLeadFilters(searchParams);
+  /*
+   * The order, read the same way and validated against the column table:
+   * `?sort=mobile` names a real column that deliberately does not sort and
+   * `?sort=nonsense` names none, so both fall back to Name ascending rather
+   * than producing an unexplained order. See `readLeadSort()`.
+   */
+  const sort = readLeadSort(searchParams);
 
   const result = await myLeads();
 
@@ -167,6 +176,21 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
   const options = leadFilterOptions(leads);
 
   /*
+   * ⚠ WHICH COLUMNS ARE BLANK FOR THIS REP, COMPUTED OVER THE FULL SET AND NOT
+   * THE PAGE. That distinction is this line's whole job. Over the fifteen rows
+   * about to be rendered, a column would appear and vanish as the reader paged
+   * or filtered — a table whose shape moves under them — and a column that is
+   * blank on page one is routinely full on page four. Over `leads` it is a
+   * stable fact about their snapshot.
+   *
+   * It is handed to the table as `defaultHidden`, so these columns are folded
+   * away but still in the picker and one tick away; the moment an upload
+   * carries a value the column stops being hidden for everybody at once, with
+   * nothing to switch on. See `blankLeadColumns()`.
+   */
+  const defaultHidden = blankLeadColumns(leads);
+
+  /*
    * ⚠ The SHARED filter, not a local copy — `/leads/print` applies the same
    * function to the same set, which is the only thing that makes "filter, then
    * download" a promise rather than an approximation. See `filterLeads()`.
@@ -178,10 +202,22 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
    */
   const filtered = filterLeads(leads, filters);
 
-  const window = auditWindow(first(searchParams.page), filtered.length, PER_PAGE);
+  /*
+   * ⚠ SORTED BEFORE THE SLICE, AND THE ORDER OF THESE TWO LINES IS THE WHOLE
+   * CORRECTNESS OF THE FEATURE. Sorting the page would order each page within
+   * itself and leave the pages in their old order — so "sorted by city" would
+   * mean the first fifteen names alphabetically, rearranged by city, and page
+   * two would start again from a different letter. The reader cannot tell that
+   * from a correct sort without paging, which is why it is asserted in
+   * `leads-table.test.ts` against a set bigger than a page rather than left to
+   * this comment.
+   */
+  const ordered = sortLeads(filtered, sort);
+
+  const window = auditWindow(first(searchParams.page), ordered.length, PER_PAGE);
   // `to` is inclusive, the way PostgREST's `.range()` wants it, so slice needs
   // the extra one.
-  const page = filtered.slice(window.from, window.to + 1);
+  const page = ordered.slice(window.from, window.to + 1);
 
   // Every row of one snapshot shares a timestamp, so the first row is the
   // whole list's. Read off the unfiltered set: the "as of" line describes the
@@ -189,10 +225,18 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
   // matched nothing.
   const uploadedAt = leads[0]?.uploadedAt ?? null;
 
-  const params = leadFilterParams(filters);
-  // The printout carries the CURRENT filters and no page: it is unpaginated by
-  // design, because a rep printing their leads wants all of them and a
-  // fifteen-row printout would silently stop at the first page.
+  /*
+   * ⚠ `leadViewParams()`, NOT `leadFilterParams()` — the filters AND the order.
+   * Every link on this screen is built from this one array: the two pager
+   * links, the Download PDF link, and (through the panel's own prop) each sort
+   * header and Clear all. Building any of them from the filters alone would
+   * silently drop the sort — a rep who ordered by city and then turned a page,
+   * or printed, would get the default order back with nothing to say why.
+   */
+  const params = leadViewParams(filters, sort);
+  // The printout carries the CURRENT filters and order and no page: it is
+  // unpaginated by design, because a rep printing their leads wants all of them
+  // and a fifteen-row printout would silently stop at the first page.
   const printQuery = new URLSearchParams(params).toString();
   const printHref = printQuery ? `/leads/print?${printQuery}` : "/leads/print";
 
@@ -224,7 +268,7 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
         }
       />
 
-      <LeadsFilters options={options} filters={filters} />
+      <LeadsFilters options={options} filters={filters} sort={sort} />
 
       {leads.length === 0 ? (
         <EmptyState
@@ -269,205 +313,12 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
               description="No lead of yours matches those filters. Clear all above, or untick a value to widen the list."
             />
           ) : (
-            <Card>
-              <CardContent className="p-0">
-                {/*
-                  ⚠ `TableFrame` IS THE HORIZONTAL SCROLL BOX, AND A SECOND ONE
-                  INSIDE IT WOULD BREAK THE STICKY HEADER. The frame is
-                  `overflow: auto` with a capped height (see
-                  components/ui/table-frame.tsx and the `.table-frame` block in
-                  globals.css), and that cap is what makes the frame the
-                  scrollport the header sticks to. Nesting a SECOND horizontal
-                  scroll wrapper between the frame and the table would make THAT
-                  div the nearest scrollport; it has no height cap, so its
-                  vertical axis computes to `auto` as well and the header sticks
-                  to a box that never scrolls vertically — i.e. it scrolls away
-                  with the page, which is the exact bug the frame exists to
-                  prevent. So the scrolling stays where it already was and the
-                  table is what changes.
-
-                  (`table-frame.test.ts` forbids that wrapper's Tailwind class
-                  from appearing anywhere in this file, which is why it is
-                  described here rather than quoted — the same reason
-                  `lead-parse.test.ts` strips comments before checking
-                  `xlsx-read.ts` for the API its own header warns about.)
-                */}
-                <TableFrame tone="secondary" framed={false}>
-                  {/*
-                    `min-w-full` RATHER THAN `w-full`, WHICH IS THE WHOLE FIX
-                    FOR SIXTEEN COLUMNS.
-
-                    `w-full` pins the table to the frame's width, so sixteen
-                    columns were squeezed into 1152px — every cell wrapped onto
-                    three lines and nothing scrolled, because there was nothing
-                    to scroll. `min-w-full` lets the table size itself to its
-                    CONTENT and fall back to the frame's width when the content
-                    is narrower, and `whitespace-nowrap` on the cells is what
-                    makes "its content" mean the full text of each cell rather
-                    than its longest word. The table then overflows the frame
-                    and the frame scrolls, at every width.
-
-                    No pixel min-width, deliberately: a magic number would have
-                    to be re-guessed every time a column is added or a heading
-                    reworded, and would be wrong for a snapshot whose longest
-                    email is short. The browser measures it correctly for free.
-
-                    `print:whitespace-normal` releases it on paper, where there
-                    is no scrollbar and wrapping is the only way sixteen columns
-                    fit — see `/leads/print`, which prints landscape for the
-                    same reason.
-                  */}
-                  <table className="min-w-full text-sm">
-                    <thead className="text-muted-foreground">
-                      <tr>
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          Name
-                        </th>
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          City / State
-                        </th>
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          Source
-                        </th>
-                        {/*
-                          Beside Source rather than beside Admission, because
-                          these two are the columns with a picker above them:
-                          a rep narrowing the list reads the filter and the
-                          column it filters without crossing the table. The
-                          contact columns stay last, where the eye expects
-                          them.
-                        */}
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          Program
-                        </th>
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          Payment
-                        </th>
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          Admission
-                        </th>
-                        {/*
-                          THE EIGHT FORMAT COLUMNS (migration 0081), between
-                          Admission and the contact pair.
-
-                          ⚠ THE CONTACT COLUMNS STAY LAST, which is the one
-                          placement rule here. They are the two that can read
-                          "Hidden", and a rep learns where to look for them
-                          once; moving them into the middle of sixteen columns
-                          would mean hunting for a masked cell. Everything 0081
-                          adds is application STAGE — where this lead has got to
-                          — so it reads naturally after Admission and before the
-                          way to reach them.
-
-                          The order follows the client's own export, so the
-                          screen, the printout and `LEAD_COLUMNS` in
-                          validation/lead.ts are one sequence rather than three.
-                          None of the eight is masked: see `MyLead` in
-                          lib/leads.ts for why, and `my_leads()` in 0081 for
-                          where that is actually enforced.
-                        */}
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          Registration Date
-                        </th>
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          Form Initiated
-                        </th>
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          Verification
-                        </th>
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          Application ID
-                        </th>
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          Counsellor Status
-                        </th>
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          Counsellor Name
-                        </th>
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          Exam Given
-                        </th>
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          Interview Given
-                        </th>
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          Mobile
-                        </th>
-                        <th scope="col" className="px-4 py-2.5 text-left font-medium whitespace-nowrap">
-                          Email
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {page.map((lead) => (
-                        <tr key={lead.id} className="border-border border-t">
-                          <td className="px-4 py-3 font-medium whitespace-nowrap">
-                            {lead.name ?? "Unnamed lead"}
-                          </td>
-                          <td className="px-4 py-3 whitespace-nowrap">
-                            {[lead.city, lead.state].filter(Boolean).join(", ") || "—"}
-                          </td>
-                          <td className="px-4 py-3 whitespace-nowrap">{lead.sourceName}</td>
-                          <td className="px-4 py-3 whitespace-nowrap">{lead.programs ?? "—"}</td>
-                          <td className="px-4 py-3 whitespace-nowrap">{lead.paymentStatus ?? "—"}</td>
-                          <td className="px-4 py-3 whitespace-nowrap">{lead.admissionStatus ?? "—"}</td>
-                          {/*
-                            0081's eight, each `?? "—"` exactly as Program,
-                            Payment and Admission already are. An em dash, not a
-                            blank cell: a row of empty space in the middle of
-                            sixteen columns reads as a rendering fault, and every
-                            export the client has sent so far carries none of
-                            these headings at all — so "—" across all eight is
-                            the NORMAL state of this block until they add them,
-                            not an edge case.
-
-                            `registrationDate` goes through no date formatter,
-                            and must not: it is text the whole way down (0081
-                            stores it as `text`) because Meritto writes whatever
-                            their report author's locale produced. Handing
-                            `formatDate()` a string it cannot parse would print
-                            "Invalid Date" where the spreadsheet had a perfectly
-                            readable value — and dates.ts exists to pin the ONE
-                            format we own, which this is not.
-                          */}
-                          <td className="px-4 py-3 whitespace-nowrap">{lead.registrationDate ?? "—"}</td>
-                          <td className="px-4 py-3 whitespace-nowrap">{lead.formInitiated ?? "—"}</td>
-                          <td className="px-4 py-3 whitespace-nowrap">{lead.verificationStatus ?? "—"}</td>
-                          <td className="px-4 py-3 whitespace-nowrap">{lead.applicationId ?? "—"}</td>
-                          <td className="px-4 py-3 whitespace-nowrap">{lead.counsellorStatus ?? "—"}</td>
-                          <td className="px-4 py-3 whitespace-nowrap">{lead.counsellorName ?? "—"}</td>
-                          <td className="px-4 py-3 whitespace-nowrap">{lead.examGiven ?? "—"}</td>
-                          <td className="px-4 py-3 whitespace-nowrap">{lead.interviewGiven ?? "—"}</td>
-                          {/*
-                            Three states, not two, and the distinction is the
-                            whole reason `masked` is carried to the browser:
-                            withheld by the admin, genuinely absent from the
-                            export, or present. A single blank cell for the
-                            first two would have a rep chasing the admin for a
-                            number the spreadsheet never had — or worse,
-                            assuming a withheld one simply does not exist.
-                          */}
-                          <td className="px-4 py-3 whitespace-nowrap">
-                            {lead.masked ? (
-                              <span className="text-muted-foreground">Hidden</span>
-                            ) : (
-                              (lead.mobile ?? "—")
-                            )}
-                          </td>
-                          <td className="px-4 py-3 whitespace-nowrap">
-                            {lead.masked ? (
-                              <span className="text-muted-foreground">Hidden</span>
-                            ) : (
-                              (lead.email ?? "—")
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </TableFrame>
-              </CardContent>
-            </Card>
+            <LeadsTable
+              leads={page}
+              filters={filters}
+              sort={sort}
+              defaultHidden={defaultHidden}
+            />
           )}
 
           {uploadedAt && (

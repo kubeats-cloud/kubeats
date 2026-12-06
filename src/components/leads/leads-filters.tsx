@@ -9,11 +9,13 @@ import { Label } from "@/components/ui/label";
 import { FilterMultiSelect } from "@/components/leads/filter-multi-select";
 import {
   LEAD_FILTER_FIELDS,
-  leadFilterParams,
+  emptyLeadFilters,
   leadFiltersActiveCount,
+  leadViewHref,
   type LeadFilterKey,
   type LeadFilterOptions,
   type LeadFilters,
+  type LeadSort,
 } from "@/lib/validation/lead-filters";
 
 /**
@@ -83,11 +85,23 @@ import {
 export function LeadsFilters({
   options,
   filters,
+  sort,
 }: {
   /** Each field's values, from this rep's own rows. Empty = no control. */
   options: LeadFilterOptions;
   /** What the URL currently says. The only source of what is ticked. */
   filters: LeadFilters;
+  /**
+   * The table's current order.
+   *
+   * ⚠ CARRIED ONLY SO CHANGING A FILTER DOES NOT THROW IT AWAY. This panel
+   * rebuilds the whole URL on every change, so a push built from the filters
+   * alone would silently reset a reader's sort the moment they ticked a city —
+   * and they would have no way to tell that from the table simply reordering
+   * itself. Nothing here reads or changes it; it is passed straight back out
+   * through `leadViewHref()`.
+   */
+  sort: LeadSort;
 }) {
   const router = useRouter();
 
@@ -119,14 +133,14 @@ export function LeadsFilters({
   function push(next: LeadFilters) {
     /*
      * ⚠ THE SHARED BUILDER, NOT A QUERY STRING THIS PANEL WRITES FOR ITSELF.
-     * `leadFilterParams()` returns ENTRIES so repeated keys survive — a plain
-     * record cannot express `?city=Surat&city=Rajkot`, the second value simply
-     * overwrites the first — and it is the same function the Download PDF link
-     * is built from. A panel that assembled its own URL would be a second
-     * encoding to keep in step with the printout's reader.
+     * `leadViewParams()` underneath returns ENTRIES so repeated keys survive —
+     * a plain record cannot express `?city=Surat&city=Rajkot`, the second value
+     * simply overwrites the first — and it is the same builder the Download PDF
+     * link, the pager and every sort header use. A panel that assembled its own
+     * URL would be a second encoding to keep in step with the printout's
+     * reader, and it is where the sort would get lost.
      */
-    const query = new URLSearchParams(leadFilterParams(next)).toString();
-    router.push(query ? `/leads?${query}` : "/leads");
+    router.push(leadViewHref(next, sort));
   }
 
   const setField = (key: LeadFilterKey, values: string[]) =>
@@ -173,15 +187,21 @@ export function LeadsFilters({
           only reachable by first expanding the panel is the wrong way round:
           the reader who most needs it is the one looking at a short list and
           wondering why. It is absent rather than disabled when nothing is
-          active — there is nothing to clear, and `router.push("/leads")` from a
-          clean `/leads` would be a navigation that does nothing.
+          active — there is nothing to clear, and clearing a clean `/leads`
+          would be a navigation that does nothing.
+
+          ⚠ IT CLEARS THE FILTERS AND KEEPS THE ORDER. "Clear all" sits among
+          the filters and is labelled about them, so throwing away a reader's
+          sort as well would be a second, unasked-for change — and the sort is
+          not something they can see is gone. `emptyLeadFilters()` with the
+          current `sort` is the honest reading of the button.
         */}
         {activeCount > 0 && (
           <Button
             type="button"
             variant="outline"
             className="ml-auto h-10"
-            onClick={() => router.push("/leads")}
+            onClick={() => router.push(leadViewHref(emptyLeadFilters(), sort))}
           >
             <XIcon className="size-4" aria-hidden />
             Clear all

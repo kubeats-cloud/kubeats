@@ -181,7 +181,24 @@ describe("the print pages", () => {
  * assertions in this file moved, and the Program COLUMN case below is unchanged.
  */
 describe("the rep's filter panel and the Program column", () => {
-  const list = src("app/(app)/leads/page.tsx");
+  const page = src("app/(app)/leads/page.tsx");
+  /*
+   * ⚠ `list` IS THE TABLE COMPONENT NOW, NOT THE PAGE, AND EVERY ASSERTION
+   * BELOW MEANS WHAT IT ALWAYS MEANT. Pass 2 moved the rep's table out of
+   * `app/(app)/leads/page.tsx` into `components/leads/leads-table.tsx`, because
+   * the column picker remembers what a reader folded away in their own
+   * browser's localStorage — so the table had to become a client component,
+   * while the page kept the rows, the filtering, the sorting and the paging.
+   *
+   * The assertions that read "the screen's table" therefore read that file, and
+   * the ones about what the PAGE does — which reader it uses, which builder
+   * its links come from — read `page`. Nothing was weakened to accommodate
+   * the move: the heading, order and Mobile-Email-last checks are character for
+   * character what they were, pointed at the file that now renders them, which
+   * is why `leads-table.tsx` keeps its sixteen `<th>`s written out literally
+   * instead of mapping `LEAD_COLUMNS`.
+   */
+  const list = src("components/leads/leads-table.tsx");
   const repPrint = src("app/(app)/leads/print/page.tsx");
   const controls = src("components/leads/leads-filters.tsx");
   const picker = src("components/leads/filter-multi-select.tsx");
@@ -208,15 +225,25 @@ describe("the rep's filter panel and the Program column", () => {
    * parameters apart itself is what this catches.
    */
   it("reads every filter through the one shared reader, on both screens", () => {
-    expect(list).toContain("readLeadFilters(searchParams)");
+    expect(page).toContain("readLeadFilters(searchParams)");
     expect(repPrint).toContain("readLeadFilters(searchParams)");
   });
 
   /* Carried into the Download PDF link and the "back to the list" link by the
      SHARED builder, not by a query string either screen writes for itself. */
-  it("rides between the screens on leadFilterParams()", () => {
-    expect(list).toContain("leadFilterParams");
-    expect(repPrint).toContain("leadFilterParams");
+  /*
+   * ⚠ `leadViewParams()` RATHER THAN `leadFilterParams()` SINCE PASS 2, and
+   * the widening is the point: it carries the filters AND the sort. A link built
+   * from the filters alone silently drops a reader's order — which is the
+   * same class of failure as a filter the printout ignores, one step subtler,
+   * because the document then has the right rows in the wrong sequence with
+   * nothing on the paper to say so.
+   */
+  it("rides between the screens on the one shared builder", () => {
+    expect(page).toContain("leadViewParams(filters, sort)");
+    expect(repPrint).toContain("leadViewParams(filters, sort)");
+    // And the panel pushes through it too, so ticking a filter keeps the sort.
+    expect(controls).toContain("leadViewHref(next, sort)");
   });
 
   /*
@@ -272,7 +299,7 @@ describe("the rep's filter panel and the Program column", () => {
    * carries its column.
    */
   it("renders a control only for a field that has values", () => {
-    expect(list).toContain("leadFilterOptions(leads)");
+    expect(page).toContain("leadFilterOptions(leads)");
     // `live` is the filtered list of fields; the empty case has its own copy.
     expect(controls).toContain("live.length === 0");
     expect(controls).not.toContain("disabled={programs.length === 0}");
@@ -298,8 +325,16 @@ describe("the rep's filter panel and the Program column", () => {
      the page's, not the panel's — no per-option counts were asked for. */
   it("offers Clear all and keeps the total match count", () => {
     expect(controls).toContain("Clear all");
-    expect(controls).toContain('router.push("/leads")');
-    expect(list).toContain("matching");
+    /*
+     * ⚠ CLEARS THE FILTERS AND KEEPS THE ORDER. This was
+     * `router.push("/leads")` in Pass 1, when there was no sort to lose. A bare
+     * push to `/leads` would now throw away a reader's column order as well
+     * — a second, unasked-for change they cannot see has happened, from a
+     * button that sits among the filters and is labelled about them.
+     */
+    expect(controls).toContain("leadViewHref(emptyLeadFilters(), sort)");
+    // The count is the page's, not the panel's — no per-option counts.
+    expect(page).toContain("matching");
   });
 
   /*
@@ -324,17 +359,34 @@ describe("the rep's filter panel and the Program column", () => {
    * TypeScript is a masking rule that has already travelled
    * (`leads.ts:20-26`).
    */
-  it("keeps the panel and the picker away from any read", () => {
-    for (const file of [controls, picker]) {
+  it("keeps the panel, the picker and the table away from any read", () => {
+    for (const file of [controls, picker, list]) {
       expect(code(file)).not.toContain("createClient");
       expect(code(file)).not.toContain('from("leads")');
       expect(code(file)).not.toContain("my_leads");
+    }
+    /*
+     * ⚠ `lead.masked` IS FORBIDDEN IN THE FILTERS AND REQUIRED IN THE TABLE,
+     * and the asymmetry is the whole masking rule rather than an exception to
+     * it. A FILTER that branched on the flag would be deciding which rows a
+     * reader may narrow to from a property of the mask — the kind of
+     * mask-aware logic `leads.ts:20-26` rules out, because by then the values
+     * have already travelled. The TABLE reads it for the opposite reason: the
+     * values are already gone, and the flag is the only thing that lets a cell
+     * say "Hidden" rather than an em dash — which is how a rep tells "the
+     * admin withheld this" from "we have no number for them". Asserting its
+     * presence here, not just permitting it, is what stops the three-state
+     * cell quietly collapsing into two.
+     */
+    for (const file of [controls, picker]) {
       expect(code(file)).not.toContain("lead.masked");
     }
-    // Neither is a server module either, which is the other half of "it writes
+    expect(code(list)).toContain("lead.masked");
+    // None is a server module either, which is the other half of "it writes
     // the URL and the server does the filtering".
     expect(code(controls)).toContain('"use client"');
     expect(code(picker)).toContain('"use client"');
+    expect(code(list)).toContain('"use client"');
   });
 
   /*
@@ -352,16 +404,19 @@ describe("the rep's filter panel and the Program column", () => {
    * it, and a `next build` takes minutes against this file's milliseconds.
    */
   it("takes the filter model from the pure module, not the server-only one", () => {
-    for (const file of [controls, picker]) {
+    // The table joined the two client components in Pass 2, for the same
+    // reason and under the same constraint.
+    for (const file of [controls, picker, list]) {
       expect(code(file)).not.toContain('from "@/lib/leads"');
     }
     expect(code(controls)).toContain('from "@/lib/validation/lead-filters"');
+    expect(code(list)).toContain('from "@/lib/validation/lead-filters"');
   });
 
   /* And the two server pages go on importing it through `lib/leads.ts`, so
      there is one place a page asks for anything leads-shaped. */
   it("leaves the server pages importing through lib/leads.ts", () => {
-    for (const file of [list, repPrint]) {
+    for (const file of [page, repPrint]) {
       expect(code(file)).toContain('from "@/lib/leads"');
     }
   });
@@ -389,7 +444,23 @@ describe("the rep's filter panel and the Program column", () => {
  *     `.table-frame` height rule above exists to prevent, in the other axis.
  */
 describe("the eight Format columns", () => {
-  const list = src("app/(app)/leads/page.tsx");
+  /*
+   * ⚠ THE SCREEN'S TABLE IS `components/leads/leads-table.tsx` SINCE PASS 2
+   * — see the note in the filter-panel block above for why it moved. Every
+   * assertion in this block is unchanged in substance and in wording; only the
+   * file they read has moved, with the markup they are about.
+   *
+   * ⚠ AND THE MOVE IS WHY `leads-table.tsx` DOES NOT MAP A COLUMN TABLE.
+   * These checks read HEADINGS and their POSITIONS out of source text, which is
+   * the only way to catch the screen and the printout drifting into two
+   * different documents; a mapped `{column.label}` would satisfy none of them
+   * and would move the printed column ORDER out of the files that render it.
+   * The conditional rendering Pass 2 added — `{shows("examGiven") && …}`
+   * — disturbs none of it: the heading is still a literal in the markup,
+   * still in render order, and `leads-table.test.ts` is what proves a hidden
+   * column is a display choice rather than a column that left.
+   */
+  const list = src("components/leads/leads-table.tsx");
   const repPrint = src("app/(app)/leads/print/page.tsx");
 
   /** Heading text, and the `MyLead` field each cell reads, in render order. */

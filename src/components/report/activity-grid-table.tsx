@@ -1,11 +1,11 @@
 import Link from "next/link";
-import { ArrowDownIcon, ArrowUpIcon, ChevronsUpDownIcon } from "lucide-react";
 import {
   buildActivityGrid,
   TOTAL_ROW_LABEL,
   type GridInput,
 } from "@/lib/exports/activity-grid";
 import { COUNT_LINK_CLASS, COUNT_ZERO_CLASS } from "@/components/ui/count-link";
+import { SortHeaderLabel, sortHeaderAria } from "@/components/ui/sort-header";
 import { TableFrame } from "@/components/ui/table-frame";
 import { cn } from "@/lib/utils";
 
@@ -91,60 +91,27 @@ export function ActivityGridTable({
   /**
    * One header's sort control, or the plain text it has always been.
    *
-   * A LINK RATHER THAN A BUTTON, and `aria-sort` on the `<th>` rather than on
-   * the control. The sort lives in the URL and the page is server-rendered, so
-   * the thing a header does is NAVIGATE — which is a link, and which means the
-   * header works with JavaScript off, can be opened in a new tab and can be
-   * copied and sent to somebody. A `<button>` would be lying about the
-   * mechanism, and would need a client component to carry it.
-   *
-   * The indicator is three-state: an up or down arrow on the active column,
-   * and a quiet both-ways chevron on the others, so a reader can tell which
-   * headers are sortable before touching one. On the active column the link
-   * points at the OPPOSITE direction, which is what makes a second tap reverse
-   * it.
+   * ⚠ THE AFFORDANCE ITSELF MOVED TO `components/ui/sort-header.tsx`, because
+   * the rep leads table needed the same three-state link and the alternative
+   * was a second copy of it. What remains here is the part that was never
+   * general: resolving a column INDEX to a sort key through this grid's own
+   * `sortKeys` array. The rendering, the ARIA wording and the
+   * reverse-on-second-tap are that component's, unchanged.
    */
   function headerLabel(index: number, text: string) {
     const sortKey = sortKeys[index] ?? null;
     const href = sortKey && sortHrefFor ? sortHrefFor(sortKey) : null;
-    if (!href) return text;
-
-    const active = sortState?.key === sortKey;
-    const Icon = !active
-      ? ChevronsUpDownIcon
-      : sortState?.dir === "asc"
-        ? ArrowUpIcon
-        : ArrowDownIcon;
-
     return (
-      <Link
-        href={href}
-        className={cn(
-          "focus-visible:ring-ring inline-flex items-center gap-1 rounded-sm focus-visible:ring-2 focus-visible:outline-none",
-          "hover:text-foreground transition-colors",
-          active && "text-foreground",
-        )}
-        aria-label={
-          active
-            ? `${text}, sorted ${sortState?.dir === "asc" ? "ascending" : "descending"}. Reverse the order.`
-            : `Sort by ${text}`
-        }
-      >
+      <SortHeaderLabel href={href} sortKey={sortKey} sortState={sortState}>
         {text}
-        <Icon
-          className={cn("size-3 shrink-0", !active && "opacity-40")}
-          aria-hidden
-        />
-      </Link>
+      </SortHeaderLabel>
     );
   }
 
   /** What `aria-sort` should say for the column at this index. */
   function ariaSortFor(index: number): "ascending" | "descending" | "none" | undefined {
     const sortKey = sortKeys[index] ?? null;
-    if (!sortKey || !sortHrefFor) return undefined;
-    if (sortState?.key !== sortKey) return "none";
-    return sortState.dir === "asc" ? "ascending" : "descending";
+    return sortHeaderAria(sortKey, sortState, sortHrefFor !== undefined);
   }
 
   if (bodyRows.length === 0) {

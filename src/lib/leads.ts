@@ -180,29 +180,40 @@ export async function myLeads(): Promise<MyLeadsResult> {
 }
 
 /* ------------------------------------------------------------------ */
-/* Filtering, shared by the list and the printout                      */
+/* Filtering, ordering and columns — shared by the list and the print  */
 /* ------------------------------------------------------------------ */
 
 /**
- * ⚠ THE FILTER MODEL MOVED TO `validation/lead-filters.ts` AND IS RE-EXPORTED
- * HERE, SO THERE IS STILL EXACTLY ONE DEFINITION AND EVERY EXISTING IMPORT OF
- * `filterLeads`, `leadFilterParams`, `LeadFilters` OR THE OPTION HELPERS FROM
- * `@/lib/leads` KEEPS WORKING.
+ * ⚠ THE FILTER, SORT AND COLUMN MODEL LIVES IN `validation/lead-filters.ts` AND
+ * IS RE-EXPORTED HERE, SO THERE IS STILL EXACTLY ONE DEFINITION AND EVERY
+ * EXISTING IMPORT OF `filterLeads`, `leadFilterParams`, `LeadFilters` OR THE
+ * OPTION HELPERS FROM `@/lib/leads` KEEPS WORKING.
  *
- * It had to move because this file carries `import "server-only"` and the
- * filter panel is a client component: twelve multi-selects need the field
- * table — the key, the heading and the `MyLead` property for each — and a panel
- * holding its own copy of that is the drift the table exists to prevent. The
- * same move `pipeline-report.ts` made when the grid report's table became a
- * client component, for the same reason.
+ * It had to move because this file carries `import "server-only"` and two of
+ * the screen's pieces are client components: the filter panel needs the field
+ * table (twelve keys, headings and columns) and the table needs the column
+ * table plus the sort href builder. Either holding its own copy of those is the
+ * drift the tables exist to prevent. The same move `pipeline-report.ts` made
+ * when the grid report's table became a client component, for the same reason.
+ *
+ * ⚠ THE TWO CLIENT COMPONENTS IMPORT FROM THE PURE MODULE DIRECTLY, NOT THROUGH
+ * HERE — importing this file from a client component is a build error, and one
+ * whose message names the marker package rather than the line that caused it.
+ * `leads-print.test.ts` asserts that boundary, because `vitest.config` aliases
+ * `server-only` away and so this suite would not otherwise catch it. These
+ * re-exports are for the two SERVER pages, so a page asks one module for
+ * anything leads-shaped.
  *
  * What is NOT re-exported is anything that reads a database. `myLeads()` above
- * is still the only rep-facing read, and the filters are still applied to the
- * array it returned — which is what makes the mask hold through them. See the
- * new module's header for why that means a masked mobile can never become an
- * option or match a search, and why neither side needs an `if (lead.masked)`.
+ * is still the only rep-facing read, and the filtering and the sorting are both
+ * applied to the array it returned — which is what makes the mask hold through
+ * them. See the pure module's header for why that means a masked mobile can
+ * never become a filter option, match a search, or be sorted by.
  */
 export type {
+  LeadColumnDef,
+  LeadColumnField,
+  LeadColumnKey,
   LeadFilterFieldDef,
   LeadFilterField,
   LeadFilterKey,
@@ -210,22 +221,39 @@ export type {
   LeadFilterRow,
   LeadFilters,
   LeadSearchField,
+  LeadSort,
+  LeadSortDirection,
+  LeadTableRow,
 } from "@/lib/validation/lead-filters";
 
 export {
+  DEFAULT_LEAD_SORT,
+  LEAD_COLUMNS,
+  LEAD_COLUMN_KEYS,
   LEAD_FILTER_FIELDS,
+  LEAD_HIDEABLE_COLUMNS,
   LEAD_SEARCH_FIELDS,
+  LEAD_SORTABLE_COLUMNS,
+  LEAD_SORT_DIRECTIONS,
+  blankLeadColumns,
   describeLeadFilters,
   emptyLeadFilters,
   filterLeads,
+  leadColumnIsSortable,
   leadFieldOptions,
   leadFilterOptions,
   leadFilterParams,
   leadFiltersActive,
   leadFiltersActiveCount,
   leadProgramOptions,
+  leadSortHref,
   leadSourceOptions,
+  leadViewHref,
+  leadViewParams,
+  nextLeadSortDirection,
   readLeadFilters,
+  readLeadSort,
+  sortLeads,
 } from "@/lib/validation/lead-filters";
 
 /* ------------------------------------------------------------------ */

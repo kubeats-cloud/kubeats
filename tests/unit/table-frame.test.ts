@@ -46,7 +46,6 @@ const DEAD_TABLE = "components/report/institute-activity-table.tsx";
 
 const TABLES = [
   "app/(app)/assign/page.tsx",
-  "app/(app)/leads/page.tsx",
   /*
    * ⚠ THE TWO PRINT SURFACES ARE ON THIS LIST ON PURPOSE, and the instinct to
    * leave them off is worth naming. `.table-frame` is a bounded scroll box, and
@@ -80,6 +79,22 @@ const TABLES = [
    */
   "components/leads/lead-target-upload-form.tsx",
   "components/leads/source-mapping-panel.tsx",
+  /*
+   * The rep's own leads table. It MOVED HERE from `app/(app)/leads/page.tsx`,
+   * which is why that page is no longer on this list and no longer has a
+   * `<table>` in it: the column picker remembers what a reader folded away in
+   * their own browser's localStorage, so the table had to become a client
+   * component (see `leads-table.tsx` and `table-view.ts`). The page kept the
+   * data — the rows, the filtering, the sorting and the pagination are all
+   * still server-side.
+   *
+   * It is on this list for the reason the list exists, and the move is exactly
+   * the moment the rule earns its keep: a table relocated into a new file is
+   * indistinguishable, to everything except this check, from a table that
+   * quietly shipped the old inert header. It also freezes its first column, so
+   * it needs `stickyFirstColumn` as well as the frame.
+   */
+  "components/leads/leads-table.tsx",
   "components/report/activity-grid-table.tsx",
   "components/report/daily-status-history.tsx",
   "components/report/daily-status-report-table.tsx",

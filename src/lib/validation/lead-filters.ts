@@ -438,3 +438,400 @@ export function leadSourceOptions(leads: readonly LeadFilterRow[]): string[] {
 export function leadProgramOptions(leads: readonly LeadFilterRow[]): string[] {
   return leadFieldOptions(leads, "program");
 }
+
+/* ------------------------------------------------------------------ */
+/* The screen's columns: which exist, which can be folded, which sort  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The rep table's sixteen columns.
+ *
+ * ⚠ THIS IS DATA ABOUT THE COLUMNS, NOT THE COLUMNS THEMSELVES. The `<th>` and
+ * `<td>` markup stays written out literally in `components/leads/leads-table.tsx`
+ * and in `/leads/print`, and this table carries only what CODE needs to know
+ * about each one: the storage key the column picker remembers it by, the
+ * `MyLead` fields that decide whether it is blank throughout, which field it
+ * sorts on, and whether it may be folded away or sorted at all.
+ *
+ * Writing the markup out rather than mapping this list is deliberate and is not
+ * laziness. Three reasons, in order of how much they would cost to get wrong:
+ *
+ *   1. `leads-print.test.ts` asserts the HEADINGS and their ORDER against the
+ *      source text of both tables — `>\s*Registration Date\s*<` and the
+ *      position of each — because the screen and the printout being a different
+ *      document from each other is a failure nobody notices until a rep
+ *      compares the two. A mapped `{col.label}` satisfies none of those
+ *      regexes: the heading would exist only as `label: "…"` in this file, and
+ *      the ORDER of the printed columns would no longer be visible anywhere in
+ *      the thing that prints them.
+ *   2. The cells are not uniform. City / State composes two fields, Mobile and
+ *      Email render "Hidden" from the row's own mask flag, and Name is the
+ *      frozen column with a width and a truncation of its own. A map would need
+ *      a branch per column inside it, which is the same markup with a layer of
+ *      indirection on top.
+ *   3. The printout renders ALL SIXTEEN unconditionally and has no picker, no
+ *      freeze and no sort. It shares the column ORDER with the screen and
+ *      nothing else, so a shared renderer would be a component with a mode
+ *      switch rather than one less copy.
+ *
+ * The duplication that leaves — a label here and the same words in the markup —
+ * is tied down by `leads-table.test.ts`, which asserts every label in this
+ * table is a rendered heading in the component. That is the check worth having:
+ * a picker offering "Verification" for a column headed "Verified" is the drift
+ * this risks, and it is cheap to catch.
+ *
+ * ORDER IS RENDER ORDER, and it is the client's own export order with Name
+ * first and the contact pair last. See `leads-table.tsx` for why the pair stays
+ * last, and the two `hideable: false` entries below for why neither of them nor
+ * Name can be folded away.
+ */
+export interface LeadColumnDef {
+  /** Storage key for the column picker, and the `?sort=` value. */
+  readonly key: string;
+  /** The heading. Must match the `<th>` the table renders. */
+  readonly label: string;
+  /**
+   * The `MyLead` fields this column DISPLAYS.
+   *
+   * A list because City / State shows two, and "is this column blank for every
+   * one of this rep's leads?" has to mean both of them — a column folded away
+   * for being empty while it had states in it would be a column of data a rep
+   * cannot see and was never told about.
+   */
+  readonly fields: readonly string[];
+  /** The field it orders by. Null when the column cannot be sorted. */
+  readonly sortField: string | null;
+  /**
+   * Whether the picker may fold it away, and whether "blank throughout" hides
+   * it. False for the three that must always be on screen.
+   */
+  readonly hideable: boolean;
+}
+
+export const LEAD_COLUMNS = [
+  /*
+   * ⚠ NAME IS NEVER HIDEABLE. It is the frozen column and the only thing that
+   * identifies a row, so folding it away leaves a table of attributes belonging
+   * to nobody — the same rule, for the same reason, that keeps "Institute" out
+   * of the registry's picker (`institutes-browser.tsx`).
+   */
+  { key: "name", label: "Name", fields: ["name"], sortField: "name", hideable: false },
+  { key: "location", label: "City / State", fields: ["city", "state"], sortField: "city", hideable: true },
+  { key: "source", label: "Source", fields: ["sourceName"], sortField: "sourceName", hideable: true },
+  { key: "program", label: "Program", fields: ["programs"], sortField: "programs", hideable: true },
+  { key: "payment", label: "Payment", fields: ["paymentStatus"], sortField: "paymentStatus", hideable: true },
+  { key: "admission", label: "Admission", fields: ["admissionStatus"], sortField: "admissionStatus", hideable: true },
+  /*
+   * ⚠ REGISTRATION DATE IS THE ONE HIDEABLE COLUMN THAT DOES NOT SORT, and that
+   * is about honesty rather than effort. Migration 0081 stores it as TEXT
+   * because Meritto writes whatever the report author's locale produced, so the
+   * values are strings like "28/11/2026" — and sorting those as strings orders
+   * them by DAY OF MONTH. A header that offers to sort and then produces a
+   * meaningless order is worse than a header that does not offer: the reader
+   * cannot tell the difference from a glance at fifteen rows. Parsing it is not
+   * the fix either, for the reason 0081 gives for the column's type; the fix
+   * would be the client exporting an unambiguous format.
+   */
+  { key: "registrationDate", label: "Registration Date", fields: ["registrationDate"], sortField: null, hideable: true },
+  { key: "formInitiated", label: "Form Initiated", fields: ["formInitiated"], sortField: "formInitiated", hideable: true },
+  { key: "verification", label: "Verification", fields: ["verificationStatus"], sortField: "verificationStatus", hideable: true },
+  { key: "applicationId", label: "Application ID", fields: ["applicationId"], sortField: "applicationId", hideable: true },
+  { key: "counsellorStatus", label: "Counsellor Status", fields: ["counsellorStatus"], sortField: "counsellorStatus", hideable: true },
+  { key: "counsellorName", label: "Counsellor Name", fields: ["counsellorName"], sortField: "counsellorName", hideable: true },
+  { key: "examGiven", label: "Exam Given", fields: ["examGiven"], sortField: "examGiven", hideable: true },
+  { key: "interviewGiven", label: "Interview Given", fields: ["interviewGiven"], sortField: "interviewGiven", hideable: true },
+  /*
+   * ⚠ THE CONTACT PAIR: NEVER HIDDEN, NEVER SORTED, AND BOTH FOR MASKING
+   * REASONS.
+   *
+   * NOT HIDEABLE because they are the two columns that can read "Hidden", and
+   * "blank throughout" would hide exactly the wrong thing: a rep every one of
+   * whose sources is masked has both columns full of the word Hidden and no
+   * number in either — the all-blank rule reads the VALUE, which is null for a
+   * masked row, so it would fold both away and the rep would lose the only
+   * thing on screen telling them an admin withheld the contact details rather
+   * than the spreadsheet never having had them. That distinction is the entire
+   * reason `masked` is carried to the browser.
+   *
+   * NOT SORTABLE because ordering by a column whose value is null for some rows
+   * and not others is an order that cannot be explained on screen — every
+   * masked row collapses into one block at the end, which looks like a bug. It
+   * leaks nothing (the mask is already visible as the word Hidden) and it
+   * answers no question a rep has: a phone number is something you look up, not
+   * an axis you read a list along.
+   */
+  { key: "mobile", label: "Mobile", fields: ["mobile"], sortField: null, hideable: false },
+  { key: "email", label: "Email", fields: ["email"], sortField: null, hideable: false },
+] as const satisfies readonly LeadColumnDef[];
+
+export type LeadColumnKey = (typeof LEAD_COLUMNS)[number]["key"];
+
+/** Every `MyLead` field some column displays. */
+export type LeadColumnField = (typeof LEAD_COLUMNS)[number]["fields"][number];
+
+/**
+ * What the table needs of a row: the two keys it renders from, plus the cells.
+ *
+ * ⚠ A STRUCTURAL CONTRACT, SO THE TABLE COMPONENT NEED NOT IMPORT `MyLead`.
+ * That type lives in `lib/leads.ts`, which carries `import "server-only"` — and
+ * `leads-table.tsx` is a client component, so importing from there would be a
+ * build error naming the marker package rather than the line that caused it.
+ * `MyLead` satisfies this, which TypeScript checks at the call site.
+ */
+export type LeadTableRow = {
+  readonly id: string;
+  readonly masked: boolean;
+} & { readonly [K in LeadColumnField]: string | null };
+
+/** Every column key, for `useTableView`'s hidden count. */
+export const LEAD_COLUMN_KEYS: readonly LeadColumnKey[] = LEAD_COLUMNS.map(
+  (column) => column.key,
+);
+
+/** The columns the picker may offer — everything but Name and the contact pair. */
+export const LEAD_HIDEABLE_COLUMNS = LEAD_COLUMNS.filter(
+  (column) => column.hideable,
+);
+
+/**
+ * Which columns carry nothing at all for this rep.
+ *
+ * ⚠ COMPUTED OVER THE REP'S FULL SET, NEVER THE FILTERED PAGE, and the caller
+ * is what has to get that right. Over one page of fifteen rows a column would
+ * appear and disappear as the reader paged or filtered — a table whose shape
+ * moves under you — and a column that is blank on page one is routinely full on
+ * page four. Over the whole snapshot it is a stable fact about the rep's data.
+ *
+ * ⚠ ANY NON-BLANK VALUE KEEPS A COLUMN. The test is not "mostly empty"; it is
+ * "empty for every single lead". One lead with an interview recorded is reason
+ * enough to show the column for all of them, with an em dash in the other
+ * fourteen rows — because the alternative is data on the rep's own screen that
+ * they cannot see and were not told about.
+ *
+ * ⚠ AND IT IS A DEFAULT, NOT A PERMISSION. It is handed to `useTableView()` as
+ * `defaultHidden`, so the column stays in the picker and is one tick away, and
+ * the moment an upload carries a value it stops being hidden for everybody at
+ * once with nothing to switch on. `table-view.ts`'s header makes the same point
+ * from the storage side and is worth reading before changing either: hiding a
+ * column changes what is DRAWN and nothing else.
+ *
+ * The three non-hideable columns are never returned, however blank they look —
+ * see `LEAD_COLUMNS` for why the contact pair in particular must not be folded
+ * away by this rule.
+ */
+export function blankLeadColumns(
+  leads: readonly LeadTableRow[],
+): LeadColumnKey[] {
+  /*
+   * ⚠ NO ROWS HIDES NOTHING, AND THIS GUARD IS NOT REDUNDANT. `[].every()` is
+   * TRUE for every predicate, so without it a rep with no leads at all is told
+   * that all thirteen columns are blank throughout — "there is no evidence of a
+   * value" read as "there is evidence of no value". It does not show today,
+   * because `/leads` renders its empty state instead of a table for that rep,
+   * which is exactly what would make it a surprise later: the first caller to
+   * render this table over an empty set gets a table with three columns and no
+   * explanation.
+   */
+  if (leads.length === 0) return [];
+
+  return LEAD_HIDEABLE_COLUMNS.filter((column) =>
+    leads.every((lead) =>
+      column.fields.every(
+        (field) => !present(lead[field as keyof LeadTableRow] as string | null),
+      ),
+    ),
+  ).map((column) => column.key);
+}
+
+/* ------------------------------------------------------------------ */
+/* Sorting                                                             */
+/* ------------------------------------------------------------------ */
+
+export const LEAD_SORT_DIRECTIONS = ["asc", "desc"] as const;
+export type LeadSortDirection = (typeof LEAD_SORT_DIRECTIONS)[number];
+
+export interface LeadSort {
+  key: LeadColumnKey;
+  dir: LeadSortDirection;
+}
+
+/**
+ * Name, ascending — which is deliberately the order `my_leads()` already
+ * returns rows in (`order by l.name nulls last, l.id`).
+ *
+ * That makes the default sort a no-op rather than a second opinion: an
+ * unsorted-looking `/leads` is in exactly the order it was before this pass,
+ * and `leadViewParams()` emits no `?sort=` for it, so the common URL stays
+ * clean and the default cannot drift away from the database's.
+ */
+export const DEFAULT_LEAD_SORT: LeadSort = { key: "name", dir: "asc" };
+
+/** The columns a header may sort by. */
+export const LEAD_SORTABLE_COLUMNS = LEAD_COLUMNS.filter(
+  (column) => column.sortField !== null,
+);
+
+const sortFieldFor = (key: string): string | null =>
+  LEAD_COLUMNS.find((column) => column.key === key)?.sortField ?? null;
+
+/** Whether a header should offer to sort. */
+export function leadColumnIsSortable(key: string): boolean {
+  return sortFieldFor(key) !== null;
+}
+
+/**
+ * The sort the URL asks for, or the default.
+ *
+ * ⚠ VALIDATED AGAINST THE COLUMN TABLE RATHER THAN TRUSTED. `?sort=mobile`
+ * names a real column that deliberately does not sort, and `?sort=nonsense`
+ * names nothing — both fall back to the default rather than producing an
+ * un-ordered list or throwing, because this value arrives from an address bar
+ * and a bookmark is allowed to be stale. Same for the direction.
+ */
+export function readLeadSort(
+  searchParams: Record<string, SearchParamValue>,
+): LeadSort {
+  const rawKey = searchParams.sort;
+  const rawDir = searchParams.dir;
+  const key =
+    typeof rawKey === "string" && leadColumnIsSortable(rawKey)
+      ? (rawKey as LeadColumnKey)
+      : DEFAULT_LEAD_SORT.key;
+  const dir =
+    typeof rawDir === "string" &&
+    (LEAD_SORT_DIRECTIONS as readonly string[]).includes(rawDir)
+      ? (rawDir as LeadSortDirection)
+      : DEFAULT_LEAD_SORT.dir;
+  return { key, dir };
+}
+
+/**
+ * Where a header should point to sort by its own column.
+ *
+ * The active column REVERSES; every other column starts at the direction that
+ * is useful first — which here is ascending for all of them, because every
+ * sortable column on this table is text and A–Z is what a reader means by
+ * sorting a name, a city or a status. `pipeline-report.ts`'s version of this
+ * starts a COUNT column descending ("who has the most" being the question a
+ * reader taps a number for); there are no counts on this table, so that branch
+ * has nothing to apply to.
+ */
+export function nextLeadSortDirection(
+  key: string,
+  current: LeadSort,
+): LeadSortDirection {
+  if (current.key === key) return current.dir === "asc" ? "desc" : "asc";
+  return "asc";
+}
+
+/**
+ * The rows in the reader's order.
+ *
+ * ⚠ CALLED BEFORE PAGINATION, AND THAT IS THE CALLER'S JOB TO GET RIGHT.
+ * Sorting the fifteen rows of one page would order each page within itself and
+ * leave the pages in the old order — so "sorted by city" would mean the first
+ * fifteen names alphabetically, arranged by city. The whole filtered set is
+ * sorted and then sliced; `leads-table.test.ts` asserts that with a set bigger
+ * than a page.
+ *
+ * ⚠ BLANKS LAST IN BOTH DIRECTIONS, which is the one rule that is not a
+ * reversal. Reversing them would put a screenful of em dashes at the top of a
+ * descending sort, which is never what a reader asking for an order wants — and
+ * it is the same choice `my_leads()` makes in SQL with `nulls last`. The
+ * direction orders the VALUES; the blanks are not values.
+ *
+ * Tie-broken by `id` so the order is TOTAL and therefore stable: two leads with
+ * the same city must not swap places between two renders of the same page, and
+ * `Array.prototype.sort` being stable does not help when the input order itself
+ * came from a previous sort.
+ */
+export function sortLeads<T extends LeadTableRow>(
+  leads: readonly T[],
+  sort: LeadSort,
+): T[] {
+  const field = sortFieldFor(sort.key);
+  // An unsortable or unknown key leaves the order alone rather than inventing
+  // one. `readLeadSort()` should already have prevented this; a direct caller
+  // passing a bad key gets the rows as they came.
+  if (!field) return [...leads];
+
+  const factor = sort.dir === "desc" ? -1 : 1;
+  return [...leads].sort((a, b) => {
+    const left = a[field as keyof T] as string | null;
+    const right = b[field as keyof T] as string | null;
+    const leftHas = present(left);
+    const rightHas = present(right);
+    if (!leftHas && !rightHas) return a.id.localeCompare(b.id);
+    if (!leftHas) return 1;
+    if (!rightHas) return -1;
+    const compared = left.localeCompare(right, undefined, {
+      // So "APP-2" sorts before "APP-10" rather than after it, and a city list
+      // is not reordered by case.
+      numeric: true,
+      sensitivity: "base",
+    });
+    if (compared !== 0) return compared * factor;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* The URL both screens share                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Everything that decides WHAT a reader is looking at: the filters and the
+ * order.
+ *
+ * ⚠ THIS, NOT `leadFilterParams()`, IS WHAT EVERY LINK AND EVERY PUSH IS BUILT
+ * FROM, and the reason is a bug it would otherwise be very easy to ship: the
+ * filter panel rebuilds the whole URL on every change, so a panel that built it
+ * from the filters alone would SILENTLY DROP THE SORT the moment a reader
+ * ticked a city. Same for the pager, the Download PDF link and Clear all. One
+ * builder for all of them means the two halves of "what am I looking at" cannot
+ * come apart.
+ *
+ * The sort is omitted when it is the default, so a clean `/leads` has no query
+ * string at all and the common case keeps one cache key.
+ *
+ * `page` is deliberately NOT here — a filter or a sort change resets to page
+ * one, and the printout has no pages. `/leads`'s pager appends it itself.
+ */
+export function leadViewParams(
+  filters: LeadFilters,
+  sort: LeadSort = DEFAULT_LEAD_SORT,
+): [string, string][] {
+  const params = leadFilterParams(filters);
+  if (sort.key !== DEFAULT_LEAD_SORT.key || sort.dir !== DEFAULT_LEAD_SORT.dir) {
+    params.push(["sort", sort.key]);
+    params.push(["dir", sort.dir]);
+  }
+  return params;
+}
+
+/** `/leads` with these filters and this order. */
+export function leadViewHref(
+  filters: LeadFilters,
+  sort: LeadSort = DEFAULT_LEAD_SORT,
+): string {
+  const query = new URLSearchParams(leadViewParams(filters, sort)).toString();
+  return query ? `/leads?${query}` : "/leads";
+}
+
+/**
+ * Where one header's sort link points: the same view, ordered by that column.
+ *
+ * Null for a column that does not sort, which is what `headerLabel()`'s
+ * `sortHrefFor` contract uses to render plain text instead of a link.
+ */
+export function leadSortHref(
+  key: string,
+  filters: LeadFilters,
+  current: LeadSort,
+): string | null {
+  if (!leadColumnIsSortable(key)) return null;
+  return leadViewHref(filters, {
+    key: key as LeadColumnKey,
+    dir: nextLeadSortDirection(key, current),
+  });
+}

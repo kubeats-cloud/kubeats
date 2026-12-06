@@ -13,8 +13,10 @@ import { formatDateTime } from "@/lib/dates";
 import {
   describeLeadFilters,
   filterLeads,
-  leadFilterParams,
+  leadViewParams,
   readLeadFilters,
+  readLeadSort,
+  sortLeads,
 } from "@/lib/leads";
 import { myLeads } from "@/lib/leads";
 
@@ -121,6 +123,15 @@ export default async function LeadsPrintPage(props: PageProps<"/leads/print">) {
    * `first()`-style reader would have silently truncated to one value.
    */
   const filters = readLeadFilters(searchParams);
+  /*
+   * ⚠ THE ORDER IS READ AND APPLIED HERE TOO, or the sheet is the right ROWS in
+   * the wrong SEQUENCE. A rep who sorted by city and then printed would get a
+   * PDF ordered by name, which is a subtler version of the same failure as a
+   * filter the printout ignores: the document does not match the screen it was
+   * launched from, and nothing on the paper says so. The list carries `?sort=`
+   * and `?dir=` into this query string through `leadViewParams()`.
+   */
+  const sort = readLeadSort(searchParams);
 
   const result = await myLeads();
   if (!result.ok) {
@@ -132,13 +143,23 @@ export default async function LeadsPrintPage(props: PageProps<"/leads/print">) {
     );
   }
 
-  const leads = filterLeads(result.leads, filters);
+  /*
+   * Filtered then sorted, the same two calls in the same order as the list —
+   * which is what makes "filter, then download" and "sort, then download" one
+   * promise rather than two approximations. No slice: see the header for why
+   * the printout is deliberately unpaginated.
+   */
+  const leads = sortLeads(filterLeads(result.leads, filters), sort);
   // Off the UNFILTERED set: the "updated" line describes the upload, not the
   // filter, and would otherwise vanish on a search that matched nothing.
   const uploadedAt = result.leads[0]?.uploadedAt ?? null;
+  /*
+   * Back to the list exactly as it was — filters AND order. Built from the
+   * shared builder, so "back" cannot land the reader on a differently-ordered
+   * screen from the one they printed.
+   */
   const backHref = (() => {
-    const params = leadFilterParams(filters);
-    const query = new URLSearchParams(params).toString();
+    const query = new URLSearchParams(leadViewParams(filters, sort)).toString();
     return query ? `/leads?${query}` : "/leads";
   })();
   /*
