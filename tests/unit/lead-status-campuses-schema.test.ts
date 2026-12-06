@@ -539,7 +539,21 @@ describe("student lead config server wiring", () => {
   it("inherits the admin gate from /settings and adds no route entry", () => {
     const nav = read("src/lib/nav.ts");
     expect(nav).toContain('"/settings"');
-    expect(nav).not.toContain("student-leads");
+    /*
+     * ⚠ THE ADMIN SETTINGS ROUTE, NOT THE REP TAB. This read
+     * `not.toContain("student-leads")` until Pass 2, which was right when
+     * nothing in the module had a tab and wrong the moment the rep's own
+     * `/student-leads` pipeline earned the ninth one — two different routes
+     * that happen to share a word.
+     *
+     * What this test is actually about is unchanged and is asserted below:
+     * `/settings/student-leads` needs no nav entry and no ADMIN_ONLY_PATHS
+     * entry of its own, because `/settings` is already in that list and
+     * `matches()` is prefix-based with a `/` boundary, so proxy.ts gates the
+     * whole subtree.
+     */
+    expect(nav).not.toContain("/settings/student-leads");
+    expect(read("src/lib/nav.ts")).toContain('"/settings",');
     expect(read("src/app/(app)/settings/layout.tsx")).toContain(
       "if (!isAdmin(user)) notFound()",
     );

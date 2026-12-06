@@ -151,6 +151,26 @@ export function isTeamLead(user: CurrentUser | null): boolean {
 }
 
 /**
+ * True only when a profile row was actually read and says `rep`.
+ *
+ * ⚠ IT IS NOT `!isStaff()`, AND THE DIFFERENCE IS THE DEGRADATION RULE.
+ * `getCurrentUser()` falls back to `rep` when the profile cannot be read, so
+ * "not staff" is true for an unreadable profile as well as for a real rep —
+ * and this returns false for the first. A gate written as `!isStaff()` admits
+ * somebody whose role nobody could establish; this one admits only somebody
+ * the database said is a rep. `isAdmin()` and `isTeamLead()` carry the same
+ * `profileStatus === "ready"` for the same reason.
+ *
+ * The database's twin is `public.is_rep()` (0041), which 0042 and 0088 both
+ * use for the half this is for: a team lead HAS a campus, so a policy keyed on
+ * `auth.uid()` plus a campus would otherwise let a supervisor create fieldwork
+ * naming themselves.
+ */
+export function isRep(user: CurrentUser | null): boolean {
+  return user?.profileStatus === "ready" && user.role === "rep";
+}
+
+/**
  * Admin OR team lead — the workspace roles, as opposed to the field role.
  *
  * Most call sites that ask `isAdmin()` today are really asking "is this person

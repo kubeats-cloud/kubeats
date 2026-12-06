@@ -94,15 +94,44 @@ describe("navItemsFor", () => {
   });
 
   it("keeps every bar small enough to sit in a phone's thumb bar", () => {
-    // Eight for a rep: Slabs earned the seventh, Leads the eighth. The
-    // institute page still mounts the same Slabs panel; that tab is the direct
-    // way in. Leads has nowhere else it could hang off — Institutes is the
-    // registry of schools and a lead is an individual enquirer — and calling
-    // one is daily work, which is the test a tab has to pass. An admin's Slabs
-    // took Assign's slot, so their bar stays at eight; a team lead does not
-    // decide slabs (FO037) and has no Slabs tab, and reads no raw leads.
-    expect(REP_NAV).toHaveLength(8);
+    /*
+     * NINE FOR A REP, AND NINE IS THE CEILING. Slabs earned the seventh, the
+     * Meritto Leads list the eighth, and the rep's own Student Leads pipeline
+     * the ninth. Each passed the same test: it is something a rep reaches for
+     * several times a day from wherever they are standing, and there is
+     * nowhere else it could hang off.
+     *
+     * ⚠ THE TWO "LEADS" TABS ARE NOT A DUPLICATE. `/leads` is the Meritto
+     * snapshot — an admin uploads it, it is fully replaced on every upload,
+     * and a rep can only read it (`leads_select` is a bare `is_admin()`,
+     * 0078). `/student-leads` is the rep's OWN pipeline: they create the rows,
+     * they own them, the rows persist, and a status change opens or closes a
+     * follow-up. Two tables, two lifecycles.
+     *
+     * ⚠ AND A TENTH WOULD BREAK THE RULE THIS TEST IS FOR, not stretch it. At
+     * 390px nine tabs give each about 43px, which is already at the 44px
+     * tap-target floor with the label ellipsised. The next thing that wants a
+     * tab takes something else's place or sits a tap deeper — which is what
+     * /data, /report, /materials/manage, /leads/manage and
+     * /settings/student-leads all do.
+     *
+     * An admin's Slabs took Assign's slot, so their bar stays at eight; a team
+     * lead does not decide slabs (FO037) and reads no raw leads.
+     */
+    expect(REP_NAV).toHaveLength(9);
     expect(REP_NAV.map((item) => item.href)).toContain("/leads");
+    expect(REP_NAV.map((item) => item.href)).toContain("/student-leads");
+    /*
+     * ⚠ NOT REP-ONLY, DELIBERATELY, which is the one place it differs from
+     * `/leads`. That route is anchored in REP_ONLY_PATTERNS because an admin
+     * reaching it would correctly see nothing and read that as broken. Pass 4
+     * puts the staff report on this one, and `student_leads_select` already
+     * narrows rows through `supervises()` — so a team lead opening it sees
+     * their own reps' leads, which is the right answer and needs no edge rule.
+     */
+    expect(isRepOnlyPath("/student-leads")).toBe(false);
+    expect(isAdminOnlyPath("/student-leads")).toBe(false);
+    expect(isStaffOnlyPath("/student-leads")).toBe(false);
     // The admin half is deliberately NOT a tab: an upload happens when an
     // export arrives, not daily, so /leads/manage sits at Settings' distance
     // like /data and /materials/manage.

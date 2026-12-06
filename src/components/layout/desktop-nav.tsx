@@ -6,6 +6,7 @@ import {
   Building2Icon,
   ClipboardCheckIcon,
   ClipboardListIcon,
+  GraduationCapIcon,
   ClockIcon,
   ChartColumnIcon,
   DatabaseIcon,
@@ -43,6 +44,15 @@ const ICONS: Record<NavIconName, LucideIcon> = {
   // gets this tab where a rep gets `leads`, and the two must not be mistaken
   // for each other at 20px.
   "leads-report": ClipboardListIcon,
+  /*
+   * The rep's OWN student pipeline, which must not be mistaken for `leads`
+   * above at 20px on a phone. A mortarboard, because the row is a STUDENT
+   * enquiring about a programme - where `leads` is a person on a Meritto
+   * export and `team` is a colleague. Three people-shaped screens, three
+   * different glyphs, which is the rule the `leads` / `leads-report` pair
+   * already set.
+   */
+  "student-leads": GraduationCapIcon,
   settings: SettingsIcon,
   // The admin workspace. Each one names what the screen is for rather than
   // decorating it: a checked clipboard for reading the team's work, a paper

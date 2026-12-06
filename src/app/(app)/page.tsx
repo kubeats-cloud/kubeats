@@ -8,6 +8,7 @@ import { ErrorState } from "@/components/states";
 import { AlertBanner } from "@/components/dashboard/alert-banner";
 import { DailyPlan } from "@/components/dashboard/daily-plan";
 import { TodaySnapshot } from "@/components/dashboard/today-snapshot";
+import { StudentFollowUps } from "@/components/dashboard/student-follow-ups";
 import { countHeldVisits } from "@/lib/dashboard-metrics";
 import { DailyStatusToggle } from "@/components/report/daily-status-toggle";
 import { MetricList } from "@/components/weekly/metric-list";
@@ -20,6 +21,7 @@ import { countMyInstitutes } from "@/lib/institutes";
 import { listStatusCatalogue } from "@/lib/statuses";
 import { SEED_STATUS_CATALOGUE } from "@/lib/validation/institute";
 import { settled } from "@/lib/errors";
+import { getStudentFollowUps } from "@/lib/student-leads";
 import {
   getTodayPlan,
   listFollowUpTasks,
@@ -130,6 +132,7 @@ export default async function DashboardPage(props: PageProps<"/">) {
     alerts,
     totalInstitutes,
     todayStatus,
+    studentFollowUps,
   ] = await Promise.all([
     staff
       ? Promise.resolve({ ok: true as const, entries: [] })
@@ -218,6 +221,27 @@ export default async function DashboardPage(props: PageProps<"/">) {
             error: "We could not load today's status just now.",
           },
           "dashboard:daily-status",
+        ),
+    /*
+     * 0088 - the rep's own student follow-ups, for the section below the daily
+     * plan. Skipped for staff exactly like every other rep-only fetch above:
+     * their landing screen is supervision, and `getStudentFollowUps()` asks
+     * "what does THIS member owe", which told back to an admin would be their
+     * own empty list rather than the team's.
+     *
+     * `settled()` like the rest, so an unreachable table empties this one
+     * section rather than replacing the whole Dashboard with an error - the
+     * reason stated at the head of this block.
+     */
+    staff
+      ? Promise.resolve(null)
+      : settled(
+          getStudentFollowUps(user.id),
+          {
+            ok: false as const,
+            error: "We could not load your student follow-ups.",
+          },
+          "dashboard:student-follow-ups",
         ),
   ]);
 
@@ -340,6 +364,29 @@ export default async function DashboardPage(props: PageProps<"/">) {
           ) : (
             <ErrorState message="We could not load today's plan. Please try again in a moment." />
           )}
+
+          {/*
+            ⚠ A SIBLING OF THE DAILY PLAN, NOT A SECTION INSIDE IT. The
+            institute Follow-up calls live in `DailyPlan` because they hang off
+            the same `follow_up_tasks` row the plan can turn into a visit;
+            these are owed to a PERSON rather than to a school, come from
+            `student_follow_ups` (0088), and have no check-in, no photo and no
+            plan row. One list holding both would mean a Check-in button that
+            had to know which of two tables a row came from. The same call
+            `follow-up-calls.tsx` records for meetings.
+          */}
+          {studentFollowUps &&
+            (studentFollowUps.ok ? (
+              <>
+                <SectionTitle className="mt-8">Student follow-ups</SectionTitle>
+                <StudentFollowUps model={studentFollowUps.model} />
+              </>
+            ) : (
+              <>
+                <SectionTitle className="mt-8">Student follow-ups</SectionTitle>
+                <ErrorState message={studentFollowUps.error} />
+              </>
+            ))}
         </>
       )}
 

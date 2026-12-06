@@ -95,6 +95,20 @@ const TABLES = [
    * it needs `stickyFirstColumn` as well as the frame.
    */
   "components/leads/leads-table.tsx",
+  /*
+   * The rep's own student-lead pipeline (0088). On this list for the reason
+   * the list exists — a new table must not quietly ship the old inert header —
+   * and it freezes its first column, so it needs `stickyFirstColumn` as well
+   * as the frame.
+   *
+   * ⚠ IT IS NOT `leads-table.tsx`'S TWIN, however similar the markup reads.
+   * That table holds one Meritto snapshot and filters it in memory; this one
+   * is paged and filtered in Postgres, because `student_leads` grows for ever
+   * and a filter computed from the fifteen rows on screen cannot find the rows
+   * that are not on it. What the two genuinely share is this frame, the `p-0`
+   * plus inner-span width recipe for the frozen cell, and the column picker.
+   */
+  "components/student-leads/student-leads-table.tsx",
   "components/report/activity-grid-table.tsx",
   "components/report/daily-status-history.tsx",
   "components/report/daily-status-report-table.tsx",
@@ -229,6 +243,11 @@ describe("every live table renders inside the frame", () => {
       "components/report/daily-status-report-table.tsx",
       "components/report/rep-institute-table.tsx",
       "components/weekly/admin-target-roster.tsx",
+      // 0088. Ten columns of a growing pipeline, so Student Name is frozen —
+      // and the body cell carries its own OPAQUE background, because a
+      // translucent one lets the rows scrolling underneath show through the
+      // frozen column. The Rep Activity grid learned that the hard way.
+      "components/student-leads/student-leads-table.tsx",
     ]) {
       const source = read(path);
       expect(source, path).toMatch(/<TableFrame[^>]*stickyFirstColumn/);

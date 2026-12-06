@@ -1,0 +1,189 @@
+import Link from "next/link";
+import { notFound, redirect } from "next/navigation";
+import { ArrowLeftIcon } from "lucide-react";
+import { PageHeader } from "@/components/page-header";
+import { SectionTitle } from "@/components/section-title";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { StudentLeadForm } from "@/components/student-leads/student-lead-form";
+import { StudentLeadTimeline } from "@/components/student-leads/student-lead-timeline";
+import { StudentStatusChange } from "@/components/student-leads/student-status-change";
+import { getCurrentUser, isStaff } from "@/lib/auth";
+import { formatDate, formatDateTime } from "@/lib/dates";
+import { settled } from "@/lib/errors";
+import {
+  getStudentLead,
+  listStudentLeadCatalogue,
+  listStudentLeadHistory,
+} from "@/lib/student-leads";
+import { EMPTY_STUDENT_LEAD_CATALOGUE } from "@/lib/validation/student-lead";
+
+export const metadata = { title: "Student lead" };
+
+/**
+ * One student lead: where it stands, how to move it, and everything that has
+ * happened to it.
+ *
+ * ⚠ `notFound()` FOR A LEAD RLS DID NOT RETURN, and that is the whole access
+ * check. `student_leads_select` (0088) decides whether the row comes back at
+ * all — a rep gets their own, a team lead their reps', an admin everyone's —
+ * so a null here means "not yours" and "does not exist" indistinguishably,
+ * which is the right answer: telling the two apart would turn this route into
+ * an enumeration oracle over other reps' pipelines. The same reasoning
+ * `/pending/[id]` and the signed-out 404 rule in CLAUDE.md both give.
+ *
+ * ⚠ STAFF READ IT AND DO NOT EDIT IT. `student_leads_update` permits
+ * `is_admin()`, so an admin COULD write — but `update_student_lead()` and
+ * `change_student_lead_status()` are a rep's working controls, and a
+ * supervisor quietly changing a lead's status under its owner is the kind of
+ * edit that shows up later as "I never did that". Pass 3's reassignment is the
+ * sanctioned staff action and it is audited. A team lead is refused outright
+ * by the actions' own gate, so showing them the controls would be showing
+ * buttons that cannot work.
+ */
+export default async function StudentLeadPage(
+  props: PageProps<"/student-leads/[id]">,
+) {
+  const user = await getCurrentUser();
+  if (!user) redirect("/login");
+
+  const { id } = await props.params;
+  const lead = await getStudentLead(id);
+  if (!lead) notFound();
+
+  const staff = isStaff(user);
+  const mine = lead.repId === user.id;
+
+  const [catalogue, history] = await Promise.all([
+    settled(
+      listStudentLeadCatalogue(),
+      EMPTY_STUDENT_LEAD_CATALOGUE,
+      "student-lead:catalogue",
+    ),
+    settled(listStudentLeadHistory(lead.id), [], "student-lead:history"),
+  ]);
+
+  return (
+    <>
+      <PageHeader
+        eyebrow={lead.programName ?? undefined}
+        title={lead.studentName}
+        description={
+          staff && lead.repName
+            ? `Worked by ${lead.repName}.`
+            : "Where this enquiry stands, and what is owed next."
+        }
+      />
+
+      <Button asChild variant="outline" className="mb-6 h-10">
+        <Link href="/student-leads">
+          <ArrowLeftIcon className="size-4" aria-hidden />
+          Back to Student Leads
+        </Link>
+      </Button>
+
+      <Card>
+        <CardContent className="space-y-3 pt-6">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant={toneVariant(lead.statusTone)}>{lead.statusName}</Badge>
+            {lead.subStatusName && (
+              <Badge variant="neutral">{lead.subStatusName}</Badge>
+            )}
+            <Badge variant={lead.statusCategory === "open" ? "warning" : "neutral"}>
+              {lead.statusCategory === "open" ? "Open" : "Closed"}
+            </Badge>
+          </div>
+
+          <dl className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
+            <Fact label="Mobile">
+              {lead.mobile ? (
+                <a
+                  href={`tel:${lead.mobile}`}
+                  className="hover:text-primary underline-offset-4 hover:underline"
+                >
+                  {lead.mobile}
+                </a>
+              ) : null}
+            </Fact>
+            <Fact label="Email">{lead.email}</Fact>
+            <Fact label="Program">{lead.programName}</Fact>
+            <Fact label="Follow-up">
+              {lead.followUpDate ? formatDate(lead.followUpDate) : null}
+            </Fact>
+            <Fact label="Added">{formatDateTime(lead.createdAt)}</Fact>
+            <Fact label="Last updated">{formatDateTime(lead.updatedAt)}</Fact>
+          </dl>
+
+          {lead.remarks && (
+            <div>
+              <p className="text-muted-foreground text-xs">Remarks</p>
+              {/* `whitespace-pre-wrap`, because a rep's notes carry their own
+                  line breaks and collapsing them turns three points into one
+                  paragraph. */}
+              <p className="mt-0.5 text-sm whitespace-pre-wrap">{lead.remarks}</p>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/*
+        THE STATUS CONTROL IS FIRST, ABOVE THE DETAILS FORM, because moving a
+        lead forward is what somebody opens this page to do — correcting a
+        mobile number is the rarer errand. The two are separate controls
+        because 0088 keeps them separate RPCs: a status change runs the
+        follow-up automation and an edit does not.
+      */}
+      {mine && (
+        <>
+          <SectionTitle className="mt-8">Update status</SectionTitle>
+          <Card>
+            <CardContent className="pt-6">
+              <StudentStatusChange
+                leadId={lead.id}
+                catalogue={catalogue}
+                currentStatusId={lead.statusId}
+                currentSubStatusId={lead.subStatusId}
+                currentFollowUpDate={lead.followUpDate}
+              />
+            </CardContent>
+          </Card>
+
+          <SectionTitle className="mt-8">Edit details</SectionTitle>
+          <StudentLeadForm catalogue={catalogue} lead={lead} />
+        </>
+      )}
+
+      <SectionTitle className="mt-8">Activity history</SectionTitle>
+      <Card>
+        <CardContent className="pt-6">
+          <StudentLeadTimeline entries={history} />
+        </CardContent>
+      </Card>
+    </>
+  );
+}
+
+/** One label/value pair, hidden entirely when there is no value. */
+function Fact({
+  label,
+  children,
+}: {
+  label: string;
+  children: React.ReactNode;
+}) {
+  if (children === null || children === undefined || children === "") return null;
+  return (
+    <div>
+      <dt className="text-muted-foreground text-xs">{label}</dt>
+      <dd className="mt-0.5">{children}</dd>
+    </div>
+  );
+}
+
+/** 0087's `lead_statuses_tone_valid` restricts the column to these four. */
+function toneVariant(tone: string): "success" | "warning" | "danger" | "neutral" {
+  return tone === "success" || tone === "warning" || tone === "danger"
+    ? tone
+    : "neutral";
+}

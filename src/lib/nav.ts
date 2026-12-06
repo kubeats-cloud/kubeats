@@ -24,7 +24,8 @@ export type NavIconName =
   | "slabs"
   | "report"
   | "leads"
-  | "leads-report";
+  | "leads-report"
+  | "student-leads";
 
 export interface NavItem {
   href: string;
@@ -76,6 +77,41 @@ export const REP_NAV: NavItem[] = [
    * for the reason stated on ADMIN_NAV below.
    */
   { href: "/leads", label: "Leads", icon: "leads" },
+  /*
+   * The ninth item, and the second that is not fieldwork.
+   *
+   * ⚠ IT IS NOT A SECOND "LEADS" TAB, however much the two labels look alike,
+   * and the distinction is the whole of why both exist. `/leads` is the
+   * MERITTO SNAPSHOT: an admin uploads an export, it fully replaces the
+   * previous one, and a rep reads it. A rep cannot add a row to it, correct
+   * one, or record what happened on a call — `leads_select` is a bare
+   * `is_admin()` (0078) and there is no rep write path at all.
+   * `/student-leads` is the rep's OWN pipeline: they create the rows, they own
+   * them, the rows persist and accumulate, and a status change opens or closes
+   * a follow-up. Two different tables, two different lifecycles, two different
+   * audiences for the word "lead".
+   *
+   * It earns a tab on the same test Slabs passed as the seventh and Leads as
+   * the eighth: adding a student who walked in, and chasing the ones already
+   * in the list, is something a rep does several times a day from wherever
+   * they are standing. There is nowhere else it could hang off — Institutes is
+   * the registry of schools, and a student lead has no institute at all.
+   *
+   * NINE IS THE CEILING AND THIS IS IT. At 390px a nine-item bar gives each
+   * tab about 43px, which is already at the 44px tap-target floor with the
+   * label ellipsised to a few characters. A tenth would break the rule rather
+   * than stretch it, so the next thing that wants a tab takes something else's
+   * place or sits a tap deeper — which is what `/data`, `/report`,
+   * `/materials/manage` and `/leads/manage` already do.
+   *
+   * ⚠ DELIBERATELY NOT IN `REP_ONLY_PATTERNS`. `/leads` is anchored there
+   * because an admin reaching it would correctly see nothing and read that as
+   * broken. This route is different: Pass 4 adds the staff report on it, and
+   * `student_leads_select` already narrows the rows by `supervises()` — so a
+   * team lead opening it sees their own reps' leads rather than an empty page,
+   * which is the right answer and needs no edge rule to produce.
+   */
+  { href: "/student-leads", label: "Student Leads", icon: "student-leads" },
   { href: "/materials", label: "Materials", icon: "materials" },
 ];
 
