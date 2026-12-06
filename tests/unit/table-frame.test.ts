@@ -65,6 +65,12 @@ const TABLES = [
   "components/admin/visit-review.tsx",
   "components/dashboard/team-snapshot.tsx",
   "components/institutes/institutes-browser.tsx",
+  /*
+   * The targets-sheet upload PREVIEW (Manage Targets). It is on this list for
+   * the reason the list exists rather than for any special property: it is a
+   * new table, and a new table must not quietly ship the old inert header.
+   */
+  "components/leads/lead-target-upload-form.tsx",
   "components/leads/source-mapping-panel.tsx",
   "components/report/activity-grid-table.tsx",
   "components/report/daily-status-history.tsx",

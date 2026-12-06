@@ -9,6 +9,18 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
  * only zod, so it costs this suite nothing.
  */
 import { parseLeadSheet } from "@/lib/validation/lead";
+/*
+ * ⚠ THE SCREEN'S OWN TWO STEPS, IMPORTED FOR THE SAME REASON `parseLeadSheet`
+ * is. The "Manage Targets' own path" block at the foot of this file drives a
+ * real sheet grid through the real parser and the real `toSaveRows()` gate
+ * rather than hand-writing the row objects — because the join between "what the
+ * spreadsheet said" and "which rep and which year the admin chose" is a link in
+ * the chain that can go wrong as silently as either SQL half, and hand-written
+ * literals would prove only that the RPC works on literals. Both modules are
+ * pure: one imports zod, the other that and `dates.ts`.
+ */
+import { parseTargetSheet } from "@/lib/validation/lead-target";
+import { draftFrom, toSaveRows } from "@/lib/lead-target-form";
 
 /**
  * Migration 0078's behavioural half.
@@ -2209,6 +2221,305 @@ suite("0084 lead programme targets, the save and the achievement report", () => 
         .select("program");
       // Either a policy refusal or an empty set; what must not happen is rows.
       expect(attempt.data ?? []).toEqual([]);
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* Manage Targets' own path                                          */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * ⚠ WHAT THIS BLOCK ADDS OVER THE ONE AT THE TOP OF THIS SUITE, which already
+   * proves the RPC upserts and leaves other reps alone. Those tests post row
+   * LITERALS. This one posts what the SCREEN posts: a sheet grid through
+   * `parseTargetSheet()`, its consolidated totals through `draftFrom()`, and the
+   * admin's rep and year stamped on by `toSaveRows()`. Three things can be wrong
+   * in that join and none of them is visible from either end alone — the keys
+   * could be camelCase (every `->>` in the RPC would read NULL, which is not an
+   * error), the year could arrive as a string the cast silently accepts, or the
+   * programme order could be lost. A test on literals cannot see any of it.
+   *
+   * ⚠ IT WORKS IN ITS OWN YEAR, AND THAT IS NOT TIDINESS. `YEAR` carries the
+   * fixture every report test above asserts exact numbers against, and vitest
+   * runs these blocks in declaration order within one file — so writing this
+   * sheet into it would be this block deciding whether the ones above pass.
+   * 2033 is written by nothing else, and `afterAll` clears by `rep_id` so it is
+   * swept with the rest.
+   */
+  describe("the Manage Targets screen's save path", () => {
+    /** A year of this block's own. NOT `OTHER_YEAR`, which must stay empty. */
+    const SCREEN_YEAR = 2033;
+
+    /*
+     * The client's shape in miniature: three merged bands over a Forms /
+     * Admission row, two channel rows under it. The programme ORDER is
+     * deliberately not alphabetical — Law, MBA, BBA — so the "sorted by
+     * programme" assertion below has something to bite on, and the names carry
+     * no punctuation so no collation can disagree about the answer.
+     *
+     * Totals by hand, independently of anything the code produces:
+     *            Law        MBA        BBA
+     *   row 1    10 / 3     7 / 1      4 / 1
+     *   row 2     5 / 2     -  / -     -  / 2
+     *   -------------------------------------
+     *   forms    15          7          4
+     *   adms      5          1          3
+     */
+    const SHEET: readonly (readonly string[])[] = [
+      ["Connect", "Channel", "Location", "Law", "", "MBA", "", "BBA", ""],
+      ["", "", "", "Forms", "Admission", "Forms", "Admission", "Forms", "Admission"],
+      ["Agent", "Walk-in", "Delhi", "10", "3", "7", "1", "4", "1"],
+      ["Agent", "Phone", "Mumbai", "5", "2", "-", "-", "-", "2"],
+    ];
+
+    /** The sheet's consolidated totals, as the upload preview shows them. */
+    const sheetTotals = () => {
+      const parsed = parseTargetSheet(SHEET);
+      if (!parsed.ok) throw new Error(`fixture does not parse: ${parsed.error}`);
+      return parsed.programs;
+    };
+
+    /** Exactly the payload the confirm button posts. */
+    const screenRows = (repId: string, year = String(SCREEN_YEAR)) => {
+      const prepared = toSaveRows(draftFrom(sheetTotals()), repId, year);
+      if (!prepared.ok) throw new Error(`the screen refused: ${prepared.error}`);
+      return prepared.rows;
+    };
+
+    /** `getRepProgramTargets()`'s query, run as whoever is asking. */
+    const storedFor = async (
+      client: SupabaseClient,
+      repId: string,
+      year = SCREEN_YEAR,
+    ) =>
+      client
+        .from("lead_program_targets")
+        .select("program, form_target, admission_target")
+        .eq("rep_id", repId)
+        .eq("admission_year", year)
+        .order("program");
+
+    it("saves what the screen posts, parsed sheet and all", async () => {
+      const rows = screenRows(repAId);
+      // The shape the RPC reads with `->>`. Asserted before the call, because a
+      // renamed key would store NULLs rather than failing.
+      expect(rows).toHaveLength(3);
+      expect(Object.keys(rows[0]).sort()).toEqual([
+        "admission_target",
+        "admission_year",
+        "form_target",
+        "program",
+        "rep_id",
+      ]);
+
+      const saved = await admin.rpc("save_lead_program_targets", { p_rows: rows });
+      expect(saved.error).toBeNull();
+      expect(saved.data).toEqual({ total: 3, reps: 1, programs: 3 });
+
+      const stored = await service
+        .from("lead_program_targets")
+        .select("program, form_target, admission_target, admission_year")
+        .eq("rep_id", repAId)
+        .eq("admission_year", SCREEN_YEAR)
+        .order("program");
+      expect(stored.error).toBeNull();
+      // The hand-computed totals, under the year the PICKER chose — the sheet
+      // itself carries no year at all.
+      expect(stored.data).toEqual([
+        { program: "BBA", form_target: 4, admission_target: 3, admission_year: SCREEN_YEAR },
+        { program: "Law", form_target: 15, admission_target: 5, admission_year: SCREEN_YEAR },
+        { program: "MBA", form_target: 7, admission_target: 1, admission_year: SCREEN_YEAR },
+      ]);
+    });
+
+    it("updates in place when the same sheet is uploaded again", async () => {
+      const before = await service
+        .from("lead_program_targets")
+        .select("id, program")
+        .eq("rep_id", repAId)
+        .eq("admission_year", SCREEN_YEAR)
+        .order("program");
+      expect(before.error).toBeNull();
+      expect(before.data).toHaveLength(3);
+
+      const again = await admin.rpc("save_lead_program_targets", {
+        p_rows: screenRows(repAId),
+      });
+      expect(again.error).toBeNull();
+      expect(again.data).toEqual({ total: 3, reps: 1, programs: 3 });
+
+      const after = await service
+        .from("lead_program_targets")
+        .select("id, program")
+        .eq("rep_id", repAId)
+        .eq("admission_year", SCREEN_YEAR)
+        .order("program");
+      expect(after.error).toBeNull();
+      // Three rows, the SAME three rows. A second upload of the same file is
+      // what an admin does when they are not sure the first one worked.
+      expect(after.data).toEqual(before.data);
+    });
+
+    it("carries an edited figure through and leaves the others", async () => {
+      // The admin changes one number in the table and saves — which is the
+      // hand-typed half of the screen, on rows that arrived from a sheet.
+      const edited = draftFrom(sheetTotals()).map((row) =>
+        row.program === "Law" ? { ...row, formTarget: "42" } : row,
+      );
+      const prepared = toSaveRows(edited, repAId, String(SCREEN_YEAR));
+      if (!prepared.ok) throw new Error(prepared.error);
+
+      const saved = await admin.rpc("save_lead_program_targets", {
+        p_rows: prepared.rows,
+      });
+      expect(saved.error).toBeNull();
+
+      const stored = await storedFor(service, repAId);
+      expect(stored.error).toBeNull();
+      expect(stored.data).toEqual([
+        { program: "BBA", form_target: 4, admission_target: 3 },
+        { program: "Law", form_target: 42, admission_target: 5 },
+        { program: "MBA", form_target: 7, admission_target: 1 },
+      ]);
+    });
+
+    it("leaves another rep's year alone, which is the whole point of the UPSERT", async () => {
+      const seeded = await admin.rpc("save_lead_program_targets", {
+        p_rows: [
+          {
+            rep_id: repBId,
+            admission_year: SCREEN_YEAR,
+            program: "Law",
+            form_target: 1,
+            admission_target: 1,
+          },
+        ],
+      });
+      expect(seeded.error).toBeNull();
+
+      // Now save rep A's whole sheet over the top. `replace_leads()` sits one
+      // screen away and destroys its table; this must not.
+      const resaved = await admin.rpc("save_lead_program_targets", {
+        p_rows: screenRows(repAId),
+      });
+      expect(resaved.error).toBeNull();
+
+      const theirs = await storedFor(service, repBId);
+      expect(theirs.error).toBeNull();
+      expect(theirs.data).toEqual([
+        { program: "Law", form_target: 1, admission_target: 1 },
+      ]);
+    });
+
+    it("leaves the rep's OTHER years alone too", async () => {
+      // 2031's fixture is what every report test above asserts against. A save
+      // keyed on (rep, year, programme) must not have touched it.
+      const fixtureYear = await service
+        .from("lead_program_targets")
+        .select("program, form_target, admission_target")
+        .eq("rep_id", repAId)
+        .eq("admission_year", YEAR)
+        .eq("program", "B.Tech")
+        .single();
+      expect(fixtureYear.error).toBeNull();
+      expect(fixtureYear.data?.form_target).toBe(15);
+    });
+
+    /*
+     * ⚠ THIS IS THE TEST THAT JUSTIFIES THE CLIENT-SIDE DUPLICATE GUARD, and it
+     * asserts the DAMAGE rather than the protection. `toSaveRows()` refuses two
+     * rows naming one programme, and the reason is only visible here: the RPC
+     * loops and upserts, so the two rows write and then overwrite, the receipt
+     * says TWO targets saved, and the table holds ONE carrying only the second
+     * row's numbers. Nothing errors. Nothing is logged. The first row's figures
+     * are simply gone.
+     */
+    it("would report two and store one if a duplicate ever reached the RPC", async () => {
+      const slipped = await admin.rpc("save_lead_program_targets", {
+        p_rows: [
+          { rep_id: repBId, admission_year: SCREEN_YEAR, program: "Dup", form_target: 11, admission_target: 1 },
+          { rep_id: repBId, admission_year: SCREEN_YEAR, program: "Dup", form_target: 22, admission_target: 2 },
+        ],
+      });
+      expect(slipped.error).toBeNull();
+      // Two counted...
+      expect(slipped.data).toMatchObject({ total: 2, programs: 1 });
+
+      const stored = await service
+        .from("lead_program_targets")
+        .select("form_target, admission_target")
+        .eq("rep_id", repBId)
+        .eq("admission_year", SCREEN_YEAR)
+        .eq("program", "Dup");
+      expect(stored.error).toBeNull();
+      // ...one stored, holding the SECOND row. The first is unrecoverable, which
+      // is why the screen refuses the pair before it ever gets here.
+      expect(stored.data).toEqual([{ form_target: 22, admission_target: 2 }]);
+
+      // Cleared, so the editor's read below sees only this block's own rows.
+      await service
+        .from("lead_program_targets")
+        .delete()
+        .eq("rep_id", repBId)
+        .eq("admission_year", SCREEN_YEAR)
+        .eq("program", "Dup");
+    });
+
+    /*
+     * `getRepProgramTargets()` itself cannot be called here: it builds its
+     * client with `createClient()` from `@/lib/supabase/server`, which reads
+     * `cookies()` and so needs a request. Every integration suite in this repo
+     * draws the line the same way — it imports PURE modules from `src/` and
+     * replicates a data-access function's QUERY against a real session. So
+     * these assert the three properties of that query that could be wrong:
+     * which rows, in which order, and under whose authority.
+     */
+    describe("the editor's read", () => {
+      it("returns one rep's year, sorted by programme, in the editor's shape", async () => {
+        const rows = await storedFor(admin, repAId);
+        expect(rows.error).toBeNull();
+        expect(rows.data).toEqual([
+          { program: "BBA", form_target: 4, admission_target: 3 },
+          { program: "Law", form_target: 42, admission_target: 5 },
+          { program: "MBA", form_target: 7, admission_target: 1 },
+        ]);
+        // ⚠ ORDERED IN SQL, and the sheet's own order was Law, MBA, BBA. A plain
+        // select has whatever order the heap gives it, so without the `order by`
+        // the table would shuffle between two reads of the same rep.
+        expect(rows.data?.map((row) => row.program)).toEqual(["BBA", "Law", "MBA"]);
+        // Three columns and no more: `TargetProgramTotal` is the shape
+        // `toTargetRows()` consumes, so an extra column here would be one the
+        // editor would have to decide what to do with.
+        expect(Object.keys(rows.data?.[0] ?? {}).sort()).toEqual([
+          "admission_target",
+          "form_target",
+          "program",
+        ]);
+      });
+
+      it("returns nothing for a year nobody has set, which is the editor's empty state", async () => {
+        const rows = await storedFor(admin, repAId, OTHER_YEAR);
+        expect(rows.error).toBeNull();
+        expect(rows.data).toEqual([]);
+      });
+
+      it("is scoped by supervises(), not by anything the screen does", async () => {
+        // The screen is admin-gated three times over, so this is the layer that
+        // holds if the other two ever fail to.
+        const asRepB = await storedFor(repB, repAId);
+        expect(asRepB.error).toBeNull();
+        expect(asRepB.data).toEqual([]);
+
+        // Rep A reports to our team lead, so the lead reads the same rows.
+        const asLead = await storedFor(lead, repAId);
+        expect(asLead.error).toBeNull();
+        expect(asLead.data?.map((row) => row.program)).toEqual(["BBA", "Law", "MBA"]);
+
+        // And rep B is somebody else's, so the lead sees none of theirs.
+        const notTheirs = await storedFor(lead, repBId);
+        expect(notTheirs.error).toBeNull();
+        expect(notTheirs.data).toEqual([]);
+      });
     });
   });
 

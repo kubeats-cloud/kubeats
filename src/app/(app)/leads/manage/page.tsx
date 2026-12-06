@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ArrowLeftIcon, ChartColumnIcon } from "lucide-react";
+import { ArrowLeftIcon, ChartColumnIcon, TargetIcon } from "lucide-react";
 import { PageHeader } from "@/components/page-header";
 import { SectionTitle } from "@/components/section-title";
 import { Button } from "@/components/ui/button";
@@ -80,6 +80,22 @@ export default async function ManageLeadsPage() {
               <Link href="/leads/report">
                 <ChartColumnIcon className="size-4" aria-hidden />
                 View report
+              </Link>
+            </Button>
+            {/*
+              HOW AN ADMIN REACHES MANAGE TARGETS, and for the same reason as
+              the report button above: there is no nav item for it. The annual
+              programme targets are set when the client sends that year's sheet,
+              which is not a daily errand, so the screen sits one tap deeper
+              rather than taking a slot in a bar that is already full. It is a
+              CHILD of this route (`/leads/manage/targets`), which is also how
+              it inherits `proxy.ts`'s admin gate without a new entry in
+              `ADMIN_ONLY_PATHS` — `matches()` is prefix-based.
+            */}
+            <Button asChild variant="outline" className="h-10">
+              <Link href="/leads/manage/targets">
+                <TargetIcon className="size-4" aria-hidden />
+                Set targets
               </Link>
             </Button>
             <Button asChild variant="outline" className="h-10">

@@ -105,6 +105,17 @@ export async function saveLeadProgramTargets(
   const programs = summary.programs ?? 0;
 
   revalidatePath("/leads/manage");
+  /*
+   * ⚠ A CHILD PATH NEEDS ITS OWN LINE. `revalidatePath` invalidates exactly the
+   * path it is given and not the subtree under it, so the line above does not
+   * cover the Manage Targets screen that calls this action — and that screen is
+   * the one whose editable table has to come back showing what landed. It is
+   * belt and braces beside the `router.refresh()` both forms there already do:
+   * the page is dynamic (search params plus the cookies `requireAdmin()` reads),
+   * so the refresh alone would re-run it, and this is what keeps that true if it
+   * ever stops being.
+   */
+  revalidatePath("/leads/manage/targets");
   revalidatePath("/leads/report");
 
   return {

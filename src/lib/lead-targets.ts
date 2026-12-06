@@ -2,6 +2,7 @@ import "server-only";
 
 import { createClient } from "@/lib/supabase/server";
 import { logError } from "@/lib/errors";
+import type { TargetProgramTotal } from "@/lib/validation/lead-target";
 
 /**
  * The staff Target-vs-Achievement read: per rep, per programme, the annual
@@ -443,4 +444,61 @@ export async function listTargetPrograms(
     programs.push(label);
   }
   return programs;
+}
+
+/**
+ * One rep's programme targets for one admission year, sorted by programme.
+ *
+ * ⚠ THE EDITABLE TABLE'S READ, AND IT IS A PLAIN SELECT RATHER THAN THE REPORT
+ * RPC. `lead_target_achievement()` returns the UNION of targeted programmes and
+ * programmes with leads (0084 §5), which is exactly right for a report and
+ * exactly wrong for an editor: a programme that appears only because leads
+ * arrived under it has no stored row, so putting it in the table would offer
+ * the admin a figure to edit that nobody has set, and saving the table would
+ * then CREATE rows for programmes nobody committed to. This read answers the
+ * narrower question the editor asks — "what is stored for this rep and year" —
+ * and an absent row stays absent until an admin types one.
+ *
+ * ⚠ IT RETURNS `TargetProgramTotal`, THE PARSER'S OWN SHAPE, and that reuse is
+ * load-bearing rather than a saved interface. `toTargetRows()` turns exactly
+ * this shape into the rows `save_lead_program_targets()` reads, so the table's
+ * stored rows and the spreadsheet's consolidated totals go through ONE
+ * conversion on their way back to the database — which is what lets the manual
+ * editor and the upload share a single save path and a single rep/year gate.
+ * snake_case for the same reason it carries those names in the parser: these
+ * keys are the JSON contract with that function.
+ *
+ * SCOPED BY `lead_program_targets_select` — `supervises(rep_id)` — and NOT
+ * re-filtered here. The screen is admin-gated by `proxy.ts`, `requireAdmin()`
+ * and the policy, so this adds no fourth opinion about who may read it; it is
+ * the same division of labour `getLeadTargetAchievement()` states above.
+ *
+ * ORDERED BY PROGRAMME IN SQL, unlike `buildTargetAchievementModel()`, which
+ * deliberately preserves its RPC's order. There is no upstream order to
+ * preserve here — a plain select has whatever order the heap gives it — so the
+ * table would otherwise shuffle between two reads of the same rep.
+ *
+ * Returns an empty list on failure, with the error logged: that renders as "no
+ * targets stored yet", and because every save is an UPSERT an admin who re-types
+ * a figure into an empty-looking table overwrites rather than duplicates. The
+ * same bargain `listTargetAdmissionYears()` and `listTargetPrograms()` strike.
+ */
+export async function getRepProgramTargets(
+  repId: string,
+  admissionYear: number,
+): Promise<TargetProgramTotal[]> {
+  const supabase = await createClient();
+  const { data, error } = await supabase
+    .from("lead_program_targets")
+    .select("program, form_target, admission_target")
+    .eq("rep_id", repId)
+    .eq("admission_year", admissionYear)
+    .order("program");
+
+  if (error) {
+    logError("lead-targets:rep-programs", error);
+    return [];
+  }
+
+  return (data ?? []) as TargetProgramTotal[];
 }

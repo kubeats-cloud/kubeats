@@ -422,3 +422,49 @@ export async function getLeadsAdminModel(): Promise<LeadsAdminResult> {
     },
   };
 }
+
+/**
+ * The programme spellings the CURRENT leads snapshot uses, sorted.
+ *
+ * ⚠ IT EXISTS TO DEFEND ONE SPECIFIC SILENT FAILURE, not to populate a picker
+ * for its own sake. `lead_program_targets.program` is free text matched to
+ * `leads.programs` — itself free text out of Meritto — by `lower(btrim(...))`
+ * equality and by nothing else; there is no programmes catalogue in this schema
+ * for either side to reference, which 0084's header states plainly along with
+ * the consequence: a target typed "B.Tech." against an export saying "B.Tech"
+ * matches no lead and reports zero achievement for ever, with nothing wrong on
+ * the face of it. Manage Targets offers these spellings under its programme
+ * input and flags an uploaded one that appears in none of them, which is the
+ * cheapest defence available — the admin picks instead of typing, and the two
+ * sides agree by construction.
+ *
+ * ⚠ READ HERE RATHER THAN IN `lead-targets.ts`, AND THAT PLACEMENT IS
+ * DELIBERATE. That module opens by stating that it NEVER SEES A LEAD, which is
+ * what makes "a team lead may read the target report" safe to reason about —
+ * there is no lead name, email or mobile anywhere in its shapes to withhold or
+ * forget to withhold. A select against `public.leads` there would retire that
+ * property for one list of strings. This file already reads leads.
+ *
+ * ADMIN-ONLY BY RLS AND BY NOTHING HERE. `leads_select` (0078 §4) is a bare
+ * `public.is_admin()`, so a team lead or a rep calling this gets an empty list
+ * rather than an error — correct, since Manage Targets is an admin screen three
+ * times over and nobody else can reach the control this feeds.
+ *
+ * ONE TEXT COLUMN over one spreadsheet's worth of rows, distinct-ed in
+ * TypeScript because PostgREST has no `distinct` — the same bargain
+ * `getLeadsAdminModel()` strikes two functions up and for the same reason.
+ * Returns an empty list on failure: the suggestions quietly thin out, which is
+ * the right failure for a convenience that is never the only way to type a
+ * programme name.
+ */
+export async function listLeadProgramNames(): Promise<string[]> {
+  const supabase = await createClient();
+  const { data, error } = await supabase.from("leads").select("programs");
+
+  if (error) {
+    logError("leads:program-names", error);
+    return [];
+  }
+
+  return distinctSorted((data ?? []).map((row) => row.programs));
+}
