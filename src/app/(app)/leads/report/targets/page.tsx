@@ -1,6 +1,7 @@
-import { TargetIcon, UsersRoundIcon } from "lucide-react";
+import { FileSpreadsheetIcon, TargetIcon, UsersRoundIcon } from "lucide-react";
 import { PageHeader } from "@/components/page-header";
 import { EmptyState, ErrorState } from "@/components/states";
+import { DownloadButton } from "@/components/report/export-excel";
 import { PrintButton } from "@/components/leads/print-button";
 import { ReportToggle } from "@/components/leads/report-toggle";
 import { TargetReportFilters } from "@/components/leads/target-report-filters";
@@ -8,7 +9,7 @@ import { TargetRepList } from "@/components/leads/target-rep-list";
 import { TargetSummaryCards } from "@/components/leads/target-summary-cards";
 import { listTeamMembers, requireStaff } from "@/lib/admin";
 import { permittedCampuses } from "@/lib/campuses";
-import { resolveCampusFilter } from "@/lib/campus-display";
+import { campusLabel, resolveCampusFilter } from "@/lib/campus-display";
 import { listReps } from "@/lib/closing-report";
 import { listLeadProgramNames } from "@/lib/leads";
 import {
@@ -32,6 +33,8 @@ import {
 } from "@/lib/lead-target-form";
 import {
   TARGET_PARAM,
+  describeTargetScope,
+  targetFilterParams,
   type TargetReportFilterValues,
 } from "@/lib/lead-target-report";
 import { formatDateTime } from "@/lib/dates";
@@ -169,6 +172,20 @@ export default async function TargetAchievementPage(
       ) ?? "",
   };
 
+  /*
+   * The filters as a person reads them, for the printout's header. Resolved
+   * from the lists already loaded above, so a label is never a second query
+   * and never disagrees with the option the control is showing.
+   */
+  const scope = describeTargetScope(filters, {
+    rep: reps.find((rep) => rep.id === filters.rep)?.name ?? null,
+    campus: (() => {
+      const found = campuses.find((entry) => entry.id === filters.campus);
+      return found ? campusLabel(found) : null;
+    })(),
+    teamLead: teamLeads.find((lead) => lead.id === filters.teamLead)?.name ?? null,
+  });
+
   const result = await getLeadTargetAchievement({
     admissionYear: filters.year,
     rep: filters.rep,
@@ -189,6 +206,25 @@ export default async function TargetAchievementPage(
       action={
         <div className="flex flex-wrap items-center gap-2">
           <ReportToggle active="targets" />
+          {/*
+            ⚠ A PLAIN LINK CARRYING THE SCREEN'S OWN FILTERS, built by the SAME
+            function that builds the report's URLs. `DownloadButton`'s header
+            makes the link-not-fetch argument; `targetFilterParams()` is what
+            makes "filter, then download" a promise rather than an
+            approximation — a parameter the href forgot would quietly widen the
+            file past the table it was launched from, which is the failure
+            `leadFilterParams()` exists to prevent on the rep's own screen.
+          */}
+          <DownloadButton
+            href={`/api/export/target-achievement?${new URLSearchParams(
+              targetFilterParams(filters),
+            ).toString()}`}
+            variant="outline"
+            className="no-print h-10"
+          >
+            <FileSpreadsheetIcon className="size-4" aria-hidden />
+            Download Excel
+          </DownloadButton>
           <PrintButton />
         </div>
       }
@@ -220,13 +256,28 @@ export default async function TargetAchievementPage(
     <div data-print-landscape>
       {header}
 
-      {/* Paper has no page header, so the printout gets its own title line. */}
+      {/*
+        Paper has no page header, so the printout gets its own title line.
+
+        ⚠ AND IT NAMES THE ACTIVE FILTERS, which is the half a screen does not
+        need. On screen the filter bar is right there, three inches above the
+        table; on a sheet somebody has forwarded there is nothing to say whether
+        "34 / 50" is the whole company or one rep in one programme. A printout
+        that cannot be told apart from a wider one is worse than no printout,
+        because it will be read as the wider one. The last-upload line goes in
+        for the same reason: it is what makes the achievement figures datable.
+      */}
       <div className="print-only mb-4">
         <p className="text-lg font-semibold">
           KUbeats — target vs achievement, {filters.year}
         </p>
         <p className="text-sm">
           {gate.user.name} · generated {formatDateTime(new Date())}
+        </p>
+        <p className="text-sm">{scope}</p>
+        <p className="text-sm">
+          Latest leads upload:{" "}
+          {lastUpload ? formatDateTime(lastUpload) : "—"}
         </p>
       </div>
 

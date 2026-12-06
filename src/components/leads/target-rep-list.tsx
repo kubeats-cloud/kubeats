@@ -39,8 +39,13 @@ import type { LeadTargetRep } from "@/lib/lead-targets";
  * `[hidden] { display: none }` is honoured by the printer — so a collapsed card
  * is ABSENT from the PDF rather than folded in it. Defaulting to collapsed
  * would make the obvious "open the report, press Print" produce a document with
- * two summary cards and no tables at all. Pass 4's export is the real answer
- * for a full document; until then the default has to be the honest one.
+ * two summary cards and no tables at all.
+ *
+ * The default alone was never enough, though: it says nothing about a reader
+ * who presses Collapse All and THEN prints. `data-print-expand` on each card
+ * below, and the `@media print` rule it selects, is the half that covers
+ * that — so the two together mean a printout is complete whatever the control
+ * has been set to.
  */
 export function TargetRepList({ reps }: { reps: LeadTargetRep[] }) {
   const [state, setState] = useState(INITIAL_EXPAND);
@@ -99,16 +104,30 @@ export function TargetRepList({ reps }: { reps: LeadTargetRep[] }) {
               name rather than on it: `CollapsibleSection` owns that button, and
               making the whole header row the control would mean changing a
               component three other screens share.
+
+              ⚠ `data-print-expand` IS WHAT MAKES A COLLAPSED CARD PRINT.
+              `CollapsibleSection` hides its children with the `hidden`
+              ATTRIBUTE, which is `display: none` to a printer exactly as it is
+              to a screen — so without this wrapper a reader who presses
+              Collapse All and then Print gets rep names and no tables, with
+              nothing on the sheet to say a table was ever there. The `@media
+              print` rule in globals.css un-hides it, scoped to this attribute
+              so the dozens of other `hidden` elements in the app stay hidden.
+              The expanded DEFAULT (`INITIAL_EXPAND`) is the other half of the
+              same guarantee; this is the half that survives the control being
+              touched.
             */}
-            <CollapsibleSection
-              key={repSectionKey(rep.repId, state)}
-              label={`${rep.repName}'s programmes`}
-              defaultCollapsed={state.collapsed}
-              showLabel="Show programmes"
-              hideLabel="Hide programmes"
-            >
-              <TargetProgramTable rep={rep} />
-            </CollapsibleSection>
+            <div data-print-expand>
+              <CollapsibleSection
+                key={repSectionKey(rep.repId, state)}
+                label={`${rep.repName}'s programmes`}
+                defaultCollapsed={state.collapsed}
+                showLabel="Show programmes"
+                hideLabel="Hide programmes"
+              >
+                <TargetProgramTable rep={rep} />
+              </CollapsibleSection>
+            </div>
           </CardContent>
         </Card>
       ))}

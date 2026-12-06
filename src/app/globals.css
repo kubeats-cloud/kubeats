@@ -422,6 +422,38 @@
   }
 
   /*
+   * ⚠ A COLLAPSED SECTION IS *ABSENT* FROM A PRINTOUT, NOT FOLDED IN IT, AND
+   * THIS IS THE RULE THAT FIXES IT.
+   *
+   * `CollapsibleSection` hides its children with the `hidden` ATTRIBUTE, which
+   * resolves to `display: none` — and a printer honours that exactly as a
+   * screen does. So on the Target-vs-Achievement report a reader who presses
+   * Collapse All and then Print gets the summary cards, the rep names, and not
+   * one table. Nothing on the sheet says a table was ever there, which is the
+   * worst kind of missing data: it looks like a finished document.
+   *
+   * The screen default is already expanded (see `INITIAL_EXPAND` in
+   * `lead-target-report.ts`, which records that it is a PRINT decision rather
+   * than a taste one), so this is the second half of the same guarantee — the
+   * half that holds after somebody has touched the control.
+   *
+   * ⚠ OPT-IN VIA `[data-print-expand]`, NEVER A BARE `[hidden]` OVERRIDE. The
+   * `hidden` attribute is how half the app says "not now" — a dialog that is
+   * not open, a panel on an inactive tab, the second shell of every `Combobox`
+   * — and un-hiding all of it on paper would print every one of those on top of
+   * the content. The wrapper is on the report's rep cards and nowhere else.
+   *
+   * `!important` plus the two-selector specificity: Tailwind's preflight sets
+   * `[hidden]` with `!important`, so an important declaration at higher
+   * specificity is what it takes to win. `revert` rather than `block`, because
+   * what is being un-hidden is a plain wrapper whose own display is the
+   * default.
+   */
+  [data-print-expand] [hidden] {
+    display: revert !important;
+  }
+
+  /*
    * ⚠ THE WIDE ROUTES PRINT LANDSCAPE, AND IT HAS TO BE OPTED INTO RATHER THAN
    * GLOBAL. A printer has no scrollbar, so what does not fit across the sheet
    * is simply CUT OFF — the same failure mode the `.table-frame` rule above

@@ -1,4 +1,5 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { strFromU8, unzipSync } from "fflate";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 /*
  * ⚠ THE REAL PARSER, IMPORTED ON PURPOSE. The 0081 block at the foot of this
@@ -40,7 +41,17 @@ import {
   repSummaryLine,
   summaryCards,
   targetCellText,
+  type TargetReportFilterValues,
 } from "@/lib/lead-target-report";
+/*
+ * ⚠ PASS 4's BUILDER, AND IT IS IMPORTABLE HERE ONLY BECAUSE IT TAKES A
+ * CLIENT. `buildTargetAchievementExport(supabase, filters)` creates no Supabase
+ * client of its own — that is the route's job — so handing it one of this
+ * suite's authenticated sessions exercises the real RPC, the real model and the
+ * real .xlsx writer end to end. `server-only` is aliased to an empty module
+ * under vitest; vitest.config.mts explains why that does not weaken the guard.
+ */
+import { buildTargetAchievementExport } from "@/lib/exports/target-achievement-export";
 
 /**
  * Migration 0078's behavioural half.
@@ -2496,6 +2507,32 @@ suite("0084 lead programme targets, the save and the achievement report", () => 
      */
     describe("the editor's read", () => {
       it("returns one rep's year, sorted by programme, in the editor's shape", async () => {
+        /*
+         * ⚠ SEEDED HERE RATHER THAN INHERITED FROM THE TEST ABOVE, AND THE
+         * FIRST VERSION OF THIS TEST GOT THAT WRONG. Vitest runs a block's
+         * tests in declaration order and three of the ones above write rep A's
+         * 2033 targets — the last being the whole-sheet re-save in "leaves
+         * another rep's year alone", which legitimately puts Law back to the
+         * SHEET's 15. This test asserted 42, the value the EDIT test happens to
+         * leave behind, so it passed only while nothing was ever added between
+         * the two. It failed the moment the suite first ran against a real
+         * database, and it was the TEST that was wrong: the feature had done
+         * exactly what an UPSERT should, last write wins.
+         *
+         * A read test that depends on which write ran last is a test of the
+         * ORDER and not of the read. So this one establishes the state it
+         * asserts, which also makes it runnable on its own with `-t`.
+         */
+        const seeded = await admin.rpc("save_lead_program_targets", {
+          p_rows: [
+            { rep_id: repAId, admission_year: SCREEN_YEAR, program: "BBA", form_target: 4, admission_target: 3 },
+            { rep_id: repAId, admission_year: SCREEN_YEAR, program: "Law", form_target: 42, admission_target: 5 },
+            { rep_id: repAId, admission_year: SCREEN_YEAR, program: "MBA", form_target: 7, admission_target: 1 },
+          ],
+        });
+        expect(seeded.error).toBeNull();
+        expect(seeded.data).toEqual({ total: 3, reps: 1, programs: 3 });
+
         const rows = await storedFor(admin, repAId);
         expect(rows.error).toBeNull();
         expect(rows.data).toEqual([
@@ -2826,6 +2863,230 @@ suite("0084 lead programme targets, the save and the achievement report", () => 
       // than a null answer — the two must not be confusable.
       expect(attempt.error).not.toBeNull();
       expect(attempt.data).toBeNull();
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* The .xlsx download                                                */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * ⚠ THE ONE THING A SOURCE-LEVEL ROUTE TEST CANNOT ASK: does a team lead's
+   * FILE contain only their own reps? `target-achievement-export.test.ts`
+   * proves the route does not reach around `supervises()` — it reads
+   * `gate.supabase`, never an elevated key — but "the boundary actually holds"
+   * is a property of SQL and needs two authenticated sessions. A file is also
+   * the single worst place for that to fail, because it is the artefact that
+   * gets forwarded: a screen leak is seen by one person who is already logged
+   * in, a spreadsheet leak is seen by everyone they send it to.
+   *
+   * ⚠ IT CALLS THE BUILDER DIRECTLY, WHICH IS POSSIBLE BECAUSE THE BUILDER
+   * TAKES A CLIENT. `buildTargetAchievementExport(supabase, filters)` creates
+   * no client of its own — that is the route's job — so handing it this suite's
+   * admin or team-lead session exercises the real RPC, the real model and the
+   * real writer. `server-only` is aliased to an empty module under vitest
+   * (vitest.config.mts explains why that does not weaken the guard).
+   */
+  describe("the Target-vs-Achievement export", () => {
+    /** The sheet XML of a built workbook, as Excel would read it. */
+    const sheetXmlOf = (bytes: Uint8Array) =>
+      strFromU8(unzipSync(bytes)["xl/worksheets/sheet1.xml"]);
+
+    const built = async (
+      client: SupabaseClient,
+      over: Partial<TargetReportFilterValues> = {},
+    ) => {
+      const result = await buildTargetAchievementExport(client, {
+        year: YEAR,
+        rep: "",
+        campus: "",
+        teamLead: "",
+        program: "",
+        ...over,
+      });
+      if (!result.ok) throw new Error(`expected a workbook: ${result.error}`);
+      return result;
+    };
+
+    it("builds a real workbook an admin can open", async () => {
+      const result = await built(admin);
+      expect(result.filename).toBe(`target-achievement_${YEAR}.xlsx`);
+      expect(result.bytes.length).toBeGreaterThan(0);
+
+      const files = unzipSync(result.bytes);
+      // The parts Excel refuses to open a file without.
+      for (const part of [
+        "[Content_Types].xml",
+        "_rels/.rels",
+        "xl/workbook.xml",
+        "xl/worksheets/sheet1.xml",
+      ]) {
+        expect(Object.keys(files), part).toContain(part);
+      }
+
+      const sheet = sheetXmlOf(result.bytes);
+      // The grouped header, as cell references rather than as spec numbers.
+      expect(sheet).toContain('<mergeCells count="5">');
+      expect(sheet).toContain('<mergeCell ref="C1:D1"/>');
+      expect(sheet).toContain("% of Achievement");
+      // A rep subtotal and the bottom line.
+      expect(sheet).toContain("All programmes");
+      expect(sheet).toContain("All reps");
+    });
+
+    /*
+     * ⚠ THE FIXTURE'S OWN MISSPELLING, CARRIED INTO THE FILE. `B.Tech.` — with
+     * the trailing stop — is seeded as a target matching no lead, which is the
+     * one failure 0084's header says the schema cannot prevent. A spreadsheet
+     * is exactly where somebody sits down to reconcile two spellings, so the
+     * flag has to be in it; without the suffix the row reads as an ordinary
+     * unmet target for ever.
+     */
+    it("carries the unmatched-programme flag into the sheet", async () => {
+      const sheet = sheetXmlOf((await built(admin, { rep: repAId })).bytes);
+      expect(sheet).toContain("B.Tech. (No leads)");
+      // And the correctly-spelled one is unflagged.
+      expect(sheet).toContain(">B.Tech<");
+    });
+
+    /*
+     * ⚠ THE GUARANTEE THIS BLOCK EXISTS FOR. Rep A reports to our team lead and
+     * rep B reports to a different one, so the lead's file must name A and
+     * never B. `lead_target_achievement()` is SECURITY DEFINER with
+     * `public.supervises(pr.id)` as its only boundary; the route hands it the
+     * caller's own client and nothing else narrows it.
+     */
+    it("gives a team lead a file holding only their own reps", async () => {
+      const mine = sheetXmlOf((await built(lead)).bytes);
+      expect(mine).toContain(`${tag} tgt rep`);
+
+      // The admin's file has both reps; the lead's must have one.
+      const everyone = sheetXmlOf((await built(admin)).bytes);
+      const countOf = (xml: string, needle: string) =>
+        xml.split(needle).length - 1;
+      expect(countOf(everyone, `${tag} tgt rep`)).toBeGreaterThan(
+        countOf(mine, `${tag} tgt rep`),
+      );
+
+      /*
+       * And rep B's numbers are absent. Asserted on a FIGURE rather than on a
+       * name, because both fixture reps are named `… tgt rep`: rep B's only
+       * target is MBA 3/1, so the programme is what identifies their row.
+       */
+      expect(mine).not.toContain(">MBA<");
+      expect(everyone).toContain(">MBA<");
+    });
+
+    it("refuses a rep outright, as the screen does", async () => {
+      // The RPC's staff check, not this builder's — a rep gets an error rather
+      // than an empty file.
+      const refused = await buildTargetAchievementExport(repA, {
+        year: YEAR,
+        rep: "",
+        campus: "",
+        teamLead: "",
+        program: "",
+      });
+      expect(refused.ok).toBe(false);
+    });
+
+    /* "Filter, then download" has to be a promise rather than an
+       approximation — the filename says which it was. */
+    it("narrows to one rep, and names them in the filename", async () => {
+      const result = await built(admin, { rep: repBId });
+      expect(result.filename).toBe(
+        `target-achievement_${YEAR}_${repBId.split("-")[0]}.xlsx`,
+      );
+      const sheet = sheetXmlOf(result.bytes);
+      expect(sheet).toContain(">MBA<");
+      // Rep A's three programmes are gone.
+      expect(sheet).not.toContain(">BBA<");
+      expect(sheet).not.toContain("B.Tech. (No leads)");
+    });
+
+    it("takes a programme filter in any capitalisation", async () => {
+      // Folded on both sides in SQL, so the option list needs one spelling.
+      const sheet = sheetXmlOf(
+        (await built(admin, { rep: repAId, program: "b.tech" })).bytes,
+      );
+      expect(sheet).toContain(">B.Tech<");
+      expect(sheet).not.toContain(">BBA<");
+    });
+
+    /*
+     * ⚠ A YEAR WITH NO TARGETS STILL HAS A WORKBOOK, AND THE FIRST VERSION OF
+     * THIS TEST ASSUMED OTHERWISE. `lead_target_achievement()` returns the
+     * UNION of targeted programmes and programmes WITH LEADS, and the year
+     * filter applies to the TARGETS only — a lead carries no intake year at
+     * all. So asking for a year nobody has committed to returns every rep who
+     * has leads, with zero targets against them, which the "the filters" block
+     * above asserts directly and at length.
+     *
+     * That is the right answer rather than an awkward one: "we have 40 leads
+     * under B.Tech and nobody has set a 2032 target" is exactly what an admin
+     * opening next year's report needs to see. A refusal would tell them the
+     * download was broken.
+     */
+    it("still writes a workbook for a year nobody has targeted yet", async () => {
+      const result = await built(admin, { year: OTHER_YEAR, rep: repAId });
+      expect(result.filename).toContain(String(OTHER_YEAR));
+
+      const sheet = sheetXmlOf(result.bytes);
+      /*
+       * ⚠ MATCHED CASE-INSENSITIVELY, AND THAT IS NOT LAZINESS. For a row that
+       * exists only because of LEADS, 0084 §5 labels the programme
+       * `min(btrim(l.programs))` over the spellings in that group — the
+       * target's spelling wins when there is one, and here the year filter has
+       * removed it. The fixture's leads carry both "B.Tech" and "b.tech", so
+       * which one `min()` returns is decided by the DATABASE COLLATION: C picks
+       * "B.Tech" (0x42 < 0x62) and en_US.UTF-8 picks "b.tech", which is what
+       * this project's local stack actually does. Pinning the case would make
+       * this test a statement about the cluster's collation rather than about
+       * the export — the same class of environment dependence `dates.test.ts`
+       * exists to rule out. The first version of this assertion pinned it and
+       * failed for exactly that reason.
+       */
+      expect(sheet).toMatch(/>b\.tech \(No target\)</i);
+      /*
+       * ⚠ AND THE OTHER HALF OF THE FLAG. A row that exists only because of
+       * leads is `leadsWithoutTarget`, which the sheet carries as a
+       * "(No target)" suffix — so this one assertion proves both that the
+       * programme reached the file and that the signal did. On the targeted
+       * year the same column reads "B.Tech. (No leads)", which is the mirror
+       * case asserted above.
+       */
+      expect(sheet).toContain("(No target)");
+      // The leads side alone, so every target column is 0 and both percentage
+      // columns are the em dash rather than 0% — there is no promise to measure
+      // against. `pctLabel()` makes that argument.
+      expect(sheet).toContain("—");
+      expect(sheet).not.toContain("0%");
+      // And the typo'd target's programme is gone entirely: it had no leads, so
+      // with its target filtered out by the year there is nothing to put it on
+      // the sheet.
+      expect(sheet).not.toContain("B.Tech. (No leads)");
+    });
+
+    /*
+     * ⚠ AND A GENUINELY EMPTY SELECTION IS A SENTENCE, NOT A WORKBOOK. Two
+     * header rows and an "All reps / 0 / 0" line is a file that looks like an
+     * answer; the route turns this into a 422 and the browser shows the reason.
+     *
+     * Empty takes BOTH halves of the union being empty, which is why this asks
+     * for a year nobody targeted AND a programme no lead is under — the narrower
+     * premise the test above got wrong.
+     */
+    it("refuses to write a workbook when there is nothing on either side", async () => {
+      const empty = await buildTargetAchievementExport(admin, {
+        year: OTHER_YEAR,
+        rep: "",
+        campus: "",
+        teamLead: "",
+        program: `${tag} no such programme`,
+      });
+      expect(empty.ok).toBe(false);
+      if (empty.ok) throw new Error("unreachable");
+      expect(empty.error).toMatch(/nothing to download/i);
     });
   });
 

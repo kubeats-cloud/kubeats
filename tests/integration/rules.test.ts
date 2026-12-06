@@ -11615,17 +11615,45 @@ describe.skipIf(!configured)("the rules enforced in Postgres", () => {
     });
 
     /**
-     * UPDATED FOR 0066. This used to assert that NEITHER verb was reachable
-     * at all — true from 0047 until 0066, which added target_statuses_update
-     * (both halves admin-gated) so an admin has a door to re-scope an
-     * existing row's campus_id. 0066's own header is explicit that the
-     * policy does not single out campus_id: "the application is the only
-     * caller, and its own action only ever sends campus_id" — so a rename
-     * through the policy is technically reachable too, same as
-     * institute_statuses (0026 lets a status's PK rename cascade). DELETE
-     * stays unreachable by anyone; 0066 deliberately did not add it.
+     * UPDATED FOR 0066, THEN FOR 0076 — AND THE SECOND UPDATE WAS OVERDUE.
+     *
+     * The history is the point, because this assertion has now been wrong
+     * twice in the same way. From 0047 until 0066 NEITHER verb was reachable.
+     * 0066 added `target_statuses_update` (both halves admin-gated), so an
+     * admin gained a door to re-scope an existing row's campus_id — and since
+     * that policy does not single out campus_id (0066's header: "the
+     * application is the only caller, and its own action only ever sends
+     * campus_id"), a rename through it is reachable too, same as
+     * `institute_statuses`. This test was updated for that.
+     *
+     * ⚠ WHAT IT WAS NOT UPDATED FOR IS 0076, which is titled "admins may
+     * delete an unused target status" and does exactly two things:
+     * `grant delete on public.target_statuses to authenticated` and
+     * `create policy target_statuses_delete ... using (public.is_admin())`.
+     * Its own proof block REQUIRES the grant to be there. So the sentence this
+     * test carried — "deleting was never asked for and must not be reachable"
+     * — described the schema as it stood before a migration that had already
+     * shipped, and it asserted an error that Postgres had stopped raising.
+     *
+     * It survived because the integration suite had not been run against a
+     * database in a while; the first full DB run surfaced it. Corrected here
+     * for repo hygiene: NO SQL and NO feature behaviour changes with this
+     * edit, only what the test claims the schema is.
+     *
+     * ⚠ AND THE SHAPE OF THE REFUSAL CHANGED WITH IT, which is the half worth
+     * keeping straight. Before 0076 a delete failed at the PRIVILEGE check, so
+     * it was a real error. Now the verb is granted and
+     * `target_statuses_delete`'s USING clause is what filters — so a rep's
+     * delete matches zero rows and reports no error at all, exactly like their
+     * update above and like the `institutes_update` hole this suite asserts
+     * elsewhere. "Refused" has to be read off the ROW, never off the error.
+     *
+     * The saved-value guard is a separate mechanism and is untouched by any of
+     * this: `target_status_targets_status_fk` is ON DELETE RESTRICT (0075), so
+     * a status with weekly values behind it still cannot be deleted by anyone.
+     * This row has none, which is the "unused" in 0076's title.
      */
-    it("lets an admin UPDATE (even rename) but never DELETE; a rep can do neither", async () => {
+    it("lets an admin UPDATE (even rename) and, since 0076, DELETE an unused one; a rep can do neither", async () => {
       const name = named("immutable");
       await admin.from("target_statuses").insert({ name });
 
@@ -11654,17 +11682,42 @@ describe.skipIf(!configured)("the rules enforced in Postgres", () => {
         .from("target_statuses").update({ name: renamed }).eq("name", name);
       expect(updated.error, updated.error?.message).toBeNull();
 
-      // DELETE, unlike UPDATE, was never GRANTed to `authenticated` at all
-      // (0047 granted select+insert, 0066 added update) - this fails at the
-      // privilege check before RLS even runs, so it IS a real error.
-      const deleted = await boss.db.from("target_statuses").delete().eq("name", renamed);
+      /*
+       * A REP'S DELETE IS GRANTED AT THE SQL LEVEL (0076 grants DELETE to
+       * `authenticated` as a whole) and refused by the POLICY, so — exactly
+       * like their update above — it raises nothing and matches zero rows.
+       * Asserted on the row rather than on the error, because the error is
+       * null in both the allowed and the refused case.
+       */
+      const repDelete = await repA.db
+        .from("target_statuses")
+        .delete()
+        .eq("name", renamed)
+        .select("name");
+      expect(repDelete.error, repDelete.error?.message).toBeNull();
+      expect(repDelete.data, "a rep's delete must match no rows").toEqual([]);
+
+      const { data: survived } = await admin
+        .from("target_statuses").select("name").eq("name", renamed);
       expect(
-        deleted.error,
-        "deleting was never asked for and must not be reachable",
-      ).not.toBeNull();
+        survived,
+        "the rep's delete must not have removed anything",
+      ).toHaveLength(1);
+
+      // And an ADMIN's delete goes through, which is the whole of 0076.
+      const deleted = await boss.db
+        .from("target_statuses")
+        .delete()
+        .eq("name", renamed)
+        .select("name");
+      expect(deleted.error, deleted.error?.message).toBeNull();
+      expect(
+        deleted.data,
+        "an admin may delete a target status nothing has used",
+      ).toHaveLength(1);
 
       const { data } = await admin.from("target_statuses").select("name").eq("name", renamed);
-      expect(data, "the row must still be there, under its new name").toHaveLength(1);
+      expect(data, "the row is gone").toEqual([]);
     });
   });
 

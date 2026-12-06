@@ -134,6 +134,44 @@ export function clearedTargetReportHref(defaultYear: number): string {
   return `/leads/report/targets?${TARGET_PARAM.year}=${defaultYear}`;
 }
 
+/**
+ * The four narrowings in words, for the printout's header.
+ *
+ * ⚠ IT EXISTS BECAUSE A SHEET OF PAPER HAS NO FILTER BAR. On screen the
+ * controls are three inches above the table, so "34 / 50" is obviously the
+ * whole company or obviously one rep. On a PDF somebody has forwarded there is
+ * nothing to say which — and a printout that cannot be told apart from a wider
+ * one is worse than no printout, because it will be read as the wider one.
+ *
+ * ⚠ ALWAYS FOUR PARTS, INCLUDING THE "ALL" ONES, which is the opposite of
+ * `targetFilterParams()` and deliberately so. That function omits what is not
+ * set because a URL is read by a machine; this is read by a person, and the
+ * difference between "we filtered to one campus" and "we did not filter by
+ * campus" has to be visible rather than inferred from an absence. A
+ * variable-length sentence would also make two printouts of different scopes
+ * different SHAPES, so a reader could not compare them at a glance.
+ *
+ * The year is NOT in here: it is the report's subject rather than a narrowing,
+ * and it is already in the title line above. Same split `targetFilterParams()`
+ * makes.
+ */
+export function describeTargetScope(
+  filters: Pick<TargetReportFilterValues, "program">,
+  names: {
+    /** Resolved labels, or null for "not narrowed". */
+    rep: string | null;
+    campus: string | null;
+    teamLead: string | null;
+  },
+): string {
+  return [
+    names.rep ?? "All representatives",
+    names.campus ?? "All campuses",
+    names.teamLead ?? "All team leads",
+    filters.program || "All programmes",
+  ].join(" · ");
+}
+
 /* ------------------------------------------------------------------ */
 /* Percentages on screen                                              */
 /* ------------------------------------------------------------------ */
