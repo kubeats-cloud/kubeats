@@ -21,6 +21,26 @@ import { parseLeadSheet } from "@/lib/validation/lead";
  */
 import { parseTargetSheet } from "@/lib/validation/lead-target";
 import { draftFrom, toSaveRows } from "@/lib/lead-target-form";
+/*
+ * ⚠ PASS 3's PRESENTATION LAYER, FOR THE SAME REASON THE TWO ABOVE ARE HERE.
+ * The "report page's model" block drives the RPC's rows through the real
+ * grouping, the real column list and the real summary cards, because the chain
+ * between Postgres and the two figures a client reads first is where a
+ * percentage quietly becomes an average of the reps' instead of total ÷ total.
+ * `buildTargetAchievementModel()` is pure; `lead-target-report.ts` imports only
+ * its types.
+ */
+import {
+  buildTargetAchievementModel,
+  type LeadTargetAchievementRow,
+} from "@/lib/lead-targets";
+import {
+  TARGET_CELLS,
+  programFlagOf,
+  repSummaryLine,
+  summaryCards,
+  targetCellText,
+} from "@/lib/lead-target-report";
 
 /**
  * Migration 0078's behavioural half.
@@ -2520,6 +2540,292 @@ suite("0084 lead programme targets, the save and the achievement report", () => 
         expect(notTheirs.error).toBeNull();
         expect(notTheirs.data).toEqual([]);
       });
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* The Target-vs-Achievement REPORT's read path                      */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * ⚠ WHAT THIS BLOCK ADDS OVER THE `lead_target_achievement counting` ONE
+   * ABOVE, which already pins the RPC's own numbers. This one asks what the
+   * PAGE gets: the RPC's rows through `buildTargetAchievementModel()` and on
+   * into `summaryCards()`, which is the whole chain between Postgres and the
+   * two figures a client reads first. Three things can be wrong in it and none
+   * is visible from either end alone — the rows could group onto the wrong rep,
+   * the overall percentage could be an average of the reps' instead of
+   * total ÷ total, and a filter could narrow the tables while the cards kept
+   * describing everybody.
+   *
+   * ⚠ `getLeadTargetAchievement()` ITSELF CANNOT BE CALLED HERE. It builds its
+   * client with `createClient()` from `@/lib/supabase/server`, which reads
+   * `cookies()` and so needs a request. Every integration suite in this repo
+   * draws the line the same way: import the PURE modules from `src/` and drive
+   * them with a real session's RPC result, which is exactly what that function
+   * is minus the client construction.
+   */
+  describe("the report page's model", () => {
+    const achievementRows = async (
+      client: SupabaseClient,
+      args: Record<string, unknown> = {},
+    ): Promise<LeadTargetAchievementRow[]> => {
+      const result = await client.rpc("lead_target_achievement", {
+        p_admission_year: YEAR,
+        ...args,
+      });
+      expect(result.error).toBeNull();
+      return (result.data ?? []) as LeadTargetAchievementRow[];
+    };
+
+    /*
+     * ⚠ NARROWED TO ONE REP FOR THE EXACT-TOTAL ASSERTIONS, deliberately. The
+     * unfiltered report's grand total is a figure about whatever else is in the
+     * database, so pinning it here would make this test a statement about the
+     * project rather than about the fixture. Rep A's own totals are arithmetic
+     * on four rows this suite created.
+     *
+     * Worked out by hand from the fixture seeded in `beforeAll`:
+     *
+     *   B.Tech   target 15/5   achieved 2/1   leads 3
+     *   BBA      target  8/2   achieved 0/0   leads 1
+     *   B.Tech.  target  4/1   achieved 0/0   leads 0  <- the misspelling
+     *   ---------------------------------------------------
+     *   total    target 27/8   achieved 2/1
+     *            forms 2/27 = 7.4%  -> 7
+     *            adms  1/8  = 12.5% -> 13 (rounded, not truncated)
+     */
+    it("groups one rep's rows with the subtotals the screen prints", async () => {
+      const model = buildTargetAchievementModel(
+        await achievementRows(admin, { p_rep: repAId }),
+      );
+
+      expect(model.reps).toHaveLength(1);
+      const rep = model.reps[0];
+      expect(rep.repId).toBe(repAId);
+      expect(rep.programs).toHaveLength(3);
+
+      expect(rep.formTarget).toBe(27);
+      expect(rep.formAchieved).toBe(2);
+      expect(rep.formPct).toBe(7);
+      expect(rep.admissionTarget).toBe(8);
+      expect(rep.admissionAchieved).toBe(1);
+      expect(rep.admissionPct).toBe(13);
+
+      // The summary line the folded card shows, from the same figures.
+      expect(repSummaryLine(rep)).toBe(
+        "3 Programs · Forms 2/27 · Admissions 1/8",
+      );
+    });
+
+    /*
+     * ⚠ THE TABLE'S SIX CELLS, READ THROUGH THE SHARED COLUMN LIST. This is the
+     * assertion that would catch a column of admission figures sitting under a
+     * Forms heading, which is the failure `TARGET_CELLS` exists to prevent and
+     * the one nobody re-checks on a PDF.
+     */
+    it("fills the grouped table from the RPC's own rows", async () => {
+      const model = buildTargetAchievementModel(
+        await achievementRows(admin, { p_rep: repAId }),
+      );
+      const rep = model.reps[0];
+      const bTech = rep.programs.find((row) => row.program === "B.Tech");
+      if (!bTech) throw new Error("no B.Tech row");
+
+      expect(TARGET_CELLS.map((cell) => targetCellText(cell, bTech))).toEqual([
+        "15",
+        "5",
+        "2",
+        "1",
+        "13%",
+        "20%",
+      ]);
+
+      // And the Total row, through the identical six accessors.
+      expect(TARGET_CELLS.map((cell) => targetCellText(cell, rep))).toEqual([
+        "27",
+        "8",
+        "2",
+        "1",
+        "7%",
+        "13%",
+      ]);
+    });
+
+    /*
+     * ⚠ THE MISSPELLING SIGNAL, END TO END. `B.Tech.` — with the trailing stop
+     * — is seeded as a target and matches no lead, which 0084's header says the
+     * schema cannot prevent: the programme is free text matched to
+     * `leads.programs` by `lower(btrim(...))` and there is no catalogue either
+     * side can reference. Without the flag it reads as an ordinary unmet target
+     * for ever.
+     */
+    it("flags the targeted programme no lead is under", async () => {
+      const model = buildTargetAchievementModel(
+        await achievementRows(admin, { p_rep: repAId }),
+      );
+      const rows = model.reps[0].programs;
+
+      const misspelled = rows.find((row) => row.program === "B.Tech.");
+      if (!misspelled) throw new Error("no B.Tech. row");
+      expect(misspelled.leadsTotal).toBe(0);
+      expect(programFlagOf(misspelled)?.kind).toBe("no-leads");
+
+      // The correctly-spelled one, with leads behind it, is not flagged —
+      // however far behind its target it is.
+      const ordinary = rows.find((row) => row.program === "B.Tech");
+      expect(programFlagOf(ordinary!)).toBeNull();
+    });
+
+    /*
+     * ⚠ THE CARDS ARE total ÷ total AND NEVER THE MEAN OF THE REPS', which is
+     * the one piece of arithmetic on this screen that is easy to get wrong and
+     * hard to notice. Rep A is at 7% on forms and rep B at 33%; the mean is 20%,
+     * which is not a fact about anything — it weights a 27-form commitment
+     * equally with a 3-form one.
+     */
+    it("summarises the whole selection by dividing the summed counts", async () => {
+      const model = buildTargetAchievementModel(await achievementRows(admin));
+      const reps = new Map(model.reps.map((rep) => [rep.repId, rep]));
+      // Both reps are in an unfiltered admin read; other rows may be too, which
+      // is why the totals below are asserted on the two-rep arithmetic rather
+      // than on the model's grand total.
+      expect(reps.has(repAId)).toBe(true);
+      expect(reps.has(repBId)).toBe(true);
+      expect(reps.get(repAId)?.formPct).toBe(7);
+      expect(reps.get(repBId)?.formPct).toBe(33);
+
+      const narrowed = buildTargetAchievementModel(
+        (await achievementRows(admin)).filter((row) =>
+          [repAId, repBId].includes(row.rep_id),
+        ),
+      );
+      const [form, admission] = summaryCards(narrowed);
+      // Forms: 2 + 1 of 27 + 3 = 3/30 = 10%.
+      expect(form.headline).toBe("3 / 30");
+      expect(form.pct).toBe(10);
+      expect(form.pct).not.toBe(Math.round((7 + 33) / 2));
+      // Admissions: 1 + 1 of 8 + 1 = 2/9 = 22.2% -> 22.
+      expect(admission.headline).toBe("2 / 9");
+      expect(admission.pct).toBe(22);
+    });
+
+    it("narrows the cards with the rep filter, not just the tables", async () => {
+      const [onlyB] = summaryCards(
+        buildTargetAchievementModel(
+          await achievementRows(admin, { p_rep: repBId }),
+        ),
+      );
+      // Rep B alone: 1 of 3 forms.
+      expect(onlyB.headline).toBe("1 / 3");
+      expect(onlyB.pct).toBe(33);
+      expect(onlyB.width).toBe(33);
+    });
+
+    /*
+     * The programme filter folds case on BOTH sides in SQL, so the option list
+     * needs only one spelling — which is what `programSuggestions()` relies on
+     * and why the page resolves a URL's programme case-insensitively.
+     */
+    it("takes a programme filter in any capitalisation", async () => {
+      for (const spelling of ["B.Tech", "b.tech", "B.TECH"]) {
+        const model = buildTargetAchievementModel(
+          await achievementRows(admin, { p_rep: repAId, p_program: spelling }),
+        );
+        const programs = model.reps[0]?.programs ?? [];
+        expect(programs.map((row) => row.program), spelling).toEqual(["B.Tech"]);
+      }
+    });
+
+    it("gives a team lead their own rep and the same shape", async () => {
+      const model = buildTargetAchievementModel(await achievementRows(lead));
+      // Rep A reports to this lead; rep B reports to another.
+      expect(model.reps.map((rep) => rep.repId)).toEqual([repAId]);
+      expect(model.reps[0].programs).toHaveLength(3);
+      // ⚠ AND THE CARDS WORK FOR THEM, which is the point of the RPC being
+      // DEFINER: an INVOKER copy would hand a team lead a full target column
+      // and a zero achievement column, with nothing on screen to say why.
+      const [form] = summaryCards(model);
+      expect(form.headline).toBe("2 / 27");
+      expect(form.pct).toBe(7);
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* 0085 last_lead_upload_at()                                        */
+  /* ---------------------------------------------------------------- */
+
+  describe("last_lead_upload_at", () => {
+    /** The max this suite's own snapshot was uploaded at, read privileged. */
+    const maxUploadedAt = async () => {
+      const rows = await service.from("leads").select("uploaded_at");
+      expect(rows.error).toBeNull();
+      const stamps = (rows.data ?? []).map((row) =>
+        new Date((row as { uploaded_at: string }).uploaded_at).getTime(),
+      );
+      expect(stamps.length).toBeGreaterThan(0);
+      return Math.max(...stamps);
+    };
+
+    it("returns max(uploaded_at) over the snapshot", async () => {
+      const answer = await admin.rpc("last_lead_upload_at");
+      expect(answer.error).toBeNull();
+      expect(answer.data).not.toBeNull();
+      expect(new Date(answer.data as string).getTime()).toBe(
+        await maxUploadedAt(),
+      );
+    });
+
+    /*
+     * ⚠ THE TEST THE FUNCTION EXISTS FOR, and it asserts both halves: what a
+     * team lead gets from the RPC, and what they get from the obvious
+     * implementation it replaced. `leads_select` (0078 §4) is a bare
+     * `is_admin()` and 0078 §7d forbids it growing an `or supervises(...)`, so
+     * a direct `max(uploaded_at)` returns NOTHING for them — which renders as
+     * "nothing has ever been uploaded": the one answer that is both wrong and
+     * reassuring.
+     */
+    it("answers a team lead, where a direct select over leads does not", async () => {
+      const viaRpc = await lead.rpc("last_lead_upload_at");
+      expect(viaRpc.error).toBeNull();
+      expect(viaRpc.data).not.toBeNull();
+      expect(new Date(viaRpc.data as string).getTime()).toBe(
+        await maxUploadedAt(),
+      );
+
+      // The implementation this replaced, run as the same team lead.
+      const direct = await lead.from("leads").select("uploaded_at");
+      expect(direct.error).toBeNull();
+      expect(direct.data).toEqual([]);
+    });
+
+    /*
+     * ⚠ A REP MAY CALL IT TOO, and that is deliberate rather than an oversight
+     * in the grant. It is granted to `authenticated`, and a MAPPED rep already
+     * reads `uploaded_at` on every lead `my_leads()` returns them
+     * (`MyLead.uploadedAt`), so for them it is a value they could compute
+     * anyway. An unmapped rep learns one timestamp and nothing else: there is
+     * no parameter to pass, no column to select and no row in the return.
+     * Asserted so that a future narrowing of the grant is a deliberate change
+     * rather than a surprise.
+     */
+    it("answers a rep as well, which the grant to authenticated means", async () => {
+      const asRep = await repA.rpc("last_lead_upload_at");
+      expect(asRep.error).toBeNull();
+      expect(new Date(asRep.data as string).getTime()).toBe(
+        await maxUploadedAt(),
+      );
+    });
+
+    it("holds anon out entirely", async () => {
+      const anonClient = createClient(url!, anon!, {
+        auth: { persistSession: false },
+      });
+      const attempt = await anonClient.rpc("last_lead_upload_at");
+      // Revoked from public AND from anon, so this is a privilege error rather
+      // than a null answer — the two must not be confusable.
+      expect(attempt.error).not.toBeNull();
+      expect(attempt.data).toBeNull();
     });
   });
 

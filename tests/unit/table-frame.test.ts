@@ -66,6 +66,14 @@ const TABLES = [
   "components/dashboard/team-snapshot.tsx",
   "components/institutes/institutes-browser.tsx",
   /*
+   * The per-rep programme table on the Target-vs-Achievement report. TWO header
+   * rows — three bands of Form/Admission over a Program column that spans both
+   * — so it is the second table in the app after the activity grid to need the
+   * `table-head-row-1` / `table-head-row-2` pinning, and the frame is the only
+   * scrollbox it has.
+   */
+  "components/leads/target-program-table.tsx",
+  /*
    * The targets-sheet upload PREVIEW (Manage Targets). It is on this list for
    * the reason the list exists rather than for any special property: it is a
    * new table, and a new table must not quietly ship the old inert header.

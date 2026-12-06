@@ -6,6 +6,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { TableFrame } from "@/components/ui/table-frame";
 import { EmptyState, ErrorState } from "@/components/states";
 import { PrintButton } from "@/components/leads/print-button";
+import { ReportToggle } from "@/components/leads/report-toggle";
 import { requireStaff } from "@/lib/admin";
 import { getLeadsReport, type LeadsReportSource } from "@/lib/leads-report";
 import { formatDateTime } from "@/lib/dates";
@@ -227,7 +228,18 @@ export default async function LeadsReportPage() {
             : "Your reps' lead volume, payment split and admission/verification counts, by source. Counts only — no contact detail."
         }
         action={
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {/*
+              THE OTHER LEADS REPORT. Target vs Achievement is a sibling route
+              and not a seventh nav tab — see `REPORT_TABS` in
+              `lead-target-report.ts` for why — so this is how a reader gets to
+              it and back. Deliberately the ONLY change to this file: everything
+              `leads-print.test.ts` pins about this page (it builds from
+              `getLeadsReport`, gates on `requireStaff()`, carries
+              `data-print-landscape`, and reads no leads) is a property of the
+              lines around it, and adding a link disturbs none of them.
+            */}
+            <ReportToggle active="leads" />
             <PrintButton />
             {gate.isAdmin && (
               <Button asChild variant="outline" className="no-print h-10">

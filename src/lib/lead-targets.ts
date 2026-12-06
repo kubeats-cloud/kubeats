@@ -502,3 +502,49 @@ export async function getRepProgramTargets(
 
   return (data ?? []) as TargetProgramTotal[];
 }
+
+/**
+ * When the current leads snapshot was uploaded, or null if nothing has been.
+ *
+ * ⚠ THE ONE READ ON THIS SCREEN THAT IS ABOUT LEADS, AND IT IS A SCALAR. Every
+ * achieved figure on the Target-vs-Achievement report is a count over the
+ * CURRENT snapshot, so a report read in March against February's upload is a
+ * report about February — and without this line a stale snapshot and a bad
+ * month look exactly alike. That is the whole of what it is for.
+ *
+ * ⚠ IT DOES NOT RETIRE THIS FILE'S "NEVER SEES A LEAD" PROPERTY, and the
+ * distinction is worth being precise about rather than waving at. That property
+ * is about SHAPES: there is no lead name, email or mobile in anything this
+ * module returns, so there is nothing here to withhold or forget to withhold.
+ * `last_lead_upload_at()` (migration 0085) returns one `timestamptz`, takes no
+ * parameters, and has no column to select and no filter to push into it. A team
+ * lead can already read the per-source lead COUNTS that upload produced through
+ * `leads_report()`, so the timestamp tells them nothing about anybody that the
+ * screen they are standing on does not.
+ *
+ * ⚠ AND IT IS AN RPC RATHER THAN `select max(uploaded_at) from leads`, which is
+ * the version that would work in testing and fail in production. `leads_select`
+ * (0078 §4) is a bare `public.is_admin()` and 0078 §7d forbids it ever growing
+ * an `or supervises(...)`, so a TEAM LEAD — half this screen's audience —
+ * matches no row in that table and a direct select hands them NULL. NULL
+ * renders as an em dash, which reads as "nothing has ever been uploaded": the
+ * one answer that is both wrong and reassuring. 0085's header makes the same
+ * argument from the SQL side at more length.
+ *
+ * NULL IS A REAL ANSWER and is returned as one. `max()` over an empty table is
+ * NULL — a true statement about a fresh project — so a failed call and an empty
+ * table deliberately produce the same thing here: the line reads "—" and the
+ * rest of the report is unaffected. It is a context line, not a figure, and no
+ * number on the screen depends on it.
+ */
+export async function getLastLeadUpload(): Promise<string | null> {
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("last_lead_upload_at");
+
+  if (error) {
+    logError("lead-targets:last-upload", error);
+    return null;
+  }
+
+  return (data as string | null) ?? null;
+}
