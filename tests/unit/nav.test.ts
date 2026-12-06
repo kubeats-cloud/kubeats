@@ -183,6 +183,40 @@ describe("the admin / staff path split", () => {
     }
   });
 
+  /**
+   * The student lead report (0090) — a report ABOUT ROWS, so it narrows to a
+   * team the moment `supervises()` does, which is the test every STAFF_PATHS
+   * entry is placed by.
+   *
+   * ⚠ AND ITS PARENT STAYS UNGATED, which is the mirror image of the `/leads`
+   * subtree. There the LIST is rep-only and the report is staff, so the bare
+   * route needed an anchored regex to stop its gate swallowing the leaves.
+   * Here the list is open to everybody — a rep has their own pipeline, a team
+   * lead sees their reps' rows through RLS — and only this LEAF is narrowed.
+   * A prefix entry is therefore safe: `matches()` has a `/` boundary, so it
+   * catches `/student-leads/report` and nothing shorter.
+   */
+  it("gates the student lead report to staff and leaves its parent open", () => {
+    expect(isStaffOnlyPath("/student-leads/report")).toBe(true);
+    expect(isAdminOnlyPath("/student-leads/report")).toBe(false);
+    expect(isRepOnlyPath("/student-leads/report")).toBe(false);
+
+    // The parent and the rep-facing leaves are untouched by that entry.
+    for (const path of [
+      "/student-leads",
+      "/student-leads/new",
+      "/student-leads/import",
+      "/student-leads/8b1a9953-4c22-4d1f-9b1a-99534c224d1f",
+    ]) {
+      expect(isStaffOnlyPath(path), path).toBe(false);
+      expect(isAdminOnlyPath(path), path).toBe(false);
+      expect(isRepOnlyPath(path), path).toBe(false);
+    }
+
+    // Not a look-alike, either: the boundary is a slash.
+    expect(isStaffOnlyPath("/student-leads/reporting")).toBe(false);
+  });
+
   /** The lists must not overlap, or the proxy's two rules would contradict. */
   it("never puts a path in both lists", () => {
     for (const path of [...STAFF_PATHS, ...ADMIN_ONLY_PATHS]) {

@@ -348,6 +348,31 @@ export const STAFF_PATHS = [
    * `supervises()` does — the same test `/institutes/report` is placed by.
    */
   "/leads/report",
+  /*
+   * The student lead report (0090).
+   *
+   * ⚠ ITS PARENT `/student-leads` IS DELIBERATELY NOT GATED AT ALL, which
+   * makes this the mirror image of the `/leads` subtree above and is worth
+   * seeing clearly. There, the LIST is rep-only and the report is staff — two
+   * audiences, so the bare route needed an anchored regex to stop its gate
+   * swallowing the leaves. Here the list is open to everybody and only this
+   * LEAF is narrowed: a rep has their own pipeline at `/student-leads`, a team
+   * lead sees their reps' rows there through `supervises()`, and this is the
+   * aggregate neither a rep needs nor should have.
+   *
+   * ⚠ A PREFIX ENTRY IS SAFE BECAUSE `/student-leads` IS NOT IN ANY LIST.
+   * `matches()` is prefix-based with a `/` boundary, so this entry catches
+   * `/student-leads/report` and anything under it and NOTHING ELSE —
+   * `/student-leads`, `/new`, `/import` and `/<id>` are all shorter or
+   * divergent paths and are untouched. Had the bare route been rep-only, this
+   * is exactly where the `/leads/manage` trap would have bitten.
+   *
+   * STAFF_PATHS rather than ADMIN_ONLY_PATHS by the same test as every other
+   * entry here: it is a report ABOUT ROWS, rows have owners, and
+   * `student_lead_report()`'s `supervises(sl.rep_id)` narrows it to one team
+   * the moment there is one.
+   */
+  "/student-leads/report",
 ] as const;
 
 /**

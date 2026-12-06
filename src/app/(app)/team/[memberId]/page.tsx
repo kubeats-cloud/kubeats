@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeftIcon, NetworkIcon, SlidersHorizontalIcon } from "lucide-react";
+import { ArrowLeftIcon, GraduationCapIcon, NetworkIcon, SlidersHorizontalIcon } from "lucide-react";
 import { PageHeader } from "@/components/page-header";
 import { SectionTitle } from "@/components/section-title";
 import { Badge } from "@/components/ui/badge";
@@ -301,6 +301,20 @@ export default async function MemberHubPage(props: PageProps<"/team/[memberId]">
         </Button>
         <Button asChild variant="outline" className="h-11">
           <Link href={`/review?member=${memberId}`}>Every visit in Review</Link>
+        </Button>
+        {/*
+          ⚠ IT LINKS TO `/student-leads` WITH A FILTER, NOT TO A SCREEN OF ITS
+          OWN. That list already narrows by rep — `?rep=<id>` is the staff
+          filter 0090 added — and `student_leads_select` narrows it again by
+          `supervises()`, so a team lead following this link sees their own
+          rep's pipeline and nothing wider. Building a second per-member list
+          here would be a second place for the same query to drift.
+        */}
+        <Button asChild variant="outline" className="h-11">
+          <Link href={`/student-leads?rep=${memberId}`}>
+            <GraduationCapIcon className="size-4" aria-hidden />
+            Their student leads
+          </Link>
         </Button>
         <Button asChild variant="outline" className="h-11">
           <Link href="/team/hierarchy">

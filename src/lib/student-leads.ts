@@ -246,8 +246,53 @@ export async function listStudentLeads(
     if (filters.from) query = query.gte("follow_up_date", filters.from);
     if (filters.to) query = query.lte("follow_up_date", filters.to);
 
+    /*
+     * ⚠ THE THREE STAFF FILTERS NARROW; THEY NEVER WIDEN. `student_leads_select`
+     * has already decided which rows exist for this caller, and an `.in()` can
+     * only intersect with that — so a rep who hand-edits `?rep=<somebody else>`
+     * gets an empty list rather than somebody else's leads. That is why these
+     * are applied for every role rather than behind a check: a second role
+     * test here would be a weaker copy of a rule the database already holds.
+     */
+    if (filters.campusIds.length > 0) {
+      query = query.in("campus_id", filters.campusIds);
+    }
+    if (repScope !== null) query = query.in("rep_id", repScope);
+
     return query;
   };
+
+  /*
+   * ⚠ THE TEAM-LEAD FILTER IS RESOLVED TO ITS REPS FIRST, because there is no
+   * column to filter on: `student_leads` holds a `rep_id`, and "whose team
+   * lead is X" lives on `profiles.team_lead_id`. One extra query, and only
+   * when that filter is actually used.
+   *
+   * INTERSECTED WITH AN EXPLICIT REP FILTER rather than OR-ed, so picking a
+   * team lead AND a rep means "that rep, if they are on that team" — which is
+   * what two narrowing controls in a row mean everywhere else on this screen.
+   * A team lead with no reps resolves to an empty list, which correctly
+   * returns nothing rather than silently dropping the filter.
+   */
+  let repScope: string[] | null =
+    filters.repIds.length > 0 ? filters.repIds : null;
+
+  if (filters.teamLeadIds.length > 0) {
+    const { data: team, error: teamError } = await supabase
+      .from("profiles")
+      .select("id")
+      .in("team_lead_id", filters.teamLeadIds);
+
+    if (teamError) {
+      logError("student-leads:team-filter", teamError);
+      return { ok: false, error: "We could not load your student leads." };
+    }
+
+    const ids = (team ?? []).map((row) => row.id);
+    repScope = repScope === null ? ids : repScope.filter((id) => ids.includes(id));
+    // An empty intersection must stay empty, not become "no filter".
+    if (repScope.length === 0) repScope = [];
+  }
 
   // A HEAD count first, so `auditWindow()` has a total before the range is
   // chosen. Asking for a range past the end returns nothing and would show an

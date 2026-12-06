@@ -49,17 +49,37 @@ import type { StudentLeadCatalogue } from "@/lib/validation/student-lead";
  * rep asks without having ticked Contacted first, and narrowing the options
  * would make that question unaskable. Two controls, two rules, deliberately.
  */
+/** A staff-only filter's options: campuses, reps or team leads. */
+export interface StaffFilterOption {
+  id: string;
+  name: string;
+}
+
 export function StudentLeadsFilters({
   filters,
   sort,
   catalogue,
   matched,
+  campuses = [],
+  reps = [],
+  teamLeads = [],
 }: {
   filters: StudentLeadFilters;
   sort: StudentLeadSort;
   catalogue: StudentLeadCatalogue;
   /** How many leads the current filters match, across every page. */
   matched: number;
+  /*
+   * ⚠ THE THREE BELOW ARE STAFF-ONLY AND DEFAULT TO EMPTY, which is how a
+   * rep gets no control rather than an empty one. Their list is their own, so
+   * a campus or rep filter would narrow one person's pipeline to itself —
+   * a control that can only ever be a no-op. The page passes them only for a
+   * supervisor; `student_leads_select` is what actually decides the rows
+   * either way.
+   */
+  campuses?: StaffFilterOption[];
+  reps?: StaffFilterOption[];
+  teamLeads?: StaffFilterOption[];
 }) {
   const router = useRouter();
   const [q, setQ] = useState(filters.q);
@@ -80,8 +100,11 @@ export function StudentLeadsFilters({
       programs: build(catalogue.programs),
       statuses: build(catalogue.statuses),
       subStatuses: build(catalogue.subStatuses),
+      campuses: build(campuses),
+      reps: build(reps),
+      teamLeads: build(teamLeads),
     };
-  }, [catalogue]);
+  }, [catalogue, campuses, reps, teamLeads]);
 
   /** Apply a change to one field, keeping everything else, back to page 1. */
   const go = (next: Partial<StudentLeadFilters>) => {
@@ -104,6 +127,9 @@ export function StudentLeadsFilters({
       names.map((name) => map.toId.get(name)).filter((v): v is string => !!v),
   });
 
+  const campusPick = pick(maps.campuses, filters.campusIds);
+  const repPick = pick(maps.reps, filters.repIds);
+  const teamLeadPick = pick(maps.teamLeads, filters.teamLeadIds);
   const programPick = pick(maps.programs, filters.programIds);
   const statusPick = pick(maps.statuses, filters.statusIds);
   const subStatusPick = pick(maps.subStatuses, filters.subStatusIds);
@@ -198,6 +224,52 @@ export function StudentLeadsFilters({
           />
         </div>
       </div>
+
+      {/*
+        The supervisor's row, rendered only when the page passes options. It
+        sits ABOVE the shared filters because "whose leads am I looking at" is
+        the question a supervisor answers first, and the programme and status
+        filters are then read inside that answer.
+      */}
+      {(campuses.length > 0 || reps.length > 0 || teamLeads.length > 0) && (
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {campuses.length > 0 && (
+            <div className="space-y-2">
+              <Label>Campus</Label>
+              <FilterMultiSelect
+                label="Campuses"
+                options={maps.campuses.names}
+                selected={campusPick.selected}
+                onChange={(names) => go({ campusIds: campusPick.onChange(names) })}
+              />
+            </div>
+          )}
+          {teamLeads.length > 0 && (
+            <div className="space-y-2">
+              <Label>Team lead</Label>
+              <FilterMultiSelect
+                label="Team leads"
+                options={maps.teamLeads.names}
+                selected={teamLeadPick.selected}
+                onChange={(names) =>
+                  go({ teamLeadIds: teamLeadPick.onChange(names) })
+                }
+              />
+            </div>
+          )}
+          {reps.length > 0 && (
+            <div className="space-y-2">
+              <Label>Rep</Label>
+              <FilterMultiSelect
+                label="Reps"
+                options={maps.reps.names}
+                selected={repPick.selected}
+                onChange={(names) => go({ repIds: repPick.onChange(names) })}
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div className="space-y-2">

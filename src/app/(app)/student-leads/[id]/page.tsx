@@ -9,7 +9,9 @@ import { Card, CardContent } from "@/components/ui/card";
 import { StudentLeadForm } from "@/components/student-leads/student-lead-form";
 import { StudentLeadTimeline } from "@/components/student-leads/student-lead-timeline";
 import { StudentStatusChange } from "@/components/student-leads/student-status-change";
-import { getCurrentUser, isStaff } from "@/lib/auth";
+import { ReassignStudentLead } from "@/components/student-leads/reassign-student-lead";
+import { getCurrentUser, isAdmin, isStaff } from "@/lib/auth";
+import { listAllReps } from "@/lib/admin";
 import { formatDate, formatDateTime } from "@/lib/dates";
 import { settled } from "@/lib/errors";
 import {
@@ -37,10 +39,13 @@ export const metadata = { title: "Student lead" };
  * `is_admin()`, so an admin COULD write — but `update_student_lead()` and
  * `change_student_lead_status()` are a rep's working controls, and a
  * supervisor quietly changing a lead's status under its owner is the kind of
- * edit that shows up later as "I never did that". Pass 3's reassignment is the
- * sanctioned staff action and it is audited. A team lead is refused outright
- * by the actions' own gate, so showing them the controls would be showing
- * buttons that cannot work.
+ * edit that shows up later as "I never did that". A team lead is refused
+ * outright by those actions' own gate, so showing them the controls would be
+ * showing buttons that cannot work.
+ *
+ * REASSIGNMENT IS THE ONE SANCTIONED STAFF WRITE (0090), it is admin-only
+ * through FO052, and it is audited: 0088's trigger records it by name in the
+ * timeline at the foot of this page. Its card is below.
  */
 export default async function StudentLeadPage(
   props: PageProps<"/student-leads/[id]">,
@@ -53,15 +58,19 @@ export default async function StudentLeadPage(
   if (!lead) notFound();
 
   const staff = isStaff(user);
+  const admin = isAdmin(user);
   const mine = lead.repId === user.id;
 
-  const [catalogue, history] = await Promise.all([
+  const [catalogue, history, reps] = await Promise.all([
     settled(
       listStudentLeadCatalogue(),
       EMPTY_STUDENT_LEAD_CATALOGUE,
       "student-lead:catalogue",
     ),
     settled(listStudentLeadHistory(lead.id), [], "student-lead:history"),
+    // Only an admin may reassign (FO052), so only an admin's page pays for
+    // the list.
+    admin ? settled(listAllReps(), [], "student-lead:reps") : Promise.resolve([]),
   ]);
 
   return (
@@ -151,6 +160,30 @@ export default async function StudentLeadPage(
 
           <SectionTitle className="mt-8">Edit details</SectionTitle>
           <StudentLeadForm catalogue={catalogue} lead={lead} />
+        </>
+      )}
+
+      {/*
+        ⚠ ADMIN-ONLY, AND BELOW THE REP'S OWN CONTROLS. `guard_student_lead_owner()`
+        (FO052, 0090) refuses a rep_id change by anybody else, so a team lead
+        seeing this card would be offered a control they are refused. It sits
+        after the editing controls because reassigning is the rarer errand and
+        the more consequential one — it grants and revokes access rather than
+        changing a field.
+      */}
+      {admin && (
+        <>
+          <SectionTitle className="mt-8">Reassign</SectionTitle>
+          <Card>
+            <CardContent className="pt-6">
+              <ReassignStudentLead
+                leadId={lead.id}
+                ownerId={lead.repId}
+                ownerName={lead.repName}
+                reps={reps}
+              />
+            </CardContent>
+          </Card>
         </>
       )}
 

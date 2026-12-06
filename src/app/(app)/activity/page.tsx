@@ -23,8 +23,8 @@ import { permittedCampuses, resolveCampusFilter } from "@/lib/campuses";
 import { ActivityTabs } from "@/components/activity/activity-tabs";
 import {
   DEFAULT_ACTIVITY_TAB,
+  type ActivityPanelKey,
   isActivityTabKey,
-  type ActivityTabKey,
 } from "@/components/activity/activity-tabs-meta";
 import { RepActivityBox } from "@/components/activity/rep-activity-box";
 import { CallActivityBox } from "@/components/activity/call-activity-box";
@@ -100,7 +100,7 @@ export default async function ActivityPage(props: PageProps<"/activity">) {
   }
 
   const rawTab = first(searchParams.tab);
-  const initialTab: ActivityTabKey = isActivityTabKey(rawTab)
+  const initialTab: ActivityPanelKey = isActivityTabKey(rawTab)
     ? rawTab
     : DEFAULT_ACTIVITY_TAB;
 

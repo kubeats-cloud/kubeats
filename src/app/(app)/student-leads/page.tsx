@@ -6,6 +6,10 @@ import { EmptyState, ErrorState } from "@/components/states";
 import { StudentLeadsFilters } from "@/components/student-leads/student-leads-filters";
 import { StudentLeadsTable } from "@/components/student-leads/student-leads-table";
 import { getCurrentUser, isStaff } from "@/lib/auth";
+import { listTeamMembers } from "@/lib/admin";
+import { permittedCampuses } from "@/lib/campuses";
+import { campusLabel } from "@/lib/campus-display";
+import { listReps } from "@/lib/closing-report";
 import { redirect } from "next/navigation";
 import { settled } from "@/lib/errors";
 import {
@@ -75,7 +79,20 @@ export default async function StudentLeadsPage(
    * and an unreachable catalogue should empty the filter panel rather than
    * replace the table with an error.
    */
-  const [catalogue, result] = await Promise.all([
+  const staff = isStaff(user);
+
+  /*
+   * ⚠ THE THREE SUPERVISOR OPTION LISTS ARE FETCHED ONLY FOR STAFF, and that
+   * is the same economy every rep-only fetch on the Dashboard makes: a rep
+   * gets no campus, rep or team-lead control, so loading the lists to build
+   * controls nobody renders would be three queries per page view for nothing.
+   *
+   * It is NOT a security boundary. `student_leads_select` decides which rows
+   * exist whatever the URL says, so a rep hand-editing `?rep=<somebody else>`
+   * gets an empty list rather than another rep's leads — see the note on
+   * `StudentLeadFilters`.
+   */
+  const [catalogue, result, campuses, members, reps] = await Promise.all([
     settled(
       listStudentLeadCatalogue(),
       EMPTY_STUDENT_LEAD_CATALOGUE,
@@ -86,9 +103,15 @@ export default async function StudentLeadsPage(
       { ok: false as const, error: "We could not load your student leads." },
       "student-leads:list",
     ),
+    staff
+      ? settled(permittedCampuses(user), [], "student-leads:campuses")
+      : Promise.resolve([]),
+    staff
+      ? settled(listTeamMembers(), [], "student-leads:members")
+      : Promise.resolve([]),
+    staff ? settled(listReps(), [], "student-leads:reps") : Promise.resolve([]),
   ]);
 
-  const staff = isStaff(user);
   const entries = studentLeadParams(filters, sort);
   const filtered = studentLeadFiltersActive(filters);
 
@@ -108,8 +131,8 @@ export default async function StudentLeadsPage(
         but `create_student_lead()` files the lead against the CALLER — and an
         admin has no campus, so it raises FO049; a team lead is refused
         outright by the gate. Offering the button would be offering a screen
-        that cannot succeed. Pass 3's reassignment is where staff get a way to
-        put a lead on a rep.
+        that cannot succeed. An admin puts a lead on a rep by REASSIGNING an
+        existing one (0090), from the lead's own page.
       */}
       {!staff && (
         <div className="mb-6 flex flex-wrap items-center gap-3">
@@ -145,6 +168,24 @@ export default async function StudentLeadsPage(
             sort={sort}
             catalogue={catalogue}
             matched={result.model.total}
+            /*
+             * A single campus means the control can only be a no-op, so it is
+             * not offered — the test `CampusFilter` hides itself on, and the
+             * reason a team lead (whose `permittedCampuses()` returns exactly
+             * one) sees no campus picker here.
+             */
+            campuses={
+              campuses.length > 1
+                ? campuses.map((campus) => ({
+                    id: campus.id,
+                    name: campusLabel(campus),
+                  }))
+                : []
+            }
+            teamLeads={members
+              .filter((member) => member.role === "team_lead")
+              .map((member) => ({ id: member.id, name: member.name }))}
+            reps={reps.map((rep) => ({ id: rep.id, name: rep.name }))}
           />
 
           {result.model.rows.length === 0 ? (

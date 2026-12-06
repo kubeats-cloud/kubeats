@@ -5,7 +5,7 @@ import { ActivityCard } from "@/components/activity/activity-card";
 import {
   ACTIVITY_TABS,
   DEFAULT_ACTIVITY_TAB,
-  type ActivityTabKey,
+  type ActivityPanelKey,
 } from "@/components/activity/activity-tabs-meta";
 
 /**
@@ -34,15 +34,15 @@ export function ActivityTabs({
   institute,
   field,
 }: {
-  initialTab?: ActivityTabKey;
+  initialTab?: ActivityPanelKey;
   rep: React.ReactNode;
   call: React.ReactNode;
   pipeline: React.ReactNode;
   institute: React.ReactNode;
   field: React.ReactNode;
 }) {
-  const [tab, setTab] = useState<ActivityTabKey>(initialTab);
-  const panels: Record<ActivityTabKey, React.ReactNode> = {
+  const [tab, setTab] = useState<ActivityPanelKey>(initialTab);
+  const panels: Record<ActivityPanelKey, React.ReactNode> = {
     rep,
     call,
     pipeline,
@@ -62,15 +62,24 @@ export function ActivityTabs({
             key={card.key}
             label={card.label}
             description={card.description}
-            active={tab === card.key}
-            onClick={() => setTab(card.key)}
+            /*
+             * A link card is never "active": it does not select a panel in
+             * this tablist, so highlighting it would promise a swap that does
+             * not happen. See `ActivityCard`'s header.
+             */
+            active={!card.href && tab === card.key}
+            href={card.href}
+            onClick={
+              card.href ? undefined : () => setTab(card.key as ActivityPanelKey)
+            }
           />
         ))}
       </div>
 
-      {ACTIVITY_TABS.map((card) => (
+      {/* Only the cards that own one. A link card has no panel to hide. */}
+      {ACTIVITY_TABS.filter((card) => !card.href).map((card) => (
         <div key={card.key} hidden={tab !== card.key}>
-          {panels[card.key]}
+          {panels[card.key as ActivityPanelKey]}
         </div>
       ))}
     </>

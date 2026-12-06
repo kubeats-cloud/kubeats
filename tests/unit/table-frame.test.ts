@@ -107,6 +107,10 @@ const TABLES = [
    * and a filter computed from the fifteen rows on screen cannot find the rows
    * that are not on it. What the two genuinely share is this frame, the `p-0`
    * plus inner-span width recipe for the frozen cell, and the column picker.
+   *
+   * (The entry itself sits below, after the two newer files — this array is
+   * `.sort()`ed, so a comment stays with the entry it describes rather than
+   * with the line that happens to follow it.)
    */
   /*
    * The bulk import's preview (0089) — the rows and their verdicts, shown
@@ -118,6 +122,18 @@ const TABLES = [
    * `stickyFirstColumn` list below is deliberately not widened for it.
    */
   "components/student-leads/student-lead-import-form.tsx",
+  /*
+   * The student lead report's breakdown (0090). One row per group plus a
+   * grand total — a server component, since the grouping and the filters live
+   * in the URL rather than in state.
+   *
+   * No frozen column: ten numeric columns against one short group name, and
+   * the name is the leftmost thing a reader is already looking at. It also
+   * PRINTS, which is why the route carries `data-print-landscape` — the
+   * `@media print` block releases this frame's height cap and unsticks its
+   * header, so the whole table reaches the paper.
+   */
+  "components/student-leads/student-lead-report-table.tsx",
   "components/student-leads/student-leads-table.tsx",
   "components/report/activity-grid-table.tsx",
   "components/report/daily-status-history.tsx",

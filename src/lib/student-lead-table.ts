@@ -167,6 +167,26 @@ export interface StudentLeadFilters {
   /** Follow-up date range, inclusive. Either end may stand alone. */
   from: string | null;
   to: string | null;
+
+  /*
+   * ⚠ THE THREE BELOW ARE STAFF-ONLY, AND THEY ARE READ FOR EVERYBODY.
+   *
+   * A rep is never OFFERED these controls — their list is their own, so a
+   * campus or rep filter would narrow one person's pipeline to itself. But
+   * they are parsed from the URL whatever the role, deliberately: narrowing
+   * is never a way to see more, and `student_leads_select` is what decides
+   * which rows exist. A rep who hand-edited `?rep=<somebody else>` gets an
+   * empty list rather than somebody else's leads — the filter intersects with
+   * RLS, it does not bypass it.
+   *
+   * Refusing them for a rep would mean a second role check in a module whose
+   * whole stance is that scoping is the database's job, and it would buy
+   * nothing.
+   */
+  campusIds: string[];
+  repIds: string[];
+  /** Resolved to that lead's reps at query time; see `listStudentLeads()`. */
+  teamLeadIds: string[];
 }
 
 export function emptyStudentLeadFilters(): StudentLeadFilters {
@@ -178,6 +198,9 @@ export function emptyStudentLeadFilters(): StudentLeadFilters {
     categories: [],
     from: null,
     to: null,
+    campusIds: [],
+    repIds: [],
+    teamLeadIds: [],
   };
 }
 
@@ -193,6 +216,9 @@ export const STUDENT_LEAD_PARAM = {
   sortKey: "sort",
   sortDir: "dir",
   page: "page",
+  campus: "campus",
+  rep: "rep",
+  teamLead: "lead",
 } as const;
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -225,6 +251,9 @@ export function readStudentLeadFilters(
     // than an error about a URL somebody shared.
     from: from && DATE.test(from) ? from : null,
     to: to && DATE.test(to) ? to : null,
+    campusIds: many(params[STUDENT_LEAD_PARAM.campus]),
+    repIds: many(params[STUDENT_LEAD_PARAM.rep]),
+    teamLeadIds: many(params[STUDENT_LEAD_PARAM.teamLead]),
   };
 }
 
@@ -254,6 +283,11 @@ export function studentLeadParams(
   }
   if (filters.from) entries.push([STUDENT_LEAD_PARAM.from, filters.from]);
   if (filters.to) entries.push([STUDENT_LEAD_PARAM.to, filters.to]);
+  for (const id of filters.campusIds) entries.push([STUDENT_LEAD_PARAM.campus, id]);
+  for (const id of filters.repIds) entries.push([STUDENT_LEAD_PARAM.rep, id]);
+  for (const id of filters.teamLeadIds) {
+    entries.push([STUDENT_LEAD_PARAM.teamLead, id]);
+  }
   if (sort.key !== DEFAULT_STUDENT_LEAD_SORT.key) {
     entries.push([STUDENT_LEAD_PARAM.sortKey, sort.key]);
   }
@@ -304,7 +338,10 @@ export function studentLeadFiltersActive(filters: StudentLeadFilters): boolean {
     filters.subStatusIds.length > 0 ||
     filters.categories.length > 0 ||
     filters.from !== null ||
-    filters.to !== null
+    filters.to !== null ||
+    filters.campusIds.length > 0 ||
+    filters.repIds.length > 0 ||
+    filters.teamLeadIds.length > 0
   );
 }
 
