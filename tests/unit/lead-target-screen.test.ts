@@ -465,7 +465,22 @@ function workbookOf(sheets: readonly SheetSpec[]): Uint8Array {
           const row = cells
             .map((value, column) =>
               value === null
-                ? ""
+                ? /*
+                   * ⚠ A STYLED SELF-CLOSING CELL, WHICH IS WHAT EXCEL ACTUALLY
+                   * WRITES FOR THE SPANNED HALF OF A MERGE — and what this
+                   * builder used to omit entirely.
+                   *
+                   * That omission is why this suite passed while the client's
+                   * real target sheet imported its eleven programmes as the
+                   * numbers 4 to 13: `gridFrom()` tried the paired-tag
+                   * alternative first, so a self-closing `<c>` never closed and
+                   * ran on to the next cell's `</c>`, swallowing it. A fixture
+                   * with no empty cells in it cannot express that, so the one
+                   * shape this importer is built around was the one shape never
+                   * tested. Writing them makes the assertions below a real
+                   * regression test — they fail against the old reader.
+                   */
+                  `<c r="${columnName(column)}${rowIndex + 1}" s="3"/>`
                 : `<c r="${columnName(column)}${rowIndex + 1}" t="s"><v>${indexOf(value)}</v></c>`,
             )
             .join("");

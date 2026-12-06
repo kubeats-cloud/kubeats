@@ -310,7 +310,54 @@ function gridFrom(sheetXml: string, shared: string[]): string[][] {
     const cells: string[] = [];
     let fallbackColumn = -1;
 
-    for (const cell of row.match(/<c[\s>][\s\S]*?<\/c>|<c\s[^>]*\/>/g) ?? []) {
+    /*
+     * ⚠ THE SELF-CLOSING FORM IS TRIED FIRST, AND THE ORDER IS THE WHOLE BUG.
+     *
+     * JavaScript alternation is first-match-wins at each starting position, not
+     * longest-match. With the paired form first, a styled-but-empty
+     * `<c r="E1" s="3"/>` failed to close and the lazy `[\s\S]*?<\/c>` ran on
+     * to the NEXT cell's `</c>` — swallowing both into one match:
+     *
+     *     <c r="E1" s="3"/><c r="F1" s="4" t="s"><v>4</v></c>
+     *
+     * `attribute()` reads only the first open tag, so that blob reported
+     * `r="E1"` (the wrong column) and NO `t`, which defaults to numeric — and
+     * the `<v>` regex then found F1's value and returned it verbatim. For a
+     * shared-string cell that value is an INDEX, so the sheet came back with
+     * the number 4 where "Btech" belonged, every later column shifted one to
+     * the left, and the file imported with no error at all.
+     *
+     * ⚠ AND THE CELL IT BREAKS ON IS EXACTLY THE ONE MERGED HEADERS PRODUCE.
+     * Excel writes the spanned half of a merged cell as a styled self-closing
+     * `<c>`, and so does THIS APP's own writer — `xlsx.ts` emits
+     * `<c r="D1" s="1"/>` for any styled empty cell. The two halves of one
+     * codebase therefore disagreed about a shape they both deal in: every
+     * grouped header we export (the activity grids' CLOSED STATUS / OPEN
+     * STATUS bands, the Target-vs-Achievement sheet's own) read back with its
+     * band labels missing and its columns shifted.
+     *
+     * What hid it was the test FIXTURES, not the writer: `workbookOf()` in
+     * `lead-parse.test.ts` omits a blank cell altogether, so no fixture in the
+     * repo had ever produced the shape. It took the client's real
+     * programme-target sheet — eleven two-column merges, so every heading was
+     * a swallowed cell — to make it visible, as the numbers 4 to 13 where the
+     * programme names belonged.
+     * Two suites cover it now: `lead-parse.test.ts` has the focused case — a
+     * self-closing cell beside a shared-string one and beside an inline-string
+     * one — and `lead-target-screen.test.ts`'s eleven-band workbook writes its
+     * merge holes the way Excel does, so its existing assertions became a
+     * regression test. Six tests across the two fail against the old order.
+     *
+     * Reordering is the entire fix: `[^>]*` cannot cross a `>`, so the
+     * self-closing alternative can only ever match within one tag, and a
+     * paired cell still falls through to the second alternative because its
+     * open tag ends `>` rather than `/>`.
+     *
+     * A bare `<c/>` with no attributes matches neither alternative and is
+     * skipped — as it was before this change, so nothing moves. Excel always
+     * writes `r`, so it is a shape no real file has.
+     */
+    for (const cell of row.match(/<c\s[^>]*\/>|<c[\s>][\s\S]*?<\/c>/g) ?? []) {
       const reference = attribute(cell, "r");
       const column = reference
         ? columnIndex(columnOf(reference))

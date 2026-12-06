@@ -547,6 +547,131 @@ describe("sheetIsLeadSheet and findLeadHeader", () => {
 
 /* ------------------------------------------------------------------ */
 
+/**
+ * A sheet written cell by cell, so a test can control the exact XML.
+ *
+ * `workbookOf()` above deliberately OMITS a null cell, because that is one of
+ * the two ways Excel writes a blank and the harder one for a reader to get
+ * right. This writes the OTHER way — a styled-but-empty self-closing `<c>` —
+ * which `workbookOf()` cannot express and which no fixture in this repo
+ * produced until migration-era files were read back.
+ */
+function workbookOfRawCells(cells: string[], shared: string[]): Uint8Array {
+  const parts: Record<string, Uint8Array> = {
+    "xl/workbook.xml": strToU8(
+      '<?xml version="1.0"?><workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    ),
+    "xl/_rels/workbook.xml.rels": strToU8(
+      '<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+    ),
+    "xl/sharedStrings.xml": strToU8(
+      `<?xml version="1.0"?><sst count="${shared.length}" uniqueCount="${shared.length}">${shared
+        .map((value) => `<si><t>${xmlEscape(value)}</t></si>`)
+        .join("")}</sst>`,
+    ),
+    "xl/worksheets/sheet1.xml": strToU8(
+      `<?xml version="1.0"?><worksheet><sheetData><row r="1">${cells.join("")}</row></sheetData></worksheet>`,
+    ),
+  };
+  return zipSync(parts);
+}
+
+/**
+ * ⚠ THE SELF-CLOSING CELL, WHICH IS HOW EXCEL WRITES THE SPANNED HALF OF A
+ * MERGED CELL — AND WHICH THIS READER SWALLOWED FOR THE WHOLE OF ITS LIFE.
+ *
+ * `gridFrom()` matched cells with `<c[\s>][\s\S]*?<\/c>` FIRST and the
+ * self-closing form second. JavaScript alternation is first-match-wins at each
+ * position, so a `<c r="B1" s="3"/>` never closed and the lazy body ran on to
+ * the NEXT cell's `</c>`, taking both into one match. `attribute()` reads only
+ * the first open tag, so the blob reported the EMPTY cell's column and no `t`
+ * — which defaults to numeric — and then returned the neighbour's `<v>`
+ * verbatim. For a shared-string cell that value is an INDEX, so the sheet came
+ * back holding a small integer where a word belonged, with every later column
+ * shifted one to the left and no error anywhere.
+ *
+ * It never showed up because `workbookOf()` omits blank cells entirely, while
+ * Excel writes them with their style. The client's programme-target sheet is
+ * eleven two-column merges, so every one of its headings was a swallowed cell:
+ * the eleven names arrived as the numbers 4 to 13.
+ */
+describe("a styled-but-empty self-closing cell", () => {
+  const SHARED = ["Alpha", "Beta", "Gamma"];
+
+  it("is its own empty cell and does not swallow the next one", () => {
+    const grid = readSheetGrid(
+      workbookOfRawCells(
+        [
+          '<c r="A1" s="2" t="s"><v>0</v></c>',
+          // The merge hole: styled, self-closing, no value.
+          '<c r="B1" s="3"/>',
+          '<c r="C1" s="4" t="s"><v>1</v></c>',
+          '<c r="D1" s="3"/>',
+          '<c r="E1" s="5" t="s"><v>2</v></c>',
+        ],
+        SHARED,
+      ),
+      () => true,
+      () => "none",
+    );
+
+    // Before the fix this read ["Alpha", "1", "", "2", ""] — the neighbour's
+    // shared-string INDEX, one column to the left, twice over.
+    expect(grid[0]).toEqual(["Alpha", "", "Beta", "", "Gamma"]);
+  });
+
+  it("keeps a run of them from shifting everything after it", () => {
+    const grid = readSheetGrid(
+      workbookOfRawCells(
+        [
+          '<c r="A1" s="1"/>',
+          '<c r="B1" s="1"/>',
+          '<c r="C1" s="2" t="s"><v>2</v></c>',
+        ],
+        SHARED,
+      ),
+      () => true,
+      () => "none",
+    );
+    expect(grid[0]).toEqual(["", "", "Gamma"]);
+  });
+
+  it("still reads a paired cell that follows nothing unusual", () => {
+    // The ordinary path has to be untouched: the fix is a reorder, and the
+    // paired alternative must still win for a normal `<c …>…</c>`.
+    const grid = readSheetGrid(
+      workbookOfRawCells(
+        ['<c r="A1" t="s"><v>0</v></c>', '<c r="B1" t="s"><v>1</v></c>'],
+        SHARED,
+      ),
+      () => true,
+      () => "none",
+    );
+    expect(grid[0]).toEqual(["Alpha", "Beta"]);
+  });
+
+  /*
+   * An inline-string cell beside a merge hole: the other `t` the reader
+   * handles, and the one our OWN writer emits — `xlsx.ts` writes every cell as
+   * `t="inlineStr"`. So this is the shape of our exports read back, which the
+   * bug also corrupted (the activity grids lost their band headings).
+   */
+  it("does not swallow an inline-string neighbour either", () => {
+    const grid = readSheetGrid(
+      workbookOfRawCells(
+        [
+          '<c r="A1" s="1"/>',
+          '<c r="B1" s="2" t="inlineStr"><is><t>CLOSED STATUS</t></is></c>',
+        ],
+        [],
+      ),
+      () => true,
+      () => "none",
+    );
+    expect(grid[0]).toEqual(["", "CLOSED STATUS"]);
+  });
+});
+
 describe("readSheetGrid", () => {
   it("reads a real .xlsx through shared strings", () => {
     const grid = readSheetGrid(
