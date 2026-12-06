@@ -2,7 +2,8 @@
 
 import { revalidatePath } from "next/cache";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { requireAdmin, requireStaff, selectPhotosUpTo, type AdminGate } from "@/lib/admin";
+import { requireAdmin, requireStaff, selectPhotosUpTo } from "@/lib/admin";
+import { campusIsActiveOrAll } from "@/lib/campuses";
 import { ensureAreas, ensureCity, ensureState } from "@/lib/locations";
 import { logError, toFriendlyMessage } from "@/lib/errors";
 import type {
@@ -149,36 +150,18 @@ const STATUS_IN_USE =
 
 const CHOOSE_LISTED_CAMPUS = "Choose one of the listed campuses.";
 
-/**
- * Null (every campus) always passes; a real id must name one of the campuses
- * currently ACTIVE.
+/*
+ * `campusIsActiveOrAll()` USED TO BE DEFINED HERE AND NOW LIVES IN
+ * `campuses.ts` (0087), imported above.
  *
- * `statusSchema`, `statusCampusSchema` and `statusCampusesSchema` only check
- * that a non-null value looks like a uuid — they cannot ask "is this active
- * right now", because that answer is live data, not a shape. The campus
- * FOREIGN KEYS (`call_statuses.campus_id` from 0065/0070,
- * `status_campuses.campus_id` from 0086) would catch a campus that does not
- * exist at all, but not one that exists and has been deactivated —
- * `campuses.active` is not part of either key. So this is the one place that
- * asks the real question, the same way `listCampuses()` already answers it for
- * the Add-rep and Add-material pickers: active campuses only.
- *
- * Takes ONE id, and `setStatusCampuses()` loops it over a selection. A list
- * overload would be a second copy of the same query for a handful of ids.
+ * It gained a second caller — the student-lead config layer's own campus
+ * scoping — and a second copy of "is this campus active right now" is the drift
+ * this codebase keeps paying to avoid. It is unchanged apart from its home and
+ * its first parameter's type (`campuses.ts` cannot import `AdminGate` without a
+ * cycle, so it names the client type structurally); every call site below is
+ * untouched. That file carries the long argument for why the schemas and the
+ * foreign keys both fail to answer this question.
  */
-async function campusIsActiveOrAll(
-  supabase: AdminGate["supabase"],
-  campusId: string | null,
-): Promise<boolean> {
-  if (campusId === null) return true;
-  const { data, error } = await supabase
-    .from("campuses")
-    .select("id")
-    .eq("id", campusId)
-    .eq("active", true)
-    .maybeSingle();
-  return !error && data !== null;
-}
 
 /**
  * Add a status to the vocabulary.

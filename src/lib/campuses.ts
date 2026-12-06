@@ -72,6 +72,49 @@ export async function getCampus(id: string | null): Promise<Campus | null> {
 }
 
 /**
+ * Null (every campus) always passes; a real id must name one of the campuses
+ * currently ACTIVE.
+ *
+ * ⚠ MOVED HERE FROM `admin-actions.ts` (0087), AND SHARED RATHER THAN COPIED.
+ * It had one caller and now has two — the visit status vocabulary and the
+ * student-lead config layer — and a second copy of "is this campus active right
+ * now" is exactly the drift this codebase keeps paying to avoid. It belongs in
+ * this file for the reason `permittedCampuses()` does: this module is where
+ * "which campuses may be chosen" is answered.
+ *
+ * WHY IT IS NEEDED AT ALL, which the schemas cannot cover. `statusCampusesSchema`
+ * and `leadCampusScopeSchema` only check that each value LOOKS like a uuid —
+ * they cannot ask "is this active right now", because that answer is live data
+ * rather than a shape. The campus FOREIGN KEYS (`status_campuses.campus_id`
+ * from 0086, `program_campuses` and `lead_status_campuses` from 0087) catch a
+ * campus that does not exist at all, but not one that exists and has been
+ * DEACTIVATED — `campuses.active` is not part of any of those keys, and
+ * deactivating is how a campus is retired. So this is the one place the live
+ * question gets asked, the same way `listCampuses()` already answers it for the
+ * Add-rep and Add-material pickers.
+ *
+ * TAKES THE CALLER'S OWN CLIENT rather than making one, which is not
+ * incidental: the read then happens under the signed-in admin's session and
+ * through `campuses`' own policies, so this helper cannot widen what its caller
+ * already holds. It also takes ONE id — callers loop it over a selection,
+ * because a list overload would be a second copy of the same query for a
+ * handful of ids.
+ */
+export async function campusIsActiveOrAll(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  campusId: string | null,
+): Promise<boolean> {
+  if (campusId === null) return true;
+  const { data, error } = await supabase
+    .from("campuses")
+    .select("id")
+    .eq("id", campusId)
+    .eq("active", true)
+    .maybeSingle();
+  return !error && data !== null;
+}
+
+/**
  * The campuses ONE READER may choose between in a filter.
  *
  * Admin: every campus, inactive included — the filter has to be able to reach

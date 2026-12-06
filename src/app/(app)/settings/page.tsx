@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { PageHeader } from "@/components/page-header";
-import { DatabaseIcon, UsersRoundIcon } from "lucide-react";
+import { DatabaseIcon, GraduationCapIcon, UsersRoundIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { SectionTitle } from "@/components/section-title";
@@ -182,6 +182,39 @@ export default async function SettingsPage() {
             <Link href="/leads/manage">
               <UsersRoundIcon className="size-4" aria-hidden />
               Open Leads
+            </Link>
+          </Button>
+        </CardContent>
+      </Card>
+
+      {/* The Student Lead module's configuration layer (0087, Pass 1).
+          ⚠ A CARD HERE AND NOT A TAB, and a different argument from the Leads
+          card above: that one is at this distance because an admin uploads a
+          Meritto export when one arrives, not daily. This one is at this
+          distance because it is three CATALOGUE panels — a programme or a
+          status is set up once and edited rarely, which is the same test
+          Purposes, Status Management and Locations pass by sitting on this
+          page. It gets its own ROUTE rather than three more cards below,
+          because this screen already carries nine panels.
+          It also costs no nav slot and no ADMIN_ONLY_PATHS entry: /settings is
+          already in that list and matches() is prefix-based, so proxy.ts gates
+          the whole subtree. See the route's own header. */}
+      <SectionTitle className="mt-8">Student leads</SectionTitle>
+      <Card>
+        <CardContent className="flex flex-wrap items-center justify-between gap-4 pt-6">
+          <div>
+            <p className="text-sm font-medium">Lead management settings</p>
+            <p className="text-muted-foreground mt-1 max-w-prose text-sm">
+              The programmes, statuses and sub-statuses the student lead pipeline
+              uses, and which campuses each is offered at. Separate from the
+              Meritto upload above — these are the lists reps choose from when
+              they add a lead themselves.
+            </p>
+          </div>
+          <Button asChild variant="outline" className="h-10">
+            <Link href="/settings/student-leads">
+              <GraduationCapIcon className="size-4" aria-hidden />
+              Open Lead Management
             </Link>
           </Button>
         </CardContent>
