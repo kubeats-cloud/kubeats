@@ -1,6 +1,6 @@
 "use client";
 
-import { useActionState, useState, useTransition } from "react";
+import { startTransition, useActionState, useState, useTransition } from "react";
 import { PlusIcon, RotateCcwIcon, SaveIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -335,7 +335,19 @@ export function StatusesPanel({
     const formData = new FormData(event.currentTarget);
     setClientState(EMPTY_ADMIN_STATE);
     setRetireState(null);
-    formAction(formData);
+    /*
+     * ⚠ INSIDE A TRANSITION, which `log-visit-form.tsx:405` already does and
+     * which this handler was missing. An action from `useActionState`
+     * dispatched outside one makes React log "An async function with
+     * useActionState was called outside of a transition... isPending will not
+     * update correctly" — and the visible cost is the Add button never
+     * disabling, so a second tap adds the status twice.
+     *
+     * The ordering this whole function exists for is UNCHANGED: the callback
+     * runs synchronously, so the six clears below still happen after the
+     * FormData snapshot has been taken and sent.
+     */
+    startTransition(() => formAction(formData));
 
     setLabel("");
     setCategory("");

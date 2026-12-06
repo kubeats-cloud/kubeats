@@ -1,6 +1,6 @@
 "use client";
 
-import { useActionState, useState, useTransition } from "react";
+import { startTransition, useActionState, useState, useTransition } from "react";
 import { PlusIcon, RotateCcwIcon, SaveIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -240,7 +240,18 @@ export function PurposesPanel({
     const formData = new FormData(event.currentTarget);
     setClientState(EMPTY_ADMIN_STATE);
     setRetireState(null);
-    formAction(formData);
+    /*
+     * ⚠ AND INSIDE A TRANSITION, which is the half this was missing.
+     * `log-visit-form.tsx:405` already does it: an action from
+     * `useActionState` dispatched outside one makes React log "An async
+     * function with useActionState was called outside of a transition...
+     * isPending will not update correctly", and the visible cost is the Add
+     * button never disabling, so a second tap adds the purpose twice.
+     *
+     * The order above is untouched — the callback runs synchronously, so the
+     * five clears below still happen after the snapshot has been sent.
+     */
+    startTransition(() => formAction(formData));
 
     setLabel("");
     setActivity("");
