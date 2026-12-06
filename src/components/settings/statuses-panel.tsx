@@ -1,7 +1,7 @@
 "use client";
 
 import { useActionState, useState, useTransition } from "react";
-import { PlusIcon, RotateCcwIcon } from "lucide-react";
+import { PlusIcon, RotateCcwIcon, SaveIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -23,7 +23,7 @@ import {
   setCallStatusActive,
   setCallStatusCampus,
   setStatusActive,
-  setStatusCampus,
+  setStatusCampuses,
 } from "@/lib/admin-actions";
 import {
   addCallStatusField,
@@ -33,7 +33,11 @@ import {
 } from "@/lib/status-field-actions";
 import type { StatusField } from "@/lib/status-fields";
 import { EMPTY_ADMIN_STATE, type AdminState } from "@/lib/admin-form-state";
-import { fieldErrorsFrom, statusSchema } from "@/lib/validation/admin";
+import {
+  fieldErrorsFrom,
+  statusCampusesSchema,
+  statusSchema,
+} from "@/lib/validation/admin";
 import {
   CATEGORY_LABELS,
   STATUS_CATEGORIES,
@@ -42,6 +46,7 @@ import {
 } from "@/lib/validation/institute";
 import type { StatusAdminRow } from "@/lib/admin";
 import { campusLabel, type Campus } from "@/lib/campus-display";
+import { CampusMultiSelect } from "@/components/settings/campus-multi-select";
 import { CHECK_FIELDS, FormNotice } from "@/components/form-notice";
 
 /**
@@ -57,6 +62,74 @@ const ALL_CAMPUSES = "__all__";
 
 /** How many rows stay open before the list folds, as on Purposes and Locations. */
 const STATUSES_PREVIEW = 3;
+
+/**
+ * The campuses one VISIT status is offered at (migration 0086).
+ *
+ * THE TWIN OF `PurposeCampusEditor` in purposes-panel.tsx, deliberately: same
+ * control, same "Save campuses" button, same disabled-until-valid rule, same
+ * place for the result. The two screens are the same question about two
+ * vocabularies, so they should not look like two features.
+ *
+ * ITS OWN COMPONENT, so each row holds its own draft. A single piece of state
+ * in the panel would mean opening the picker on one status and saving it onto
+ * another — and the row is remounted on a saved scope (the `key` below carries
+ * it), so the draft starts from what the database actually holds rather than
+ * from what was typed into the previous render.
+ *
+ * NOT USED FOR CALL STATUSES. `call_statuses` kept 0065's single `campus_id`;
+ * see the panel's scope branch below.
+ */
+function StatusCampusEditor({
+  row,
+  campuses,
+}: {
+  row: StatusAdminRow;
+  campuses: Campus[];
+}) {
+  const [isGlobal, setIsGlobal] = useState(row.isGlobal);
+  const [campusIds, setCampusIds] = useState(row.campusIds);
+  const [state, setState] = useState<AdminState | null>(null);
+  const [saving, startSaving] = useTransition();
+
+  return (
+    <div className="space-y-2">
+      <CampusMultiSelect
+        campuses={campuses}
+        isGlobal={isGlobal}
+        campusIds={campusIds}
+        // A row editor calls the action directly, so there is no form to post
+        // hidden fields into — the same reason PurposeCampusEditor turns them
+        // off.
+        inputNames={false}
+        disabled={saving}
+        onChange={(next) => {
+          setIsGlobal(next.isGlobal);
+          setCampusIds(next.campusIds);
+          setState(null);
+        }}
+      />
+      <Button
+        type="button"
+        variant="outline"
+        className="h-9"
+        // "No campuses and not global" is the one selection the RPC refuses,
+        // so it is refused here too rather than sent to be rejected.
+        disabled={saving || (!isGlobal && campusIds.length === 0)}
+        onClick={() => startSaving(async () => {
+          setState(await setStatusCampuses(row.status, isGlobal, campusIds));
+        })}
+      >
+        <SaveIcon className="size-4" aria-hidden />
+        {saving ? "Saving…" : "Save campuses"}
+      </Button>
+      {state?.error && <FormNotice message={state.error} />}
+      {state?.ok && state.message && (
+        <p role="status" className="text-success text-xs">{state.message}</p>
+      )}
+    </div>
+  );
+}
 
 /**
  * A status vocabulary, which an admin maintains from here.
@@ -113,7 +186,6 @@ export function StatusesPanel({
     ? {
         add: addCallStatus,
         setActive: setCallStatusActive,
-        setCampus: setCallStatusCampus,
         addField: addCallStatusField,
         deleteField: deleteCallStatusField,
         title: "Call statuses",
@@ -123,7 +195,6 @@ export function StatusesPanel({
     : {
         add: addStatus,
         setActive: setStatusActive,
-        setCampus: setStatusCampus,
         addField: addStatusField,
         deleteField: deleteStatusField,
         title: "Institute statuses",
@@ -142,7 +213,22 @@ export function StatusesPanel({
   const [asksDate, setAsksDate] = useState(false);
   const [asksSession, setAsksSession] = useState(false);
   const [asksCount, setAsksCount] = useState(false);
+  /*
+   * TWO SHAPES FOR ONE QUESTION, because the two vocabularies answer it
+   * differently since 0086.
+   *
+   *   campusId            the CALL list's single campus, defaulting to the
+   *                       ALL_CAMPUSES sentinel. 0065's shape, unchanged.
+   *   isGlobal/campusIds  the VISIT list's set of campuses, posted as
+   *                       `is_global` plus repeated `campus_ids` by
+   *                       CampusMultiSelect and read by `addStatus`.
+   *
+   * Both mount on "every campus" rather than empty — see the Campus field
+   * below for why this one control defaults where category and tone do not.
+   */
   const [campusId, setCampusId] = useState<string>(ALL_CAMPUSES);
+  const [isGlobal, setIsGlobal] = useState(true);
+  const [campusIds, setCampusIds] = useState<string[]>([]);
   const [retiring, startRetiring] = useTransition();
   const [campusEditing, startCampusEditing] = useTransition();
   const [campusEditState, setCampusEditState] = useState<
@@ -216,7 +302,9 @@ export function StatusesPanel({
       asks_expected_date: asksDate,
       asks_session_detail: asksSession,
       asks_head_count: asksCount,
-      campus_id: campusId === ALL_CAMPUSES ? "" : campusId,
+      // The VISIT list posts no single campus since 0086 — its scope is
+      // checked below — so "" (every campus) is what the shared schema sees.
+      campus_id: isCall ? (campusId === ALL_CAMPUSES ? "" : campusId) : "",
     });
     if (!parsed.success) {
       setClientState({
@@ -224,6 +312,23 @@ export function StatusesPanel({
         fieldErrors: fieldErrorsFrom(parsed.error),
       });
       return;
+    }
+
+    // The same check `addStatus` makes on the server and
+    // `set_status_campuses()` makes in the database: a non-global status needs
+    // at least one campus. Asked here so the admin is told before the trip.
+    if (!isCall) {
+      const scope = statusCampusesSchema.safeParse({
+        is_global: isGlobal,
+        campus_ids: campusIds,
+      });
+      if (!scope.success) {
+        setClientState({
+          error: CHECK_FIELDS,
+          fieldErrors: fieldErrorsFrom(scope.error),
+        });
+        return;
+      }
     }
 
     // Read, send, THEN clear. The snapshot is taken before any setter runs.
@@ -238,9 +343,12 @@ export function StatusesPanel({
     setAsksDate(false);
     setAsksSession(false);
     setAsksCount(false);
-    // Back to ALL_CAMPUSES, not "" — the field is required and that is its
-    // intended default, matching every status added before this existed.
+    // Back to ALL_CAMPUSES / global, not empty — the field is required and
+    // that is its intended default, matching every status added before campus
+    // scoping existed.
     setCampusId(ALL_CAMPUSES);
+    setIsGlobal(true);
+    setCampusIds([]);
   }
 
   const renderRow = (row: StatusAdminRow) => (
@@ -255,12 +363,29 @@ export function StatusesPanel({
         <Badge variant={row.tone as StatusTone}>
           {row.category === "open" ? "Open" : "Closed"}
         </Badge>
-        {/* Which campus owns this status — "a column or label" so an
-            admin can tell at a glance, independent of the picker
-            below that changes it. Neutral tone: this is not an
-            outcome, just a scope. */}
-        <Badge variant="neutral">{campusLabelFor(row.campusId)}</Badge>
         {!row.isActive && <Badge variant="neutral">Retired</Badge>}
+      </div>
+
+      {/* Which campuses this status is offered at — "a column or label" so an
+          admin can tell at a glance, independent of the control below that
+          changes it. Neutral tone: this is not an outcome, just a scope.
+          One badge per campus since 0086, and the same markup for both
+          vocabularies: a call status reports its single campus as a
+          one-element list (see listCallStatusRows). */}
+      <div className="flex flex-wrap gap-1.5">
+        {row.isGlobal ? (
+          <Badge variant="neutral">All campuses</Badge>
+        ) : row.campusIds.length === 0 ? (
+          /* Reachable only in one window: a non-global status whose scope RPC
+             failed right after the insert. It is visible to no rep until an
+             admin sets its campuses, so it says that rather than showing an
+             empty row of badges. */
+          <Badge variant="danger">No campus yet</Badge>
+        ) : (
+          row.campusIds.map((id) => (
+            <Badge key={id} variant="neutral">{campusLabelFor(id)}</Badge>
+          ))
+        )}
       </div>
 
       <div className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
@@ -301,42 +426,54 @@ export function StatusesPanel({
           )}
         </Button>
 
-        {/* Re-scope this one status — the edit half of Part 2. Changing
-            this does not touch category, tone or the asks_* flags: the
-            action updates campus_id alone. */}
-        <div className="flex items-center gap-1.5">
-          <Label htmlFor={`campus-${scope}-${row.status}`} className="text-muted-foreground text-xs">
-            Campus
-          </Label>
-          <Select
-            value={row.campusId ?? ALL_CAMPUSES}
-            disabled={campusEditing}
-            onValueChange={(value) => {
-              const nextCampusId = value === ALL_CAMPUSES ? null : value;
-              startCampusEditing(async () => {
-                const result = await actions.setCampus(row.status, nextCampusId);
-                setCampusEditState({ ...result, status: row.status });
-              });
-            }}
-          >
-            <SelectTrigger
-              id={`campus-${scope}-${row.status}`}
-              className="h-8 w-auto min-w-[9rem] text-xs"
-              aria-label={`Campus for ${row.status}`}
+        {/* Re-scope this one status. Changing it does not touch category, tone
+            or the asks_* flags in either branch. */}
+        {isCall ? (
+          <div className="flex items-center gap-1.5">
+            <Label htmlFor={`campus-${scope}-${row.status}`} className="text-muted-foreground text-xs">
+              Campus
+            </Label>
+            <Select
+              value={row.campusId ?? ALL_CAMPUSES}
+              disabled={campusEditing}
+              onValueChange={(value) => {
+                const nextCampusId = value === ALL_CAMPUSES ? null : value;
+                startCampusEditing(async () => {
+                  const result = await setCallStatusCampus(row.status, nextCampusId);
+                  setCampusEditState({ ...result, status: row.status });
+                });
+              }}
             >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={ALL_CAMPUSES}>All campuses</SelectItem>
-              {campuses.map((campus) => (
-                <SelectItem key={campus.id} value={campus.id}>
-                  {campusLabel(campus)}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
+              <SelectTrigger
+                id={`campus-${scope}-${row.status}`}
+                className="h-8 w-auto min-w-[9rem] text-xs"
+                aria-label={`Campus for ${row.status}`}
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={ALL_CAMPUSES}>All campuses</SelectItem>
+                {campuses.map((campus) => (
+                  <SelectItem key={campus.id} value={campus.id}>
+                    {campusLabel(campus)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        ) : null}
       </div>
+
+      {/* The VISIT vocabulary's editor, which takes several campuses (0086).
+          Remounted on the saved scope so the draft always starts from what the
+          database holds — the same `key` trick PurposeCampusEditor is given. */}
+      {!isCall && (
+        <StatusCampusEditor
+          key={`${row.status}:${row.isGlobal}:${row.campusIds.join(",")}`}
+          row={row}
+          campuses={campuses}
+        />
+      )}
 
       {campusEditState?.status === row.status && campusEditState.error && (
         <FormNotice message={campusEditState.error} />
@@ -569,37 +706,58 @@ export function StatusesPanel({
             </div>
           </div>
 
-          <div className="space-y-2">
-            <Label>Campus</Label>
-            {/* UNLIKE category and tone above, this mounts to a real default
-                rather than empty — "All campuses" is the right answer unless
-                an admin has a reason to say otherwise, and a status scoped by
-                accident is a rep on every other campus losing it with no clue
-                why. */}
-            <input
-              type="hidden"
-              name="campus_id"
-              value={campusId === ALL_CAMPUSES ? "" : campusId}
-            />
-            <Select value={campusId} onValueChange={setCampusId}>
-              <SelectTrigger
-                className="h-11 w-full"
-                aria-label="Campus"
-                aria-invalid={shown.fieldErrors.campus_id ? true : undefined}
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={ALL_CAMPUSES}>All campuses</SelectItem>
-                {campuses.map((campus) => (
-                  <SelectItem key={campus.id} value={campus.id}>
-                    {campusLabel(campus)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            {fieldError("campus_id")}
-          </div>
+          {/* UNLIKE category and tone above, campus mounts to a real default
+              rather than empty — "All campuses" is the right answer unless an
+              admin has a reason to say otherwise, and a status scoped by
+              accident is a rep on every other campus losing it with no clue
+              why. True of both branches below. */}
+          {isCall ? (
+            <div className="space-y-2">
+              <Label>Campus</Label>
+              <input
+                type="hidden"
+                name="campus_id"
+                value={campusId === ALL_CAMPUSES ? "" : campusId}
+              />
+              <Select value={campusId} onValueChange={setCampusId}>
+                <SelectTrigger
+                  className="h-11 w-full"
+                  aria-label="Campus"
+                  aria-invalid={shown.fieldErrors.campus_id ? true : undefined}
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={ALL_CAMPUSES}>All campuses</SelectItem>
+                  {campuses.map((campus) => (
+                    <SelectItem key={campus.id} value={campus.id}>
+                      {campusLabel(campus)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {fieldError("campus_id")}
+            </div>
+          ) : (
+            /* SEVERAL CAMPUSES, SINCE 0086 — the same control and the same
+               "Available at" label the Purposes panel uses, so the two
+               vocabularies ask one question one way. CampusMultiSelect posts
+               `is_global` and a repeated `campus_ids` field itself, which is
+               what `addStatus` reads. */
+            <div className="space-y-2">
+              <Label>Available at</Label>
+              <CampusMultiSelect
+                campuses={campuses}
+                isGlobal={isGlobal}
+                campusIds={campusIds}
+                onChange={(next) => {
+                  setIsGlobal(next.isGlobal);
+                  setCampusIds(next.campusIds);
+                }}
+              />
+              {fieldError("campus_ids")}
+            </div>
+          )}
 
           <fieldset className="space-y-2">
             <legend className="text-[13px] font-medium">

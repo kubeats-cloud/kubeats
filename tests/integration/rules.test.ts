@@ -489,6 +489,24 @@ const has0066 = configured
       .then(({ error }) => !error)
   : false;
 
+/**
+ * 0086 moves the VISIT vocabulary's campus scope off that column and into
+ * public.status_campuses, so a status can be offered at several campuses, and
+ * rewrites institute_statuses_select and status_fields_select to read it.
+ * Probed by table existence, the same style has0075 uses below.
+ *
+ * The campus-scoping suite further down needs this as well as 0065: a status
+ * scoped the 0065 way (campus_id alone) is GLOBAL once 0086 has been applied,
+ * so there is no one fixture that scopes a status on both schemas.
+ */
+const has0086 = configured
+  ? await admin
+      .from("status_campuses")
+      .select("status")
+      .limit(1)
+      .then(({ error }) => !error)
+  : false;
+
 /** 0075 adds the child table and atomic weekly-target RPC. */
 const has0075 = configured
   ? await admin
@@ -4714,19 +4732,35 @@ describe.skipIf(!configured)("the rules enforced in Postgres", () => {
        * themselves; this is the suite that proves it live, plus the one gap
        * those two migrations did not cover — status_fields, closed by 0067.
        *
+       * ⚠ THE VISIT HALF IS 0086'S RULE NOW. The three questions below have not
+       * changed — a scoped status is visible at its own campus, invisible at
+       * another, and its dynamic fields go with it — but what makes a status
+       * "scoped" has: 0086 moved it from `institute_statuses.campus_id` into
+       * `public.status_campuses` so a status can be offered at SEVERAL
+       * campuses, and rewrote both policies accordingly. The fixture therefore
+       * writes a junction row, and the suite needs 0086 as well as 0065; a
+       * database at 0065 would read the same fixture as global and report every
+       * one of these as a leak.
+       *   The multi-campus behaviour 0086 exists for — visible at BOTH of two
+       * campuses — is in tests/integration/status-campuses.test.ts rather than
+       * here, where the boundary under test is one campus against another.
+       *
+       * target_statuses is untouched by 0086 and still carries its own single
+       * `campus_id` (0066); its block below is unchanged.
+       *
        * alice (campus A) and bob (campus B) from the fixture above are reused
        * rather than a new pair, on purpose: this is exactly the boundary that
        * describe is already named for.
        */
-      describe.skipIf(!has0065 || !has0066)(
-        "institute_statuses, status_fields and target_statuses — campus scoping (0065/0066/0067)",
+      describe.skipIf(!has0065 || !has0066 || !has0086)(
+        "institute_statuses, status_fields and target_statuses — campus scoping (0065/0066/0067, visit half rewritten by 0086)",
         () => {
           /**
-           * One status scoped to campus A and one left global (campus_id
-           * null), each with its own dynamic field — so every clause of
-           * 0065's and 0067's policies gets exercised: the global branch,
-           * the caller's-own-campus branch, and the other campus's rep
-           * seeing neither the scoped status nor its field.
+           * One status scoped to campus A and one left global, each with its
+           * own dynamic field — so every clause of the two rewritten policies
+           * gets exercised: the global branch, the caller's-own-campus branch,
+           * and the other campus's rep seeing neither the scoped status nor
+           * its field.
            */
           const scopedStatus = `${TAG} campus-A status`;
           const globalStatus = `${TAG} global status`;
@@ -4734,17 +4768,30 @@ describe.skipIf(!configured)("the rules enforced in Postgres", () => {
           let globalFieldId: string;
 
           beforeAll(async () => {
+            /*
+             * `is_global: false` plus a junction row IS the scope since 0086.
+             * Written through the service-role client rather than
+             * set_status_campuses() deliberately: the RPC's own gate has its
+             * own coverage, and this suite is about the POLICIES, which must
+             * hold against a row however it arrived.
+             */
             const { error: scopedErr } = await admin.from("institute_statuses").insert({
               status: scopedStatus,
               category: "open",
-              campus_id: campusA,
+              is_global: false,
             });
             if (scopedErr) throw new Error(`scoped status: ${scopedErr.message}`);
+
+            const { error: linkErr } = await admin.from("status_campuses").insert({
+              status: scopedStatus,
+              campus_id: campusA,
+            });
+            if (linkErr) throw new Error(`scoped status campus: ${linkErr.message}`);
 
             const { error: globalErr } = await admin.from("institute_statuses").insert({
               status: globalStatus,
               category: "open",
-              campus_id: null,
+              is_global: true,
             });
             if (globalErr) throw new Error(`global status: ${globalErr.message}`);
 
@@ -4776,15 +4823,16 @@ describe.skipIf(!configured)("the rules enforced in Postgres", () => {
           });
 
           afterAll(async () => {
-            // status_fields_status_fkey is ON DELETE CASCADE (0054), so
-            // deleting the two statuses is the whole cleanup.
+            // status_fields_status_fkey (0054) and status_campuses_status_fk
+            // (0086) are both ON DELETE CASCADE, so deleting the two statuses
+            // is the whole cleanup.
             await admin
               .from("institute_statuses")
               .delete()
               .in("status", [scopedStatus, globalStatus]);
           });
 
-          describe("institute_statuses_select (0065)", () => {
+          describe("institute_statuses_select (0065, rewritten by 0086)", () => {
             it("shows the campus-A rep both the scoped and the global status", async () => {
               const { data } = await alice.db
                 .from("institute_statuses")
@@ -4803,7 +4851,7 @@ describe.skipIf(!configured)("the rules enforced in Postgres", () => {
               expect((data ?? []).map((r) => r.status)).toEqual([globalStatus]);
             });
 
-            it("shows the admin both, same as before 0065", async () => {
+            it("shows the admin both, same as before 0065 and 0086", async () => {
               const { data } = await boss.db
                 .from("institute_statuses")
                 .select("status")
@@ -4814,7 +4862,7 @@ describe.skipIf(!configured)("the rules enforced in Postgres", () => {
             });
           });
 
-          describe("status_fields_select (0067)", () => {
+          describe("status_fields_select (0067, rewritten by 0086)", () => {
             it("gives the campus-A rep both fields", async () => {
               const { data } = await alice.db
                 .from("status_fields")
@@ -8843,14 +8891,37 @@ describe.skipIf(!configured)("the rules enforced in Postgres", () => {
       ]);
       await run("follow_ups_due");
 
-      const { data: mine } = await alertRep.db.from("alert_events").select("member");
+      /*
+       * ⚠ BOTH READS ARE SCOPED TO THE TWO MEMBERS UNDER TEST, and that is not
+       * tidiness — an unfiltered read of this table cannot answer the question.
+       * `reset()` above deletes only these two members' rows, so a development
+       * database carries every alert every previous run ever materialised; past
+       * ~1000 of them PostgREST's own `max_rows` truncates the response, with
+       * no ORDER BY to say which thousand come back. The two rows this test
+       * just created then fall outside the page and an admin who can see them
+       * perfectly well is reported as unable to — a failure that arrives on a
+       * passing branch, from nothing but accumulated residue.
+       *
+       * The claims are unchanged: can the rep see their colleague's row (no),
+       * and can the admin see both (yes). Naming the two members is what makes
+       * each answer independent of how much else is in the table.
+       */
+      const scope = [alertRep.id, otherRep.id];
+
+      const { data: mine } = await alertRep.db
+        .from("alert_events")
+        .select("member")
+        .in("member", scope);
       expect(mine ?? []).not.toHaveLength(0);
       expect(
         (mine ?? []).every((r) => r.member === alertRep.id),
         "a rep read a colleague's alert",
       ).toBe(true);
 
-      const { data: ours } = await boss.db.from("alert_events").select("member");
+      const { data: ours } = await boss.db
+        .from("alert_events")
+        .select("member")
+        .in("member", scope);
       const members = new Set((ours ?? []).map((r) => r.member as string));
       expect(members.has(alertRep.id), "an admin cannot see one rep's").toBe(true);
       expect(members.has(otherRep.id), "an admin cannot see the other's").toBe(true);

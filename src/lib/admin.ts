@@ -106,16 +106,35 @@ export interface StatusAdminRow {
   /** How many institutes, visits and history rows are pinned to this status. */
   usedBy: number;
   /**
-   * Which campus this status is scoped to (migration 0065), or null for
-   * every campus. The NAME is deliberately not resolved here — the panel
-   * already receives the campus list for its own picker, and resolving a
-   * label a second time from an id it was already given would be the same
-   * fact kept in two places. An admin always sees every row regardless of
-   * this value: `listStatusRows()` reads through the signed-in user's own
-   * client, and institute_statuses_select already lets an admin see every
-   * campus's statuses (0065) — no app-side filter is added here.
+   * Which campus this status is scoped to, or null for every campus.
+   *
+   * ⚠ THE CALL VOCABULARY'S ANSWER ONLY, SINCE 0086. `call_statuses.campus_id`
+   * is still the one campus 0065's shape gave it, and the call panel's Select
+   * both reads and writes it. `institute_statuses.campus_id` is DORMANT —
+   * 0086 moved the visit vocabulary onto `status_campuses` so a status can be
+   * offered at several campuses — so `listStatusRows()` leaves this null and
+   * fills `campusIds` instead. Read `isGlobal`/`campusIds` for a scope;
+   * read this only where a single campus is genuinely the rule.
    */
   campusId: string | null;
+  /**
+   * Offered at every campus. True for a global status, and the only shape a
+   * CALL status can report beyond its single campus.
+   */
+  isGlobal: boolean;
+  /**
+   * Every campus this status is offered at — `status_campuses` for a visit
+   * status (0086), and the one-element (or empty) equivalent for a call
+   * status, so the panel renders one set of campus badges for both.
+   *
+   * The NAMES are deliberately not resolved here: the panel already receives
+   * the campus list for its own picker, and resolving a label a second time
+   * from an id it was already given would be the same fact kept in two places.
+   * An admin always sees every row regardless of scope — both readers go
+   * through the signed-in user's own client, and the select policies let an
+   * admin see every campus's statuses — so no app-side filter is added here.
+   */
+  campusIds: string[];
 }
 
 export async function listStatusRows(): Promise<StatusAdminRow[]> {
@@ -124,8 +143,19 @@ export async function listStatusRows(): Promise<StatusAdminRow[]> {
   const [statuses, institutes, visits, history] = await Promise.all([
     supabase
       .from("institute_statuses")
+      /*
+       * `is_global` and the embedded `status_campuses` are 0086's (see that
+       * file's header). The embed is what makes one round trip enough: the FK
+       * on `status_campuses.status` is what PostgREST resolves the
+       * relationship through, and an admin reads every row of it under
+       * `status_campuses_select`.
+       *
+       * `campus_id` is NOT selected any more. 0086 left it dormant and NULL on
+       * every row, so asking for it would hand the panel a column that always
+       * says "All campuses" next to a scope that says otherwise.
+       */
       .select(
-        "status, category, tone, sort_order, is_active, asks_expected_date, asks_session_detail, asks_head_count, campus_id",
+        "status, category, tone, sort_order, is_active, asks_expected_date, asks_session_detail, asks_head_count, is_global, status_campuses(campus_id)",
       )
       .order("sort_order")
       .order("status"),
@@ -159,8 +189,29 @@ export async function listStatusRows(): Promise<StatusAdminRow[]> {
     asksSessionDetail: row.asks_session_detail ?? false,
     asksHeadCount: row.asks_head_count ?? false,
     usedBy: used.get(row.status) ?? 0,
-    campusId: row.campus_id ?? null,
+    // Dormant for this table since 0086; the scope is the two fields below.
+    campusId: null,
+    // Defaulted like every other nullable read here, so a page rendered
+    // against a database without 0086 shows the list as global rather than
+    // emptying the panel.
+    isGlobal: row.is_global ?? true,
+    campusIds: campusIdsOf(row.status_campuses),
   }));
+}
+
+/**
+ * The campus ids out of an embedded junction read.
+ *
+ * PostgREST returns an array for a to-many embed and an object for a to-one,
+ * and which one it decides on depends on how it reads the foreign key — so
+ * both shapes are handled rather than trusted, exactly as `listPurposeRows()`
+ * does for `purpose_campuses`.
+ */
+function campusIdsOf(
+  links: { campus_id: string }[] | { campus_id: string } | null | undefined,
+): string[] {
+  if (!links) return [];
+  return (Array.isArray(links) ? links : [links]).map((link) => link.campus_id);
 }
 
 /**
@@ -228,6 +279,16 @@ export async function listCallStatusRows(): Promise<StatusAdminRow[]> {
     asksHeadCount: row.asks_head_count ?? false,
     usedBy: used.get(row.status) ?? 0,
     campusId: row.campus_id ?? null,
+    /*
+     * ⚠ STILL ONE CAMPUS. 0086 gave only the VISIT vocabulary a junction; the
+     * client asked for multi-campus on the status an admin sets from a visit,
+     * and `call_statuses` keeps 0065's single column until they ask for the
+     * same here. These two fields are DERIVED from that column so the panel can
+     * render one set of campus badges for both lists — the editor control is
+     * the only thing that differs by scope.
+     */
+    isGlobal: (row.campus_id ?? null) === null,
+    campusIds: row.campus_id ? [row.campus_id] : [],
   }));
 }
 

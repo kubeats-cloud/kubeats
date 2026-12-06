@@ -31,7 +31,7 @@ import {
   callStatusSchema,
   callStatusUpdateSchema,
   removeSchema,
-  statusCampusSchema,
+  statusCampusesSchema,
   statusRenameSchema,
   statusSchema,
   statusUpdateSchema,
@@ -153,14 +153,18 @@ const CHOOSE_LISTED_CAMPUS = "Choose one of the listed campuses.";
  * Null (every campus) always passes; a real id must name one of the campuses
  * currently ACTIVE.
  *
- * `statusSchema`/`statusCampusSchema` only check that a non-null value looks
- * like a uuid — they cannot ask "is this active right now", because that
- * answer is live data, not a shape. The institute_statuses.campus_id FOREIGN
- * KEY (0065) would catch a campus that does not exist at all, but not one
- * that exists and has been deactivated — `campuses.active` is not part of
- * that key. So this is the one place that asks the real question, the same
- * way `listCampuses()` already answers it for the Add-rep and Add-material
- * pickers: active campuses only.
+ * `statusSchema`, `statusCampusSchema` and `statusCampusesSchema` only check
+ * that a non-null value looks like a uuid — they cannot ask "is this active
+ * right now", because that answer is live data, not a shape. The campus
+ * FOREIGN KEYS (`call_statuses.campus_id` from 0065/0070,
+ * `status_campuses.campus_id` from 0086) would catch a campus that does not
+ * exist at all, but not one that exists and has been deactivated —
+ * `campuses.active` is not part of either key. So this is the one place that
+ * asks the real question, the same way `listCampuses()` already answers it for
+ * the Add-rep and Add-material pickers: active campuses only.
+ *
+ * Takes ONE id, and `setStatusCampuses()` loops it over a selection. A list
+ * overload would be a second copy of the same query for a handful of ids.
  */
 async function campusIsActiveOrAll(
   supabase: AdminGate["supabase"],
@@ -204,19 +208,47 @@ export async function addStatus(
     asks_expected_date: textOf(formData, "asks_expected_date") === "yes",
     asks_session_detail: textOf(formData, "asks_session_detail") === "yes",
     asks_head_count: textOf(formData, "asks_head_count") === "yes",
-    campus_id: textOf(formData, "campus_id"),
+    /*
+     * ALWAYS "", WHICH THE SCHEMA NORMALISES TO null. The visit form stopped
+     * posting a single campus at 0086 — the scope is `statusCampusesSchema`
+     * below and `status_campuses` — and `institute_statuses.campus_id` is
+     * dormant, so there is nothing for this field to carry. It is passed
+     * explicitly rather than omitted because `statusSchema` is shared with the
+     * CALL vocabulary, where the column is still live and still one campus.
+     */
+    campus_id: "",
   });
   if (!parsed.success) {
     return { error: CHECK_FIELDS, fieldErrors: fieldErrorsFrom(parsed.error) };
   }
 
-  if (!(await campusIsActiveOrAll(gate.supabase, parsed.data.campus_id))) {
-    return {
-      error: CHECK_FIELDS,
-      fieldErrors: { campus_id: CHOOSE_LISTED_CAMPUS },
-    };
+  const scope = statusCampusesSchema.safeParse({
+    is_global: textOf(formData, "is_global") === "true",
+    campus_ids: formData.getAll("campus_ids").map(String),
+  });
+  if (!scope.success) {
+    return { error: CHECK_FIELDS, fieldErrors: fieldErrorsFrom(scope.error) };
   }
 
+  /*
+   * `is_global` TRAVELS WITH THE INSERT; the junction rows follow in the RPC.
+   *
+   * THIS IS WHERE IT DIFFERS FROM `addPurpose`, AND IT HAS TO. That function
+   * creates the row inactive, calls the scope RPC, activates it, and DELETES
+   * the row if either step fails — so a half-created purpose never reaches a
+   * picker. A status cannot be deleted at all: 0027 grants no DELETE on
+   * `institute_statuses` to anyone, which is the whole "retirement is the only
+   * removal path" rule. There is no compensating delete available, so the
+   * insert has to be safe on its own.
+   *
+   * It is, because `is_global` goes in with it. A status created as non-global
+   * has no junction rows until the RPC commits, and 0086's
+   * institute_statuses_select therefore shows it to NOBODY but an admin in
+   * that window — the fail-closed direction. The opposite ordering (insert
+   * global, narrow afterwards) would put one campus's status in every
+   * campus's picker if the RPC failed, which is the thing worth avoiding.
+   * A global status needs no RPC call at all.
+   */
   const { error } = await gate.supabase.from("institute_statuses").insert({
     status: parsed.data.status,
     category: parsed.data.category,
@@ -224,7 +256,7 @@ export async function addStatus(
     asks_expected_date: parsed.data.asks_expected_date,
     asks_session_detail: parsed.data.asks_session_detail,
     asks_head_count: parsed.data.asks_head_count,
-    campus_id: parsed.data.campus_id,
+    is_global: scope.data.is_global,
   });
 
   if (error) {
@@ -236,6 +268,26 @@ export async function addStatus(
       return denied(CHOOSE_LISTED_CAMPUS);
     }
     return denied(toFriendlyMessage(error, "We could not add that status."));
+  }
+
+  if (!scope.data.is_global) {
+    const { error: scopeError } = await gate.supabase.rpc("set_status_campuses", {
+      p_status: parsed.data.status,
+      p_is_global: false,
+      p_campus_ids: scope.data.campus_ids,
+    });
+    if (scopeError) {
+      logError("admin:status-campus-create", scopeError);
+      // The row stands, non-global and with no campuses, so it is visible to
+      // no rep. Say so, and name the one tap that finishes the job — the row
+      // is already in the list below the form with its own campus editor.
+      return denied(
+        toFriendlyMessage(
+          scopeError,
+          `“${parsed.data.status}” was added but its campuses were not saved, so no rep can see it yet. Set them on the row above.`,
+        ),
+      );
+    }
   }
 
   // Every screen that renders a badge or offers the picker reads the
@@ -303,7 +355,7 @@ export async function setStatusActive(
 }
 
 /**
- * Re-scope an existing status to another campus, or back to every campus.
+ * Re-scope an existing status to SEVERAL campuses, or back to every campus.
  *
  * THIS IS HOW THE KOLKATA STATUSES GET SCOPED: migration 0065 backfilled
  * every existing status to campus_id = null, deliberately, so nothing was
@@ -311,48 +363,81 @@ export async function setStatusActive(
  * at a time, on purpose. There is no bulk "scope everything named Kolkata"
  * action; this changes exactly the one row it is given.
  *
- * Nothing else about the row moves. Category, tone and the asks_* flags are
- * untouched — this UPDATE names only campus_id — so re-scoping a status
- * cannot silently flip whether it leaves an institute open or what the
- * closing report asks for.
+ * ⚠ IT REPLACED `setStatusCampus()`, WHICH WROTE ONE COLUMN AND IS GONE.
+ * Migration 0086 moved the visit vocabulary's scope into `status_campuses` and
+ * left `institute_statuses.campus_id` dormant, so that older action would now
+ * write a column no policy reads: a re-scope that reports success and changes
+ * nothing. A dead action that silently no-ops is worse than one that does not
+ * exist, so it was removed rather than left pointing at the old column. The
+ * CALL vocabulary still has `setCallStatusCampus()` and still means one campus.
  *
- * Visibility for a rep is institute_statuses_select's job (0065), not this
- * action's: this only writes the column. Which rows a rep's next read
- * returns follows from the RLS rewrite alone.
+ * THE RPC IS THE ONLY WRITER, for the reason 0077 gives about purposes: it
+ * replaces the whole scope in one transaction, so an admin never sees half a
+ * selection, and it re-asks the admin question in the database rather than
+ * trusting this check alone.
+ *
+ * Nothing else about the row moves. Category, tone and the asks_* flags are
+ * untouched — `set_status_campuses()` writes `is_global` and the junction and
+ * nothing else — so re-scoping a status cannot silently flip whether it leaves
+ * an institute open or what the closing report asks for.
+ *
+ * Visibility for a rep is institute_statuses_select's job (0086), not this
+ * action's. Which rows a rep's next read returns follows from that policy
+ * alone, which is why `/settings` is the only path that needs revalidating for
+ * the admin's own benefit.
  */
-export async function setStatusCampus(
+export async function setStatusCampuses(
   status: string,
-  campusId: string | null,
+  isGlobal: boolean,
+  campusIds: string[],
 ): Promise<AdminState> {
   const gate = await requireAdmin();
   if (!gate.ok) return denied(gate.error);
 
-  const parsed = statusCampusSchema.safeParse({ status, campus_id: campusId });
-  if (!parsed.success) {
-    return {
-      error: CHECK_FIELDS,
-      fieldErrors: fieldErrorsFrom(parsed.error),
-    };
+  const named = statusUpdateSchema.safeParse({ status });
+  const scope = statusCampusesSchema.safeParse({
+    is_global: isGlobal,
+    campus_ids: campusIds,
+  });
+  if (!named.success || !scope.success) {
+    return denied(
+      scope.success
+        ? "That status could not be identified."
+        : (scope.error.issues[0]?.message ?? "Choose valid campuses."),
+    );
   }
 
-  if (!(await campusIsActiveOrAll(gate.supabase, parsed.data.campus_id))) {
-    return {
-      error: CHECK_FIELDS,
-      fieldErrors: { campus_id: CHOOSE_LISTED_CAMPUS },
-    };
+  /*
+   * ACTIVE campuses only, asked of every id rather than of one.
+   *
+   * `statusCampusesSchema` can only check that each value looks like a uuid,
+   * and `status_campuses_campus_fk` only catches a campus that does not exist
+   * at all — not one that exists and has been deactivated, since
+   * `campuses.active` is not part of that key. The RPC asks the same existence
+   * question the FK does, so this is still the only place the LIVE question
+   * gets asked, exactly as it was for the single-campus action.
+   */
+  for (const campusId of scope.data.campus_ids) {
+    if (!(await campusIsActiveOrAll(gate.supabase, campusId))) {
+      return {
+        error: CHECK_FIELDS,
+        fieldErrors: { campus_ids: CHOOSE_LISTED_CAMPUS },
+      };
+    }
   }
 
-  const { error } = await gate.supabase
-    .from("institute_statuses")
-    .update({ campus_id: parsed.data.campus_id })
-    .eq("status", parsed.data.status);
+  const { error } = await gate.supabase.rpc("set_status_campuses", {
+    p_status: named.data.status,
+    p_is_global: scope.data.is_global,
+    p_campus_ids: scope.data.campus_ids,
+  });
 
   if (error) {
     logError("admin:status-campus", error);
     if (error.code === FOREIGN_KEY_VIOLATION) {
       return denied(CHOOSE_LISTED_CAMPUS);
     }
-    return denied(toFriendlyMessage(error, "We could not change that status's campus."));
+    return denied(toFriendlyMessage(error, "We could not save those campuses."));
   }
 
   // A rep's next read already reflects this — institute_statuses_select is
@@ -365,10 +450,9 @@ export async function setStatusCampus(
     error: null,
     fieldErrors: {},
     ok: true,
-    message:
-      parsed.data.campus_id === null
-        ? `“${parsed.data.status}” is visible to every campus again.`
-        : `“${parsed.data.status}” is now scoped to one campus.`,
+    message: scope.data.is_global
+      ? `“${named.data.status}” is visible to every campus again.`
+      : `“${named.data.status}” is now available at ${scope.data.campus_ids.length} campus${scope.data.campus_ids.length === 1 ? "" : "es"}.`,
   };
 }
 

@@ -144,6 +144,16 @@ const PROBES = [
    * the note below understates it.
    */
   { id: "0084", table: "lead_program_targets", column: "admission_target", needs: true },
+  /*
+   * Multi-campus visit statuses (0086). `needs: true` because there is no
+   * degraded mode: `listStatusRows()` selects `is_global` and embeds
+   * `status_campuses`, so without the migration the whole Status Management
+   * card empties and every add fails — and `addStatus` writes `is_global`, so
+   * a status cannot be created at all. The policy half matters just as much
+   * and this probe cannot see it; 0086's own assertion block is what proves
+   * institute_statuses_select and status_fields_select were rewritten.
+   */
+  { id: "0086", table: "institute_statuses", column: "is_global", needs: true },
 ];
 
 /*

@@ -216,11 +216,34 @@ export const statusRenameSchema = z.object({
  * category, tone and the asks_* flags are untouched by an edit that only
  * moves which campus owns the row, and resending them would risk overwriting
  * one with a stale client-side value.
+ *
+ * ⚠ THE CALL VOCABULARY'S, NOW. Migration 0086 moved the VISIT vocabulary onto
+ * `status_campuses` and a set of campuses, so `institute_statuses.campus_id` is
+ * dormant and `statusCampusesSchema` below is what the visit panel sends.
+ * `call_statuses.campus_id` is untouched and still one campus, which is the
+ * only remaining caller — through the `callStatusCampusSchema` alias below.
+ * Kept under this name rather than renamed because the alias, the action and
+ * `tests/unit/status-campus-schema.test.ts` all point at it.
  */
 export const statusCampusSchema = z.object({
   status: z.string().trim().min(1, "That status could not be identified.").max(80),
   campus_id: campusIdField,
 });
+
+/**
+ * The campuses a VISIT status is offered at (migration 0086).
+ *
+ * AN ALIAS, NOT A COPY, for exactly the reason `callStatusSchema` is one: the
+ * shape is `{ is_global, campus_ids }` with the same rule — a non-global scope
+ * needs at least one campus — and `set_status_campuses()` validates it in the
+ * database with the same sentence `set_purpose_campuses()` uses. A second copy
+ * would be free to drift from the one the RPCs agree on.
+ *
+ * The "status" itself is deliberately absent: the row is named by the action's
+ * own argument, so a single schema serves both the add form (which has no
+ * status yet) and a row editor.
+ */
+export const statusCampusesSchema = purposeCampusSchema;
 
 /*
  * THE CALL VOCABULARY'S SCHEMAS (0070).

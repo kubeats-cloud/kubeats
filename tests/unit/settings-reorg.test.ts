@@ -159,7 +159,14 @@ describe("Status Management folds like Purposes and Locations", () => {
   it("keeps every write reachable while folded", () => {
     for (const marker of [
       "actions.setActive(",
-      "actions.setCampus(",
+      /*
+       * The campus write, which stopped being one action at 0086. The visit
+       * vocabulary takes SEVERAL campuses through set_status_campuses(); the
+       * call vocabulary kept 0065's single column and its own action. Both
+       * have to survive the fold, so both are named.
+       */
+      "setStatusCampuses(",
+      "setCallStatusCampus(",
       "actions.addField(",
       "actions.deleteField(",
       "handleSubmit",

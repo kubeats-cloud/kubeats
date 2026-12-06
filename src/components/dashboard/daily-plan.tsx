@@ -7,13 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { Combobox, type ComboboxOption } from "@/components/ui/combobox";
 import { EmptyState } from "@/components/states";
 import { CheckInButton } from "@/components/dashboard/check-buttons";
 import { addToDailyPlan, removeFromDailyPlan } from "@/lib/visit-actions";
@@ -97,6 +91,43 @@ export function DailyPlan({
    * label is never the key anything durable depends on.
    */
   const chosen = purposes.find((option) => option.label === purpose) ?? null;
+
+  /*
+   * BOTH PICKERS ARE SEARCHABLE, and the options are exactly what the two
+   * Selects they replaced rendered — the same list already loaded on this
+   * form, the same label text, the same submitted value. Nothing is fetched
+   * and nothing is filtered; the only new behaviour is type-to-search, which
+   * is what a plain Select stops providing at about twenty options and a rep's
+   * registry passes long before that.
+   *
+   * The institute's label keeps `institutePickerLabel()` whole rather than
+   * splitting the city into a `hint`: Combobox searches label AND hint
+   * together, so one string still matches on name, city, or "closed", and the
+   * trigger reads exactly as it did.
+   *
+   * Memoised because Combobox holds `options` in a `useMemo` dependency of its
+   * own — a fresh array every render would re-filter the list on every
+   * keystroke of the OTHER field.
+   */
+  const instituteOptions: ComboboxOption[] = useMemo(
+    () =>
+      institutes.map((institute) => ({
+        value: institute.id,
+        label: institutePickerLabel(catalogue, institute),
+      })),
+    [institutes, catalogue],
+  );
+
+  /*
+   * The purpose's value is its LABEL, not its id — `daily_plans.purpose`
+   * stores the label and the hidden input below posts it, exactly as the
+   * Select's `value={option.label}` did. Labels are unique in the database so
+   * this cannot be ambiguous.
+   */
+  const purposeOptions: ComboboxOption[] = useMemo(
+    () => purposes.map((option) => ({ value: option.label, label: option.label })),
+    [purposes],
+  );
 
   // One attempt is being explained at a time, and the summary has to come from
   // the same attempt as the inline messages under the fields. Reading
@@ -218,14 +249,21 @@ export function DailyPlan({
     //
     // LEFT ON `action={formAction}` DELIBERATELY, unlike the visit form and the
     // four others that were moved to a manual dispatch. React resets a form
-    // after its action runs and Radix Selects revert to their mount value when
-    // it does (log-visit-form.tsx has the chain), but here that cannot produce
-    // wrong data:
+    // after its action runs and a controlled picker can revert to its mount
+    // value when it does (log-visit-form.tsx has the chain), but here that
+    // cannot produce wrong data:
     //
     //   * both pickers mount EMPTY, so a revert is a revert to nothing, and
     //     dailyPlanSchema refuses an empty institute or purpose with a sentence.
     //     It fails loudly. The visit form's danger was reverting to a VALID
     //     value that submitted happily and said nothing.
+    //
+    //     Still true now the two are searchable Comboboxes rather than Radix
+    //     Selects, and for a simpler reason: a Combobox holds no DOM value of
+    //     its own at all. What the form posts is the two hidden inputs above,
+    //     whose values are rendered from this component's state, so a form
+    //     reset has nothing to revert — and the clearing below is what empties
+    //     them, on purpose.
     //   * a client-side refusal calls preventDefault above, which skips the
     //     action entirely, so no reset fires on the common failure at all.
     //   * clearing after a successful add is the WANTED behaviour, and it is
@@ -270,25 +308,16 @@ export function DailyPlan({
             <input type="hidden" name="purpose" value={purpose} />
 
             <div className="space-y-1.5">
-              <Select value={instituteId} onValueChange={setInstituteId}>
-                <SelectTrigger
-                  className="h-11 w-full"
-                  aria-label="Institute"
-                  aria-invalid={fieldErrors.institute_id ? true : undefined}
-                  aria-describedby={
-                    fieldErrors.institute_id ? "plan-institute-error" : undefined
-                  }
-                >
-                  <SelectValue placeholder="Institute" />
-                </SelectTrigger>
-                <SelectContent>
-                  {institutes.map((institute) => (
-                    <SelectItem key={institute.id} value={institute.id}>
-                      {institutePickerLabel(catalogue, institute)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <Combobox
+                label="Institute"
+                options={instituteOptions}
+                // "" is this form's empty, Combobox's is null.
+                value={instituteId || null}
+                onSelect={setInstituteId}
+                placeholder="Institute"
+                searchPlaceholder="Search by name or city"
+                emptyMessage="No institute of yours matches that."
+              />
               <FieldError id="plan-institute-error" message={fieldErrors.institute_id} />
             </div>
 
@@ -316,25 +345,15 @@ export function DailyPlan({
               screen at the end of the week.
             */}
             <div className="space-y-1.5">
-              <Select value={purpose} onValueChange={setPurpose}>
-                <SelectTrigger
-                  className="h-11 w-full"
-                  aria-label="Purpose"
-                  aria-invalid={fieldErrors.purpose ? true : undefined}
-                  aria-describedby={
-                    fieldErrors.purpose ? "plan-purpose-error" : undefined
-                  }
-                >
-                  <SelectValue placeholder="Purpose of the visit" />
-                </SelectTrigger>
-                <SelectContent>
-                  {purposes.map((option) => (
-                    <SelectItem key={option.id} value={option.label}>
-                      {option.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <Combobox
+                label="Purpose of the visit"
+                options={purposeOptions}
+                value={purpose || null}
+                onSelect={setPurpose}
+                placeholder="Purpose of the visit"
+                searchPlaceholder="Search purposes"
+                emptyMessage="No purpose matches that."
+              />
               <FieldError id="plan-purpose-error" message={fieldErrors.purpose} />
             </div>
 
