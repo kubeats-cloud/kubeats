@@ -125,6 +125,25 @@ const PROBES = [
   // The app does not select this column. Until 0046 is applied, Not Interested
   // is simply not in the live catalogue, and every screen still works.
   { id: "0048", table: "institute_statuses", column: "cancels_follow_ups", needs: false },
+  /*
+   * The annual rep x programme lead targets (0084). `needs: true` because the
+   * Target-vs-Achievement screen has no degraded mode: without the table both
+   * RPCs are absent, so the upload and the report each fail outright rather
+   * than rendering something smaller.
+   *
+   * ⚠ THIS IS THE FIRST PROBE PAST 0048 AND THE LIST HAD BEEN LEFT BEHIND.
+   * 0049 to 0083 add plenty of columns - `leads` and its whole subtree among
+   * them (0078, 0081) - and none of them is probed here, so a clean run
+   * currently proves the schema is at roughly 0048 and says nothing about
+   * anything after it. That is how this script reported "every column-bearing
+   * migration this code needs is applied" against a project with no
+   * `public.leads` table at all. Backfilling the gap is a job of its own and is
+   * deliberately NOT done in this pass - adding thirty probes while shipping a
+   * feature would mix a wide diagnostic change into a narrow feature diff - but
+   * the next person to touch this file should know the hole is there and that
+   * the note below understates it.
+   */
+  { id: "0084", table: "lead_program_targets", column: "admission_target", needs: true },
 ];
 
 /*

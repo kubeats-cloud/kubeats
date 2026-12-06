@@ -33,16 +33,24 @@ import { noLeadSheetMessage, sheetIsLeadSheet } from "@/lib/validation/lead";
  * zero dependencies of its own, and handles both deflated entries (what Excel
  * and Meritto write) and stored ones (what xlsx.ts writes).
  *
- * WHICH SHEET IT READS, WHICH IS THE ONE THING THIS MODULE IS OPINIONATED
- * ABOUT. It reads the LEADS sheet, found by its headings, and it is the leads
- * import's reader — the note above says so. That is not a layering slip: the
- * client's real Meritto export carries a PIVOT tab in front of the data, so
- * choosing the sheet is part of reading the file and cannot be left to a caller
- * who has only been handed a grid. The division of labour is
- * `src/lib/validation/lead.ts` owns "is this the leads sheet?", because it owns
- * the column vocabulary; this module owns "which worksheet parts are in this
- * file, and in what order". A second importer would turn `sheetIsLeadSheet`
- * into a parameter. There is one, so it is not.
+ * WHICH SHEET IT READS, AND WHO DECIDES. It reads the sheet a CALLER
+ * identifies, found by its headings, defaulting to the LEADS sheet. That is not
+ * a layering slip: the client's real Meritto export carries a PIVOT tab in
+ * front of the data, so choosing the sheet is part of reading the file and
+ * cannot be left to a caller who has only been handed a grid. The division of
+ * labour is that a vocabulary module owns "is this the sheet I want?", because
+ * it owns the column vocabulary; this module owns "which worksheet parts are in
+ * this file, and in what order".
+ *
+ * ⚠ THE PARAMETER AROSE EXACTLY AS THIS COMMENT SAID IT WOULD. It used to read
+ * "a second importer would turn `sheetIsLeadSheet` into a parameter — there is
+ * one, so it is not". There are now two: the leads import and the annual
+ * programme-target import (`src/lib/validation/lead-target.ts`), whose sheet is
+ * a channel x programme matrix sharing not one heading with a leads export. So
+ * the test is a parameter, and it DEFAULTS to the leads pair — every existing
+ * caller passes nothing and gets byte-for-byte the behaviour it had, which is
+ * what keeps this an additive change rather than a migration of three call
+ * sites.
  *
  * WHAT THIS DELIBERATELY DOES NOT DO: formulas (the cached value is returned,
  * the formula ignored), date serials (a date cell comes back as the raw
@@ -333,7 +341,17 @@ function gridFrom(sheetXml: string, shared: string[]): string[][] {
 }
 
 /**
- * The workbook's LEADS sheet, as a rectangular grid of strings.
+ * Which sheet of a workbook a caller wants, and what to say if it is not there.
+ *
+ * Two optional arguments rather than an options object, because that is what
+ * the one existing call site can keep ignoring. Both default to the leads pair,
+ * so `readSheetGrid(bytes)` means exactly what it has always meant.
+ */
+export type SheetTest = (grid: readonly (readonly string[])[]) => boolean;
+export type NoSheetMessage = (sheetNames: readonly string[]) => string;
+
+/**
+ * The workbook's wanted sheet, as a rectangular grid of strings.
  *
  * ⚠ CHOSEN BY ITS HEADINGS, NEVER BY ITS POSITION, and that is the fix this
  * function exists in its current shape for. It used to read the first sheet. The
@@ -344,26 +362,34 @@ function gridFrom(sheetXml: string, shared: string[]): string[][] {
  * fine. The reader was looking at the wrong tab.
  *
  * So every tab is tried, in the workbook's own order, and the FIRST whose
- * headings identify it as the leads sheet wins. `sheetIsLeadSheet()` in
- * `validation/lead.ts` is that test; see its note for why SOU plus a name or an
- * email is the subset it asks for.
+ * headings satisfy `isWantedSheet` wins. The default is `sheetIsLeadSheet()` in
+ * `validation/lead.ts`; see its note for why SOU plus a name or an email is the
+ * subset it asks for. The target importer passes
+ * `sheetIsTargetSheet()`/`noTargetSheetMessage()` from
+ * `validation/lead-target.ts` instead.
  *
  * ⚠ AND IF NONE MATCHES IT THROWS, rather than falling back to the first tab.
  * A fallback is the tempting half-measure and it is the worst outcome available:
  * a pivot's row labels imported as people, hundreds of rows that look like data
- * and are not, with nothing on screen to say so. `noLeadSheetMessage()` names
- * the tabs it looked at and the headings it wanted, which is what an admin
- * holding a freshly exported file needs in order to act.
+ * and are not, with nothing on screen to say so. The message names the tabs it
+ * looked at and the headings it wanted, which is what an admin holding a
+ * freshly exported file needs in order to act. Both importers supply one; the
+ * parameter is required to be a function so neither can pass a bare string that
+ * forgets to say which tabs were tried.
  *
  * A one-tab file is unaffected: its data sheet matches on the first try, which
  * is the only path that ever existed before this.
  *
- * Every tab AHEAD of the leads sheet is parsed in full to be rejected, which is
+ * Every tab AHEAD of the wanted sheet is parsed in full to be rejected, which is
  * one wasted pass over a pivot — a few dozen rows in the real file. Probing
  * only the header row would save it and would mean two ways of reading a sheet,
  * one of them exercised by nothing.
  */
-export function readSheetGrid(bytes: Uint8Array): string[][] {
+export function readSheetGrid(
+  bytes: Uint8Array,
+  isWantedSheet: SheetTest = sheetIsLeadSheet,
+  noSheetMessage: NoSheetMessage = noLeadSheetMessage,
+): string[][] {
   let files: Record<string, Uint8Array>;
   try {
     files = unzipSync(bytes, { filter: (file) => WANTED.test(file.name) });
@@ -389,8 +415,8 @@ export function readSheetGrid(bytes: Uint8Array): string[][] {
   for (const sheet of worksheetsOf(files)) {
     looked.push(sheet.name);
     const grid = gridFrom(strFromU8(files[sheet.path]), shared);
-    if (sheetIsLeadSheet(grid)) return grid;
+    if (isWantedSheet(grid)) return grid;
   }
 
-  throw new XlsxReadError(noLeadSheetMessage(looked));
+  throw new XlsxReadError(noSheetMessage(looked));
 }

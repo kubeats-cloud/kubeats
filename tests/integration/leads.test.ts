@@ -1304,3 +1304,944 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
     expect(rpc.error).not.toBeNull();
   });
 });
+
+
+/* ================================================================== */
+/* 0084 - the annual programme targets and the achievement report      */
+/* ================================================================== */
+
+/**
+ * ⚠ THIS SUITE LIVES IN THIS FILE, AND NOT IN ONE OF ITS OWN, FOR ONE REASON:
+ * `replace_leads()` DELETES EVERY LEAD. It is `delete from public.leads where
+ * true` followed by an insert (0078 §5, 0081 §2c) — the snapshot swap the whole
+ * leads feature is built on — so any two test FILES that both call it destroy
+ * each other's fixture. Vitest runs files in parallel across workers and suites
+ * within one file in order, each with its own `beforeAll`, so same-file is the
+ * serialisation.
+ *
+ * It was written as `tests/integration/lead-targets.test.ts` first and passed
+ * on its own, 35 for 35. In the full run it failed nine tests, because the
+ * suite above had replaced the snapshot underneath it. That is the whole
+ * argument: a suite that reads `public.leads` cannot be in a file of its own
+ * while another file replaces it.
+ *
+ * The alternatives were weighed and rejected: `fileParallelism: false` makes
+ * 121 innocent files serial to fix one conflict, and `sequence.groupOrder` is
+ * project-level config, so per-file ordering would mean restructuring
+ * `vitest.config.ts` for every suite in the repo.
+ *
+ * WHAT IT PROVES, which 0084's own DO-block structurally cannot:
+ *
+ *   1. the save UPSERTS — twice does not duplicate, and saving one rep's sheet
+ *      does not touch another rep's numbers;
+ *   2. achievement is counted from `form_initiated` and `admission_status` and
+ *      is INDEPENDENT of `payment_status`, in the DATABASE;
+ *   3. a rep is REFUSED outright and a team lead sees only their own reps;
+ *   4. the rows are the UNION of targeted programmes and programmes with
+ *      leads, so an unmet commitment and an unmatched programme name are both
+ *      visible rather than dropped;
+ *   5. the programme filter folds case on both sides.
+ *
+ * Its sources and member names carry the same `tag` as the suite above, so one
+ * teardown query pattern clears either.
+ */
+/**
+ * This suite's own two sources, kept apart from the ones above.
+ *
+ * Both suites share one `tag`, so the teardown pattern
+ * `like 'test:leads:%'` clears either — but the NAMES have to differ, because
+ * `lead_sources` is a primary key on the name and the suite above deletes its
+ * two in `afterAll`. Sharing them would have each teardown pulling the other's
+ * catalogue row out from under it.
+ */
+const T_SOURCE_A = `${tag} target source A`;
+const T_SOURCE_B = `${tag} target source B`;
+
+const YEAR = 2031;
+/** A year nothing is written under, so "the year filter bites" is askable. */
+const OTHER_YEAR = 2032;
+
+interface TargetReportRow {
+  rep_id: string;
+  rep_name: string;
+  campus_id: string | null;
+  program: string;
+  form_target: number;
+  admission_target: number;
+  form_achieved: number;
+  admission_achieved: number;
+  leads_total: number;
+}
+
+suite("0084 lead programme targets, the save and the achievement report", () => {
+  const users: string[] = [];
+  let admin: SupabaseClient;
+  let lead: SupabaseClient;
+  let repA: SupabaseClient;
+  let repB: SupabaseClient;
+  let adminId = "";
+  let repAId = "";
+  let repBId = "";
+  let leadId = "";
+  let otherLeadId = "";
+  let campus = "";
+
+  const makeUser = async (
+    role: "admin" | "team_lead" | "rep",
+    campusId: string | null,
+  ) => {
+    const email = `${crypto.randomUUID()}@example.test`;
+    const password = `Test-${crypto.randomUUID()}-aA1!`;
+    const created = await service.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+    });
+    if (created.error || !created.data.user) throw created.error;
+    const id = created.data.user.id;
+    users.push(id);
+    const profile = await service.from("profiles").upsert({
+      id,
+      name: `${tag} tgt ${role}`,
+      role,
+      campus_id: campusId,
+    });
+    if (profile.error) throw profile.error;
+    const client = createClient(url!, anon!, { auth: { persistSession: false } });
+    const signedIn = await client.auth.signInWithPassword({ email, password });
+    if (signedIn.error) throw signedIn.error;
+    return { client, id };
+  };
+
+  const report = async (
+    client: SupabaseClient,
+    args: Record<string, unknown> = {},
+  ) => {
+    const result = await client.rpc("lead_target_achievement", {
+      p_admission_year: YEAR,
+      ...args,
+    });
+    return result;
+  };
+
+  const rowsFor = async (
+    client: SupabaseClient,
+    args: Record<string, unknown> = {},
+  ): Promise<TargetReportRow[]> => {
+    const result = await report(client, args);
+    expect(result.error).toBeNull();
+    return (result.data ?? []) as TargetReportRow[];
+  };
+
+  const find = (rows: TargetReportRow[], repId: string, program: string) =>
+    rows.find(
+      (row) =>
+        row.rep_id === repId &&
+        row.program.toLowerCase() === program.toLowerCase(),
+    );
+
+  beforeAll(async () => {
+    const campuses = await service.from("campuses").select("id").limit(1);
+    if (campuses.error) throw campuses.error;
+    campus = campuses.data?.[0]?.id ?? "";
+    if (!campus) throw new Error("No campus to put the test members on.");
+
+    // An admin has no campus (FO021); a rep and a team lead each have one.
+    const adminUser = await makeUser("admin", null);
+    const leadUser = await makeUser("team_lead", campus);
+    const otherLeadUser = await makeUser("team_lead", campus);
+    const aUser = await makeUser("rep", campus);
+    const bUser = await makeUser("rep", campus);
+    admin = adminUser.client;
+    adminId = adminUser.id;
+    lead = leadUser.client;
+    leadId = leadUser.id;
+    otherLeadId = otherLeadUser.id;
+    repA = aUser.client;
+    repAId = aUser.id;
+    repB = bUser.client;
+    repBId = bUser.id;
+
+    // Rep A reports to our team lead; rep B reports to a DIFFERENT one. That
+    // is what makes guarantee 3 askable: the lead must see A and never B.
+    const reporting = await service
+      .from("profiles")
+      .update({ team_lead_id: leadId })
+      .eq("id", repAId);
+    if (reporting.error) throw reporting.error;
+    const otherReporting = await service
+      .from("profiles")
+      .update({ team_lead_id: otherLeadId })
+      .eq("id", repBId);
+    if (otherReporting.error) throw otherReporting.error;
+
+    /*
+     * The snapshot, through the RPC rather than by direct insert — the point is
+     * to exercise the path the app uses.
+     *
+     * ⚠ THE PAYMENT STATUSES ARE DELIBERATELY ADVERSARIAL. Every lead that
+     * COUNTS towards an achievement has `payment_status: "Payment Pending"`,
+     * and the one lead that counts towards NOTHING is "Payment Approved". So a
+     * report that had been pointed at `payment_status` — the tempting fix the
+     * day both counts read zero, because that is the column with data in it —
+     * produces exactly the wrong numbers here rather than coincidentally right
+     * ones.
+     *
+     * B.Tech for rep A: 3 leads, 2 with form_initiated Yes, 1 Admitted.
+     * BBA for rep A:    1 lead, 0 forms, 0 admissions (the unconverted case).
+     * MBA for rep B:    1 lead, 1 form, 1 admission.
+     * A blank-programme lead, which must be excluded from every programme row.
+     */
+    const replaced = await admin.rpc("replace_leads", {
+      p_rows: [
+        {
+          source_name: T_SOURCE_A,
+          name: `${tag} tgt one`,
+          programs: "B.Tech",
+          form_initiated: "Yes",
+          admission_status: "Admitted",
+          payment_status: "Payment Pending",
+        },
+        {
+          source_name: T_SOURCE_A,
+          name: `${tag} tgt two`,
+          programs: "b.tech",
+          form_initiated: "yes",
+          admission_status: "Enquiry",
+          payment_status: "Payment Pending",
+        },
+        {
+          source_name: T_SOURCE_A,
+          name: `${tag} tgt three`,
+          programs: "B.Tech",
+          form_initiated: "No",
+          admission_status: "Enquiry",
+          payment_status: "Payment Approved",
+        },
+        {
+          source_name: T_SOURCE_A,
+          name: `${tag} tgt four`,
+          programs: "BBA",
+          form_initiated: "No",
+          admission_status: "Enquiry",
+          payment_status: "Payment Pending",
+        },
+        {
+          source_name: T_SOURCE_A,
+          name: `${tag} tgt blank programme`,
+          programs: "",
+          form_initiated: "Yes",
+          admission_status: "Admitted",
+          payment_status: "Payment Pending",
+        },
+        {
+          source_name: T_SOURCE_B,
+          name: `${tag} tgt five`,
+          programs: "MBA",
+          form_initiated: "Yes",
+          admission_status: "Admitted",
+          payment_status: "Payment Pending",
+        },
+      ],
+      p_masked_sources: [],
+    });
+    if (replaced.error) throw replaced.error;
+
+    // Source A to rep A, source B to rep B. Mapped AFTER the upload, which is
+    // the real order of events.
+    const mapped = await admin.from("lead_source_reps").insert([
+      { source_name: T_SOURCE_A, rep_id: repAId },
+      { source_name: T_SOURCE_B, rep_id: repBId },
+    ]);
+    if (mapped.error) throw mapped.error;
+
+    /*
+     * The targets.
+     *
+     * B.Tech 15/5 — matches leads, so an ordinary row.
+     * BBA     8/2 — matches a lead that has not converted.
+     * B.Tech. 4/1 — note the trailing stop: it matches NO lead, which is the
+     *               misspelling case the report has to make visible.
+     * MBA     3/1 — rep B's, so the scoping tests have something to not see.
+     */
+    const saved = await admin.rpc("save_lead_program_targets", {
+      p_rows: [
+        { rep_id: repAId, admission_year: YEAR, program: "B.Tech", form_target: 15, admission_target: 5 },
+        { rep_id: repAId, admission_year: YEAR, program: "BBA", form_target: 8, admission_target: 2 },
+        { rep_id: repAId, admission_year: YEAR, program: "B.Tech.", form_target: 4, admission_target: 1 },
+        { rep_id: repBId, admission_year: YEAR, program: "MBA", form_target: 3, admission_target: 1 },
+      ],
+    });
+    if (saved.error) throw saved.error;
+  });
+
+  afterAll(async () => {
+    if (!configured) return;
+    // Targets first: the FK to profiles is ON DELETE CASCADE, so this is
+    // belt-and-braces, but it keeps the table clean when delete_member()
+    // refuses the fixture's own admin below.
+    await service
+      .from("lead_program_targets")
+      .delete()
+      .in("rep_id", [repAId, repBId]);
+
+    // The snapshot before the catalogue: leads_source_fk is ON DELETE RESTRICT.
+    await service.from("leads").delete().in("source_name", [T_SOURCE_A, T_SOURCE_B]);
+    await service.from("leads").delete().is("source_name", null);
+    await service
+      .from("lead_source_reps")
+      .delete()
+      .in("source_name", [T_SOURCE_A, T_SOURCE_B]);
+    await service.from("lead_sources").delete().in("name", [T_SOURCE_A, T_SOURCE_B]);
+
+    /*
+     * `delete_member()` rather than a direct delete, for the reason
+     * `leads.test.ts`'s teardown records at length: `profiles` cannot be
+     * deleted through PostgREST at all, because `call_report_edits.edited_by`
+     * is ON DELETE SET NULL and 0063's append-only trigger is STATEMENT-level,
+     * so it fires on the cascade even for a member with no edit history — and
+     * the service key does not help, because that is a trigger and not a
+     * policy. `delete_member()` sets the `kubeats.deleting_member` GUC around
+     * exactly that window.
+     *
+     * It refuses the caller themselves, so ONE profile row per run survives.
+     * Known residue rather than silent; clear a local database with
+     * `delete from public.profiles where name like 'test:leads:%';` as a
+     * superuser.
+     */
+    for (const id of users) {
+      if (id === adminId) continue;
+      const removed = await admin.rpc("delete_member", { p_member: id });
+      if (removed.error) {
+        console.warn(
+          `[lead-targets.test] delete_member(${id}) failed: ${removed.error.message}`,
+        );
+      }
+    }
+    for (const id of users) await service.auth.admin.deleteUser(id);
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* save_lead_program_targets()                                       */
+  /* ---------------------------------------------------------------- */
+
+  describe("save_lead_program_targets", () => {
+    it("returns a receipt counting what it actually wrote", async () => {
+      const saved = await admin.rpc("save_lead_program_targets", {
+        p_rows: [
+          { rep_id: repAId, admission_year: YEAR, program: "B.Tech", form_target: 15, admission_target: 5 },
+          { rep_id: repAId, admission_year: YEAR, program: "BBA", form_target: 8, admission_target: 2 },
+        ],
+      });
+      expect(saved.error).toBeNull();
+      expect(saved.data).toEqual({ total: 2, reps: 1, programs: 2 });
+    });
+
+    /*
+     * ⚠ THE ONE GUARANTEE THIS FEATURE WOULD BE UNUSABLE WITHOUT. The admin
+     * uploads one rep's sheet at a time, so a save that replaced the table —
+     * which is what `replace_leads()` does, sitting one screen away — would
+     * wipe every other rep's targets on every upload, silently, and the only
+     * symptom would be a report that went blank for everyone but the last rep
+     * touched.
+     */
+    it("upserts rather than duplicating when the same key is saved twice", async () => {
+      const before = await service
+        .from("lead_program_targets")
+        .select("id, form_target")
+        .eq("rep_id", repAId)
+        .eq("admission_year", YEAR)
+        .eq("program", "B.Tech");
+      expect(before.error).toBeNull();
+      expect(before.data).toHaveLength(1);
+
+      const again = await admin.rpc("save_lead_program_targets", {
+        p_rows: [
+          { rep_id: repAId, admission_year: YEAR, program: "B.Tech", form_target: 99, admission_target: 9 },
+        ],
+      });
+      expect(again.error).toBeNull();
+
+      const after = await service
+        .from("lead_program_targets")
+        .select("id, form_target, admission_target")
+        .eq("rep_id", repAId)
+        .eq("admission_year", YEAR)
+        .eq("program", "B.Tech");
+      expect(after.error).toBeNull();
+      // Still ONE row, with the new numbers on it.
+      expect(after.data).toHaveLength(1);
+      expect(after.data?.[0]?.form_target).toBe(99);
+      expect(after.data?.[0]?.admission_target).toBe(9);
+      // And the SAME row — an upsert, not a delete and an insert, so anything
+      // that ever references a target by id keeps pointing at it.
+      expect(after.data?.[0]?.id).toBe(before.data?.[0]?.id);
+
+      // Put it back, so the report tests below read the fixture's numbers.
+      const restored = await admin.rpc("save_lead_program_targets", {
+        p_rows: [
+          { rep_id: repAId, admission_year: YEAR, program: "B.Tech", form_target: 15, admission_target: 5 },
+        ],
+      });
+      expect(restored.error).toBeNull();
+    });
+
+    it("leaves another rep's targets untouched", async () => {
+      const before = await service
+        .from("lead_program_targets")
+        .select("program, form_target, admission_target")
+        .eq("rep_id", repBId)
+        .eq("admission_year", YEAR);
+      expect(before.error).toBeNull();
+
+      const saved = await admin.rpc("save_lead_program_targets", {
+        p_rows: [
+          { rep_id: repAId, admission_year: YEAR, program: "B.Tech", form_target: 15, admission_target: 5 },
+        ],
+      });
+      expect(saved.error).toBeNull();
+
+      const after = await service
+        .from("lead_program_targets")
+        .select("program, form_target, admission_target")
+        .eq("rep_id", repBId)
+        .eq("admission_year", YEAR);
+      expect(after.error).toBeNull();
+      expect(after.data).toEqual(before.data);
+    });
+
+    it("stamps updated_at on the update branch, which a column default cannot", async () => {
+      const first = await service
+        .from("lead_program_targets")
+        .select("created_at, updated_at")
+        .eq("rep_id", repAId)
+        .eq("admission_year", YEAR)
+        .eq("program", "BBA")
+        .single();
+      expect(first.error).toBeNull();
+
+      const again = await admin.rpc("save_lead_program_targets", {
+        p_rows: [
+          { rep_id: repAId, admission_year: YEAR, program: "BBA", form_target: 8, admission_target: 2 },
+        ],
+      });
+      expect(again.error).toBeNull();
+
+      const second = await service
+        .from("lead_program_targets")
+        .select("created_at, updated_at")
+        .eq("rep_id", repAId)
+        .eq("admission_year", YEAR)
+        .eq("program", "BBA")
+        .single();
+      expect(second.error).toBeNull();
+      // created_at is untouched; updated_at has moved.
+      expect(second.data?.created_at).toBe(first.data?.created_at);
+      expect(
+        new Date(second.data!.updated_at as string).getTime(),
+      ).toBeGreaterThanOrEqual(
+        new Date(first.data!.updated_at as string).getTime(),
+      );
+    });
+
+    /* ADMIN-ONLY, and the body check is what turns a bare policy rejection
+       into a sentence. Both a rep and a team lead are refused. */
+    it("refuses a rep and a team lead", async () => {
+      for (const [who, client] of [
+        ["rep", repA],
+        ["team lead", lead],
+      ] as const) {
+        const attempt = await client.rpc("save_lead_program_targets", {
+          p_rows: [
+            { rep_id: repAId, admission_year: YEAR, program: "Sneaky", form_target: 1, admission_target: 1 },
+          ],
+        });
+        expect(attempt.error, who).not.toBeNull();
+        expect(attempt.error?.message, who).toMatch(/only an admin/i);
+      }
+
+      const none = await service
+        .from("lead_program_targets")
+        .select("program")
+        .eq("program", "Sneaky");
+      expect(none.data).toEqual([]);
+    });
+
+    it("refuses a payload that is not an array", async () => {
+      const attempt = await admin.rpc("save_lead_program_targets", {
+        p_rows: { rep_id: repAId },
+      });
+      expect(attempt.error).not.toBeNull();
+      expect(attempt.error?.message).toMatch(/JSON array/i);
+    });
+
+    it("refuses a blank programme, a bad year and a fractional target", async () => {
+      const base = {
+        rep_id: repAId,
+        admission_year: YEAR,
+        program: "Refused",
+        form_target: 1,
+        admission_target: 1,
+      };
+      const cases: [string, Record<string, unknown>][] = [
+        ["blank programme", { ...base, program: "   " }],
+        ["year too early", { ...base, admission_year: 1999 }],
+        ["year too late", { ...base, admission_year: 2101 }],
+        ["negative target", { ...base, form_target: -1 }],
+        // ⚠ A FRACTION IS REFUSED, NOT ROUNDED. A bare ::integer cast rounds,
+        // so 2.6 would be stored as a target of 3 that nobody typed.
+        ["fractional target", { ...base, admission_target: 2.6 }],
+        ["not a number", { ...base, form_target: "lots" }],
+      ];
+
+      for (const [label, row] of cases) {
+        const attempt = await admin.rpc("save_lead_program_targets", {
+          p_rows: [row],
+        });
+        expect(attempt.error, label).not.toBeNull();
+      }
+
+      const none = await service
+        .from("lead_program_targets")
+        .select("program")
+        .eq("program", "Refused");
+      expect(none.data).toEqual([]);
+    });
+
+    /* The whole batch is one transaction, so a bad row at the end rolls the
+       good ones at the start back. A half-applied targets upload would leave
+       the admin with no way to tell which half landed. */
+    it("applies the whole batch or none of it", async () => {
+      const attempt = await admin.rpc("save_lead_program_targets", {
+        p_rows: [
+          { rep_id: repAId, admission_year: YEAR, program: "Atomic good", form_target: 5, admission_target: 1 },
+          { rep_id: repAId, admission_year: YEAR, program: "Atomic bad", form_target: -1, admission_target: 1 },
+        ],
+      });
+      expect(attempt.error).not.toBeNull();
+
+      const none = await service
+        .from("lead_program_targets")
+        .select("program")
+        .like("program", "Atomic%");
+      expect(none.data).toEqual([]);
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* lead_target_achievement() — the counting                          */
+  /* ---------------------------------------------------------------- */
+
+  describe("lead_target_achievement counting", () => {
+    it("counts a form from form_initiated and an admission from admission_status", async () => {
+      const rows = await rowsFor(admin);
+      const btech = find(rows, repAId, "B.Tech");
+
+      expect(btech).toBeDefined();
+      expect(btech).toMatchObject({
+        form_target: 15,
+        admission_target: 5,
+        // Two of the three B.Tech leads say Yes — and one of them says "yes"
+        // in lower case, which `ilike` is what catches.
+        form_achieved: 2,
+        admission_achieved: 1,
+        leads_total: 3,
+      });
+    });
+
+    /*
+     * ⚠ THE ADVERSARIAL CHECK, AND THE REASON THE FIXTURE'S PAYMENT STATUSES
+     * ARE ARRANGED AS THEY ARE. Every lead that counts here is "Payment
+     * Pending" and the one that counts for nothing is "Payment Approved". So a
+     * report pointed at `payment_status` would return 1 form for B.Tech instead
+     * of 2 — a wrong number rather than a coincidentally right one.
+     */
+    it("is independent of payment_status", async () => {
+      const rows = await rowsFor(admin);
+      const btech = find(rows, repAId, "B.Tech")!;
+
+      const approved = await service
+        .from("leads")
+        .select("id", { count: "exact", head: true })
+        .eq("source_name", T_SOURCE_A)
+        .eq("payment_status", "Payment Approved");
+      expect(approved.error).toBeNull();
+      expect(approved.count).toBe(1);
+
+      // If either count were reading payment_status it would be 1, not 2.
+      expect(btech.form_achieved).toBe(2);
+      expect(btech.form_achieved).not.toBe(approved.count);
+    });
+
+    it("folds case when matching a target's programme to a lead's", async () => {
+      // One B.Tech lead is spelled "b.tech" in the snapshot and still counts.
+      const rows = await rowsFor(admin);
+      expect(find(rows, repAId, "B.Tech")!.leads_total).toBe(3);
+    });
+
+    /*
+     * ⚠ A LEAD WITH A BLANK PROGRAMME BELONGS TO NO PROGRAMME, so it is counted
+     * nowhere — the one piece of information this report drops, deliberately.
+     * The fixture includes such a lead WITH form_initiated Yes and Admitted, so
+     * a function that grouped it under a NULL key would show up here as either
+     * an extra row or an inflated total.
+     */
+    it("excludes a lead whose Programs cell is blank", async () => {
+      const rows = await rowsFor(admin);
+      const mine = rows.filter((row) => row.rep_id === repAId);
+
+      // No row with an empty or null programme name.
+      expect(mine.every((row) => (row.program ?? "").trim() !== "")).toBe(true);
+      // And its form does not land on any of this rep's rows: B.Tech 2 + BBA 0
+      // + B.Tech. 0 is 2, not 3.
+      expect(mine.reduce((sum, row) => sum + row.form_achieved, 0)).toBe(2);
+    });
+
+    it("reports a targeted programme that has not converted as a real zero", async () => {
+      const bba = find(await rowsFor(admin), repAId, "BBA");
+      expect(bba).toMatchObject({
+        form_target: 8,
+        admission_target: 2,
+        form_achieved: 0,
+        admission_achieved: 0,
+        // ⚠ AND leads_total IS 1, WHICH IS WHAT SEPARATES THIS ROW FROM THE
+        // ONE BELOW. Both show zero achievement; only this one has a pipeline.
+        leads_total: 1,
+      });
+    });
+
+    it("reports a target whose programme matches no lead with leads_total 0", async () => {
+      // "B.Tech." with the trailing stop — the misspelling case, which this
+      // schema has no foreign key to prevent and which would otherwise look
+      // exactly like the unconverted row above.
+      const typo = find(await rowsFor(admin), repAId, "B.Tech.");
+      expect(typo).toMatchObject({
+        form_target: 4,
+        admission_target: 1,
+        form_achieved: 0,
+        admission_achieved: 0,
+        leads_total: 0,
+      });
+    });
+
+    it("carries the rep's name and campus on every row", async () => {
+      const rows = await rowsFor(admin);
+      const mine = rows.filter((row) => row.rep_id === repAId);
+      expect(mine.length).toBeGreaterThan(0);
+      for (const row of mine) {
+        expect(row.rep_name).toBe(`${tag} tgt rep`);
+        expect(row.campus_id).toBe(campus);
+      }
+    });
+
+    it("orders by rep name then programme", async () => {
+      const rows = await rowsFor(admin);
+      const mine = rows
+        .filter((row) => row.rep_id === repAId)
+        .map((row) => row.program);
+      expect(mine).toEqual([...mine].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* The union of targeted and lead-bearing programmes                 */
+  /* ---------------------------------------------------------------- */
+
+  describe("the union of programmes", () => {
+    /*
+     * A rep's rows are the programmes that have a TARGET or have LEADS. A join
+     * from either side alone would drop one of the two rows worth looking at:
+     * from the targets side, a programme the rep is working with no commitment
+     * behind it; from the leads side, a commitment nothing has been delivered
+     * against.
+     */
+    it("includes a programme with a target and no leads", async () => {
+      const programs = (await rowsFor(admin))
+        .filter((row) => row.rep_id === repAId)
+        .map((row) => row.program);
+      expect(programs).toContain("B.Tech.");
+    });
+
+    it("includes a programme with leads and no target", async () => {
+      // Give rep A a lead under a programme nobody targeted, by mapping a
+      // source whose leads carry it. Simpler: the fixture has none, so add the
+      // target-free programme by re-reading after a targeted one is removed.
+      const removed = await service
+        .from("lead_program_targets")
+        .delete()
+        .eq("rep_id", repAId)
+        .eq("admission_year", YEAR)
+        .eq("program", "BBA");
+      expect(removed.error).toBeNull();
+
+      const rows = await rowsFor(admin);
+      const bba = find(rows, repAId, "BBA");
+      // Still present — it has a lead — with no target behind it.
+      expect(bba).toMatchObject({
+        form_target: 0,
+        admission_target: 0,
+        leads_total: 1,
+      });
+
+      // Put it back for the tests that follow.
+      const restored = await admin.rpc("save_lead_program_targets", {
+        p_rows: [
+          { rep_id: repAId, admission_year: YEAR, program: "BBA", form_target: 8, admission_target: 2 },
+        ],
+      });
+      expect(restored.error).toBeNull();
+    });
+
+    it("leaves only lead-bearing programmes in a year nothing is targeted for", async () => {
+      // Nothing is targeted for OTHER_YEAR, and the year filter applies to the
+      // TARGETS only — so every row that remains came from the achievement
+      // side alone, which is exactly the "leads but no target" shape.
+      const rows = (await rowsFor(admin, { p_admission_year: OTHER_YEAR }))
+        .filter((row) => row.rep_id === repAId || row.rep_id === repBId);
+
+      // Not vacuous: the fixture's leads are still there, so there ARE rows.
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows.every((row) => row.form_target === 0)).toBe(true);
+      expect(rows.every((row) => row.admission_target === 0)).toBe(true);
+      // And the typo'd target's programme is gone from this year entirely: it
+      // had no leads, so with its target filtered out there is nothing left to
+      // put it on the sheet.
+      expect(rows.map((row) => row.program)).not.toContain("B.Tech.");
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* Scoping                                                          */
+  /* ---------------------------------------------------------------- */
+
+  describe("who may read it, and what they get", () => {
+    /*
+     * ⚠ RAISED, NOT EMPTY. A rep reaching this RPC must get a visible error a
+     * developer can see rather than an empty grid that reads like a quiet year.
+     * It matters more here than on the sibling report because this function is
+     * SECURITY DEFINER: a rep who got past the gate would see every rep's
+     * numbers.
+     */
+    it("refuses a rep outright", async () => {
+      const attempt = await report(repA);
+      expect(attempt.error).not.toBeNull();
+      expect(attempt.error?.message).toMatch(/only an admin or team lead/i);
+    });
+
+    it("gives an admin every rep", async () => {
+      const rows = await rowsFor(admin);
+      const reps = new Set(rows.map((row) => row.rep_id));
+      expect(reps.has(repAId)).toBe(true);
+      expect(reps.has(repBId)).toBe(true);
+    });
+
+    /*
+     * ⚠ THE BOUNDARY, AND THE ONLY ONE THIS FUNCTION HAS. DEFINER bypasses RLS,
+     * so `supervises()` in the reps CTE is what narrows a team lead — on the
+     * target side AND on the achievement side, because every other CTE joins
+     * through it. If that clause were ever deleted this test is what fails.
+     */
+    it("gives a team lead their own rep and never another lead's", async () => {
+      const rows = await rowsFor(lead);
+      const reps = new Set(rows.map((row) => row.rep_id));
+      expect(reps.has(repAId)).toBe(true);
+      expect(reps.has(repBId)).toBe(false);
+    });
+
+    it("does not let a team lead widen the scope by passing another lead's id", async () => {
+      // The filters are display narrowing INSIDE the boundary, never the
+      // boundary itself — the same thing field_activity_report()'s suite pins.
+      const rows = await rowsFor(lead, { p_team_lead: otherLeadId });
+      expect(rows).toEqual([]);
+    });
+
+    it("needs an admission year, and refuses one outside the range", async () => {
+      const missing = await lead.rpc("lead_target_achievement", {
+        p_admission_year: null,
+      });
+      expect(missing.error).not.toBeNull();
+      expect(missing.error?.message).toMatch(/needs an admission year/i);
+
+      const silly = await lead.rpc("lead_target_achievement", {
+        p_admission_year: 1234,
+      });
+      expect(silly.error).not.toBeNull();
+      expect(silly.error?.message).toMatch(/not one we can report on/i);
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* The filters                                                      */
+  /* ---------------------------------------------------------------- */
+
+  describe("the filters", () => {
+    it("narrows to one rep", async () => {
+      const rows = await rowsFor(admin, { p_rep: repBId });
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows.every((row) => row.rep_id === repBId)).toBe(true);
+    });
+
+    it("narrows to one campus, and an admin's own campus-less-ness is not a filter", async () => {
+      const rows = await rowsFor(admin, { p_campus: campus });
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows.every((row) => row.campus_id === campus)).toBe(true);
+    });
+
+    it("narrows to one team lead", async () => {
+      const rows = await rowsFor(admin, { p_team_lead: leadId });
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows.every((row) => row.rep_id === repAId)).toBe(true);
+    });
+
+    /*
+     * ⚠ THE PROGRAMME FILTER FOLDS CASE ON BOTH SIDES, which is what makes it
+     * usable at all: the picker offers the TARGET's spelling, and the leads it
+     * has to match may be spelled any way Meritto's export happens to.
+     */
+    it("narrows to one programme, whatever the case", async () => {
+      for (const spelling of ["B.Tech", "b.tech", "  B.TECH  "]) {
+        const rows = await rowsFor(admin, { p_program: spelling });
+        expect(rows.length, spelling).toBeGreaterThan(0);
+        expect(
+          rows.every((row) => row.program.toLowerCase() === "b.tech"),
+          spelling,
+        ).toBe(true);
+        expect(find(rows, repAId, "B.Tech")?.leads_total, spelling).toBe(3);
+      }
+    });
+
+    it("treats a blank programme filter as no filter", async () => {
+      const unfiltered = await rowsFor(admin);
+      const blank = await rowsFor(admin, { p_program: "   " });
+      expect(blank).toEqual(unfiltered);
+    });
+
+    /* The year filter applies to the TARGETS, not to the leads: there is no
+       intake year on a lead, so achievement is always the current snapshot. */
+    it("filters the targets by year and leaves the leads alone", async () => {
+      const thisYear = find(await rowsFor(admin), repAId, "B.Tech")!;
+      const nextYear = find(
+        await rowsFor(admin, { p_admission_year: OTHER_YEAR }),
+        repAId,
+        "B.Tech",
+      )!;
+
+      expect(thisYear.form_target).toBe(15);
+      expect(nextYear.form_target).toBe(0);
+      // Same achievement both times — it is one snapshot, not a year's worth.
+      expect(nextYear.form_achieved).toBe(thisYear.form_achieved);
+      expect(nextYear.leads_total).toBe(thisYear.leads_total);
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* RLS on the table itself                                          */
+  /* ---------------------------------------------------------------- */
+
+  describe("lead_program_targets RLS", () => {
+    it("lets a rep read their own targets and not another rep's", async () => {
+      const mine = await repA
+        .from("lead_program_targets")
+        .select("rep_id, program");
+      expect(mine.error).toBeNull();
+      expect(mine.data?.length).toBeGreaterThan(0);
+      expect(mine.data?.every((row) => row.rep_id === repAId)).toBe(true);
+
+      const theirs = await repB
+        .from("lead_program_targets")
+        .select("rep_id")
+        .eq("rep_id", repAId);
+      expect(theirs.error).toBeNull();
+      expect(theirs.data).toEqual([]);
+    });
+
+    it("lets a team lead read their own rep's and not another lead's", async () => {
+      const rows = await lead.from("lead_program_targets").select("rep_id");
+      expect(rows.error).toBeNull();
+      const reps = new Set(rows.data?.map((row) => row.rep_id));
+      expect(reps.has(repAId)).toBe(true);
+      expect(reps.has(repBId)).toBe(false);
+    });
+
+    /* Writes are admin-only, all three of them. A rep setting their own target
+       is the thing this policy exists to stop. */
+    it("refuses a rep's direct insert, update and delete", async () => {
+      const inserted = await repA.from("lead_program_targets").insert({
+        rep_id: repAId,
+        admission_year: YEAR,
+        program: "Self-set",
+        form_target: 1,
+        admission_target: 1,
+      });
+      expect(inserted.error).not.toBeNull();
+
+      const updated = await repA
+        .from("lead_program_targets")
+        .update({ form_target: 1 })
+        .eq("rep_id", repAId);
+      expect(updated.error).toBeNull();
+      // PostgREST reports no error for an update that matches no row under the
+      // USING clause — so the proof is that the value did not move.
+      const after = await service
+        .from("lead_program_targets")
+        .select("form_target")
+        .eq("rep_id", repAId)
+        .eq("admission_year", YEAR)
+        .eq("program", "B.Tech")
+        .single();
+      expect(after.data?.form_target).toBe(15);
+
+      await repA.from("lead_program_targets").delete().eq("rep_id", repAId);
+      const still = await service
+        .from("lead_program_targets")
+        .select("program")
+        .eq("rep_id", repAId)
+        .eq("admission_year", YEAR);
+      expect(still.data?.length).toBeGreaterThan(0);
+    });
+
+    it("holds anon out of the table entirely", async () => {
+      const anonClient = createClient(url!, anon!, {
+        auth: { persistSession: false },
+      });
+      const attempt = await anonClient
+        .from("lead_program_targets")
+        .select("program");
+      // Either a policy refusal or an empty set; what must not happen is rows.
+      expect(attempt.data ?? []).toEqual([]);
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* The weekly target module is untouched                             */
+  /* ---------------------------------------------------------------- */
+
+  it("leaves the weekly target module standing and separate", async () => {
+    /*
+     * The one failure 0084 could cause outside its own objects is colliding
+     * with the feature whose name it shares. `public.targets` (0013) is the
+     * WEEKLY visit-metric commitment; nothing in this migration reads or writes
+     * it, and nothing here should have given it a programme or a year.
+     *
+     * ⚠ ASSERTED BY NAMING THE COLUMNS, not by selecting `*`. A first draft of
+     * this test called the new RPC as the service role and asserted
+     * `error ?? data` was defined — which is true whichever happens, so it
+     * could not fail. A test that cannot fail is worse than no test, because it
+     * reads as coverage.
+     */
+    const weekly = await service
+      .from("targets")
+      .select("period, period_start, meetings, sessions_set, locked")
+      .limit(1);
+    expect(weekly.error).toBeNull();
+
+    // And the annual dimension did NOT leak onto it: these two columns belong
+    // to lead_program_targets and must not exist here.
+    for (const column of ["program", "admission_year"]) {
+      const leaked = await service.from("targets").select(column).limit(1);
+      expect(leaked.error, column).not.toBeNull();
+      // 42703 "column does not exist", surfaced by PostgREST as PGRST204/42703.
+      expect(leaked.data, column).toBeNull();
+    }
+  });
+});
