@@ -2,6 +2,13 @@ import "server-only";
 
 import { createClient } from "@/lib/supabase/server";
 import { logError } from "@/lib/errors";
+/*
+ * Imported back from the module the filter model moved to, rather than kept as
+ * a second copy here: `listLeadProgramNames()` below is an ADMIN read of the
+ * whole `leads` table for a datalist of programme names, not a filter, and it
+ * still needs the one answer to "what counts as blank".
+ */
+import { distinctSorted } from "@/lib/validation/lead-filters";
 
 /**
  * The leads module's reads.
@@ -176,113 +183,50 @@ export async function myLeads(): Promise<MyLeadsResult> {
 /* Filtering, shared by the list and the printout                      */
 /* ------------------------------------------------------------------ */
 
-/** The three filters the rep's screens understand, as URL parameters. */
-export interface LeadFilters {
-  q: string;
-  source: string;
-  program: string;
-}
-
 /**
- * ⚠ ONE DEFINITION, BECAUSE TWO SCREENS APPLY IT AND THEY MUST AGREE.
+ * ⚠ THE FILTER MODEL MOVED TO `validation/lead-filters.ts` AND IS RE-EXPORTED
+ * HERE, SO THERE IS STILL EXACTLY ONE DEFINITION AND EVERY EXISTING IMPORT OF
+ * `filterLeads`, `leadFilterParams`, `LeadFilters` OR THE OPTION HELPERS FROM
+ * `@/lib/leads` KEEPS WORKING.
  *
- * `/leads` filters and pages; `/leads/print` filters and does not. If each held
- * its own copy, the printout would be "near enough" the rows the rep was
- * looking at — and the day somebody made the list's search case-insensitive, or
- * taught it to match a city, the two would quietly diverge and the download
- * would be a different selection from the screen it was launched from. "Filter,
- * then download" is only a promise if the filter is literally the same code.
+ * It had to move because this file carries `import "server-only"` and the
+ * filter panel is a client component: twelve multi-selects need the field
+ * table — the key, the heading and the `MyLead` property for each — and a panel
+ * holding its own copy of that is the drift the table exists to prevent. The
+ * same move `pipeline-report.ts` made when the grid report's table became a
+ * client component, for the same reason.
  *
- * SEARCH IS ON THE NAME ALONE, deliberately narrow. The box says "Search by
- * name"; widening it to the city or the source would make the source picker
- * beside it redundant and make a two-letter query match half the list.
- *
- * ⚠ THE THREE COMPOSE, AND "EMPTY MEANS ALL" IS THE WHOLE SENTINEL. Each
- * filter is an independent `return false`, so source + program + search narrow
- * together rather than one winning; and an absent parameter is the empty
- * string, which no row's source or program can be (`cell` in
- * `validation/lead.ts` maps every spelling of blank to null, and `my_leads()`
- * drops a null source), so "" can only ever mean "do not filter on this". The
- * `__all__` the pickers use is a Radix requirement — a Select cannot hold an
- * empty string — and `leads-filters.tsx` turns it back into an ABSENT parameter
- * before it reaches a URL, so the sentinel never arrives here. Program is
- * modelled on source to the character for that reason.
- *
- * A LEAD WITH NO PROGRAM IS EXCLUDED BY A SPECIFIC PROGRAM and included under
- * "all", which falls out of the equality rather than needing a rule: a blank
- * never equals a named program, and `leadProgramOptions()` cannot offer a blank
- * to equal. The client's current exports have the Programs column empty
- * throughout, so that is the state this screen is in today — every row under
- * "All programs", none under any other choice.
+ * What is NOT re-exported is anything that reads a database. `myLeads()` above
+ * is still the only rep-facing read, and the filters are still applied to the
+ * array it returned — which is what makes the mask hold through them. See the
+ * new module's header for why that means a masked mobile can never become an
+ * option or match a search, and why neither side needs an `if (lead.masked)`.
  */
-export function filterLeads(
-  leads: readonly MyLead[],
-  filters: LeadFilters,
-): MyLead[] {
-  const needle = filters.q.trim().toLowerCase();
-  const source = filters.source;
-  const program = filters.program;
+export type {
+  LeadFilterFieldDef,
+  LeadFilterField,
+  LeadFilterKey,
+  LeadFilterOptions,
+  LeadFilterRow,
+  LeadFilters,
+  LeadSearchField,
+} from "@/lib/validation/lead-filters";
 
-  return leads.filter((lead) => {
-    if (source && lead.sourceName !== source) return false;
-    if (program && lead.programs !== program) return false;
-    if (needle && !(lead.name ?? "").toLowerCase().includes(needle)) return false;
-    return true;
-  });
-}
-
-/**
- * The distinct, non-blank, sorted values of one column of the rep's own rows.
- *
- * ⚠ THE PICKERS ARE BUILT FROM THE ROWS, NEVER FROM A CATALOGUE, and that is
- * what keeps them incapable of offering a filter that finds nothing. Reading
- * `lead_sources` for the source list would offer every source the company has,
- * including ones mapped to somebody else — and a rep choosing one would get an
- * empty list and an obvious question. The same argument makes the program list
- * the programs PRESENT, not a programme catalogue the app does not have.
- *
- * BLANK CONTRIBUTES NO OPTION. "" and null are how the sheet says "we were not
- * told", not a group a rep would ever choose to look at, and offering one would
- * also break the "empty means all" sentinel above.
- */
-const distinctSorted = (values: readonly (string | null)[]): string[] =>
-  [...new Set(values.filter((value): value is string => (value ?? "").trim() !== ""))].sort(
-    (a, b) => a.localeCompare(b),
-  );
-
-/** The sources this rep has rows for, for the Source picker. */
-export function leadSourceOptions(leads: readonly MyLead[]): string[] {
-  return distinctSorted(leads.map((lead) => lead.sourceName));
-}
-
-/** The programs this rep has rows for, for the Program picker. */
-export function leadProgramOptions(leads: readonly MyLead[]): string[] {
-  return distinctSorted(leads.map((lead) => lead.programs));
-}
-
-/**
- * The filters as URL parameters, with the empty ones left out.
- *
- * Shared so a pager link, the "Download PDF" link and the printout's "back to
- * the list" link all carry the same thing — and so none of them ever writes
- * `?q=&source=&program=`, which is the same view with a uglier URL and a
- * different cache key. `page` is deliberately NOT in here: a filter change
- * resets to page one, and the printout has no pages at all.
- *
- * ⚠ THIS IS THE ONLY REASON THE PDF HONOURS A FILTER. The printout's query
- * string is built from this function, so a filter added to `LeadFilters` and
- * omitted here would narrow the screen and silently widen the download — which
- * is the failure "filter, then download" exists to rule out. Program is here
- * for that reason, not for tidiness.
- */
-export function leadFilterParams(filters: LeadFilters): Record<string, string> {
-  const params: Record<string, string> = {};
-  const q = filters.q.trim();
-  if (q) params.q = q;
-  if (filters.source) params.source = filters.source;
-  if (filters.program) params.program = filters.program;
-  return params;
-}
+export {
+  LEAD_FILTER_FIELDS,
+  LEAD_SEARCH_FIELDS,
+  describeLeadFilters,
+  emptyLeadFilters,
+  filterLeads,
+  leadFieldOptions,
+  leadFilterOptions,
+  leadFilterParams,
+  leadFiltersActive,
+  leadFiltersActiveCount,
+  leadProgramOptions,
+  leadSourceOptions,
+  readLeadFilters,
+} from "@/lib/validation/lead-filters";
 
 /* ------------------------------------------------------------------ */
 /* The admin's view of the snapshot and the mapping                    */

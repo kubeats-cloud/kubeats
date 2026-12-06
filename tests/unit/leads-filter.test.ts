@@ -1,9 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
+  LEAD_FILTER_FIELDS,
+  LEAD_SEARCH_FIELDS,
+  describeLeadFilters,
+  emptyLeadFilters,
   filterLeads,
+  leadFieldOptions,
+  leadFilterOptions,
   leadFilterParams,
+  leadFiltersActive,
+  leadFiltersActiveCount,
   leadProgramOptions,
   leadSourceOptions,
+  readLeadFilters,
+  type LeadFilterKey,
   type LeadFilters,
   type MyLead,
 } from "@/lib/leads";
@@ -19,11 +29,24 @@ import {
  * case below is the one that would break it quietly: two filters where only one
  * is applied gives a longer PDF than the screen, with nothing to say so.
  *
+ * ⚠ AND SINCE PASS 1 OF THE ADVANCED FILTERS, THE STRUCTURAL GUARD MATTERS MORE
+ * THAN ANY SINGLE CASE. There are twelve categorical filters now, every one
+ * multi-select, and the old failure — a filter added to `LeadFilters` and
+ * forgotten in `leadFilterParams()`, which narrows the screen and silently
+ * widens the download — stopped being a rule anybody could be expected to
+ * remember. `LEAD_FILTER_FIELDS` is the one list and everything derives from
+ * it; the `derivation` block at the foot of this file is what proves that is
+ * still true, and it is the test to read first if a thirteenth filter is ever
+ * added.
+ *
  * WHAT IS NOT TESTED HERE, deliberately: that a rep sees only their own rows,
  * and that a masked row arrives with its mobile and email already null. Both
  * live in `my_leads()` (migration 0078) in SQL, are proven with real sessions
  * in tests/integration/leads.test.ts, and could only be re-stated by a fixture
- * here — `leads.ts` has no masking code in it and must never grow any.
+ * here — `leads.ts` has no masking code in it and must never grow any. What IS
+ * tested here is the half that is this layer's: that a row whose contact fields
+ * ALREADY arrived null cannot have them turned into a filter option or matched
+ * by the search. See the `masking` block.
  */
 
 const lead = (over: Partial<MyLead> & Pick<MyLead, "id">): MyLead => ({
@@ -39,13 +62,20 @@ const lead = (over: Partial<MyLead> & Pick<MyLead, "id">): MyLead => ({
   /*
    * 0081's eight Format columns, populated rather than null.
    *
-   * ⚠ POPULATED ON PURPOSE, THOUGH NO FILTER READS THEM. 0081 added eight
-   * columns and NO filter — the three in `LeadFilters` are unchanged — so the
-   * assertion worth owning here is that the eight ride along untouched: they
-   * must not narrow a set, must not be searched by the `q` box, and must not
-   * be dropped by `filterLeads()`. A fixture of nulls could not tell "carried
-   * through" from "silently blanked", which is exactly what `carriesEveryRow()`
-   * below checks.
+   * ⚠ POPULATED BECAUSE SEVEN OF THEM NOW HAVE FILTERS. When 0081 landed it
+   * added eight columns and NO filter, and this fixture existed to prove the
+   * eight rode along untouched — not searched, not narrowing, not dropped.
+   * Pass 1 of the advanced filters gives every categorical one its own
+   * multi-select, so the fixture's job has changed rather than ended: it is
+   * what lets the per-field cases below pick a real value, and
+   * `carries every column through untouched` still guards the one thing that
+   * did not change — that `filterLeads()` returns the ORIGINAL rows rather
+   * than rebuilding them, which would render eighteen columns of em dashes for
+   * data that was there.
+   *
+   * `registrationDate` is the one Format column with no filter: it is a date in
+   * somebody else's locale's spelling, so its distinct values are nearly one
+   * per row and a dropdown of four hundred dates answers no question.
    */
   registrationDate: "28/11/2026",
   verificationStatus: "Verified",
@@ -60,14 +90,40 @@ const lead = (over: Partial<MyLead> & Pick<MyLead, "id">): MyLead => ({
   ...over,
 });
 
+/** The zero state, plus whatever this case is about. */
 const filters = (over: Partial<LeadFilters> = {}): LeadFilters => ({
-  q: "",
-  source: "",
-  program: "",
+  ...emptyLeadFilters(),
   ...over,
 });
 
 const ids = (leads: readonly MyLead[]) => leads.map((row) => row.id);
+
+/* ------------------------------------------------------------------ */
+/* The zero state                                                      */
+/* ------------------------------------------------------------------ */
+
+describe("emptyLeadFilters", () => {
+  it("gives every filter an empty array and no search", () => {
+    const empty = emptyLeadFilters();
+    expect(empty.q).toBe("");
+    for (const def of LEAD_FILTER_FIELDS) {
+      expect(empty[def.key]).toEqual([]);
+    }
+  });
+
+  /* "Nothing selected" has to mean "everything", not "nothing". An empty array
+     read as "match none of these values" would turn a clean /leads into an
+     empty table, which is the one way the sentinel could invert. */
+  it("filters nothing out", () => {
+    const set = [lead({ id: "a" }), lead({ id: "b", city: null })];
+    expect(ids(filterLeads(set, emptyLeadFilters()))).toEqual(["a", "b"]);
+  });
+
+  it("is not active and counts nothing", () => {
+    expect(leadFiltersActive(emptyLeadFilters())).toBe(false);
+    expect(leadFiltersActiveCount(emptyLeadFilters())).toBe(0);
+  });
+});
 
 /* ------------------------------------------------------------------ */
 /* The picker options                                                  */
@@ -80,19 +136,10 @@ describe("leadProgramOptions", () => {
         lead({ id: "1", programs: "MBA" }),
         lead({ id: "2", programs: "B.Tech" }),
         lead({ id: "3", programs: "MBA" }),
-        lead({ id: "4", programs: "B.Sc" }),
       ]),
-    ).toEqual(["B.Sc", "B.Tech", "MBA"]);
+    ).toEqual(["B.Tech", "MBA"]);
   });
 
-  /*
-   * ⚠ THE CASE THE CLIENT'S OWN FILES ARE IN. Every export so far has the
-   * Programs column empty from top to bottom, so this is the normal state of
-   * the picker rather than an edge case — and it must come back as NO options,
-   * not as one blank option. A blank entry in the dropdown would be a filter
-   * that reads as broken, and would also collide with the "" sentinel
-   * `filterLeads()` uses to mean "all".
-   */
   it("contributes no option for a blank program", () => {
     expect(
       leadProgramOptions([
@@ -106,9 +153,8 @@ describe("leadProgramOptions", () => {
   it("still offers the named programs when some rows have none", () => {
     expect(
       leadProgramOptions([
-        lead({ id: "1", programs: null }),
-        lead({ id: "2", programs: "MBA" }),
-        lead({ id: "3", programs: "" }),
+        lead({ id: "1", programs: "MBA" }),
+        lead({ id: "2", programs: null }),
       ]),
     ).toEqual(["MBA"]);
   });
@@ -118,8 +164,6 @@ describe("leadProgramOptions", () => {
   });
 });
 
-/* The source picker's derivation moved into `leads.ts` beside the program one
-   in Pass 3; it has to keep behaving exactly as the inline version did. */
 describe("leadSourceOptions", () => {
   it("offers each source this rep has once, sorted", () => {
     expect(
@@ -132,86 +176,272 @@ describe("leadSourceOptions", () => {
   });
 });
 
+/**
+ * ⚠ AN EMPTY OPTION LIST IS HOW A FIELD EARNS NO CONTROL, which is the dynamic
+ * half of this pass and the behaviour the panel is built on. Every export the
+ * client has sent so far carries none of the eight Format headings, so those
+ * fields come back `[]` and `leads-filters.tsx` renders no dropdown for them —
+ * rather than the twelve dead controls a static panel would show.
+ */
+describe("leadFilterOptions", () => {
+  const set = [
+    lead({ id: "a", city: "Surat", examGiven: "Yes", counsellorName: null }),
+    lead({ id: "b", city: "Rajkot", examGiven: "No", counsellorName: null }),
+    lead({ id: "c", city: "Surat", examGiven: "Yes", counsellorName: "" }),
+  ];
+
+  it("answers for every field in the table and for no others", () => {
+    const options = leadFilterOptions(set);
+    expect(Object.keys(options).sort()).toEqual(
+      LEAD_FILTER_FIELDS.map((def) => def.key).sort(),
+    );
+  });
+
+  it("reads each field's own column", () => {
+    const options = leadFilterOptions(set);
+    expect(options.city).toEqual(["Rajkot", "Surat"]);
+    expect(options.examGiven).toEqual(["No", "Yes"]);
+    expect(options.source).toEqual(["Google Ads"]);
+  });
+
+  /* The field has no data in this rep's rows, so there is nothing a reader
+     could pick and the panel renders no control. */
+  it("gives an empty list for a column that is blank throughout", () => {
+    expect(leadFilterOptions(set).counsellorName).toEqual([]);
+    expect(leadFilterOptions(set).admission).toEqual([]);
+  });
+
+  it("agrees with leadFieldOptions, field by field", () => {
+    const options = leadFilterOptions(set);
+    for (const def of LEAD_FILTER_FIELDS) {
+      expect(leadFieldOptions(set, def.key)).toEqual(options[def.key]);
+    }
+  });
+});
+
 /* ------------------------------------------------------------------ */
-/* filterLeads                                                         */
+/* filterLeads: one field                                              */
 /* ------------------------------------------------------------------ */
 
-describe("filterLeads, by program", () => {
+describe("filterLeads, one field", () => {
   const set = [
     lead({ id: "mba", programs: "MBA" }),
     lead({ id: "btech", programs: "B.Tech" }),
+    lead({ id: "bpharm", programs: "B.Pharm" }),
     lead({ id: "blank-null", programs: null }),
     lead({ id: "blank-empty", programs: "" }),
   ];
 
   it("keeps only the chosen program", () => {
-    expect(ids(filterLeads(set, filters({ program: "MBA" })))).toEqual(["mba"]);
+    expect(ids(filterLeads(set, filters({ program: ["MBA"] })))).toEqual(["mba"]);
   });
 
-  /* A specific program is a claim about the row's program, so a row that has
+  /*
+   * ⚠ OR WITHIN A FIELD, WHICH IS THE WHOLE POINT OF THE MULTI-SELECT. Two
+   * programmes ticked means "on either of these", so the set gets WIDER as
+   * values are added. Getting this wrong as an AND gives an empty list for
+   * every selection of two or more — which looks like a broken filter rather
+   * than like the wrong operator.
+   */
+  it("ORs the values within a field", () => {
+    expect(ids(filterLeads(set, filters({ program: ["MBA", "B.Tech"] })))).toEqual([
+      "mba",
+      "btech",
+    ]);
+    expect(
+      ids(filterLeads(set, filters({ program: ["MBA", "B.Tech", "B.Pharm"] }))),
+    ).toEqual(["mba", "btech", "bpharm"]);
+  });
+
+  /* The order values were ticked in must not change the result — the URL
+     carries them in the option list's order, not the click order. */
+  it("does not care what order the values are in", () => {
+    expect(ids(filterLeads(set, filters({ program: ["B.Tech", "MBA"] })))).toEqual([
+      "mba",
+      "btech",
+    ]);
+  });
+
+  /* A specific selection is a claim about the row's value, so a row that has
      none does not satisfy it. Both spellings of blank behave the same. */
-  it("excludes a blank-program lead from a specific program", () => {
-    const kept = ids(filterLeads(set, filters({ program: "B.Tech" })));
+  it("excludes a blank-program lead from a specific selection", () => {
+    const kept = ids(filterLeads(set, filters({ program: ["B.Tech"] })));
     expect(kept).toEqual(["btech"]);
     expect(kept).not.toContain("blank-null");
     expect(kept).not.toContain("blank-empty");
   });
 
-  /* "All programs" is the ABSENT parameter — the empty string — because the
-     `__all__` the Radix Select needs never reaches a URL. Everything comes
-     back, blanks included. */
-  it("includes a blank-program lead under all programs", () => {
-    expect(ids(filterLeads(set, filters()))).toEqual([
+  /* "All programs" is now the EMPTY ARRAY rather than an empty string, and the
+     `__all__` sentinel the Radix Selects needed is gone with them. Everything
+     comes back, blanks included. */
+  it("includes a blank-program lead when nothing is selected", () => {
+    expect(ids(filterLeads(set, filters({ program: [] })))).toEqual([
       "mba",
       "btech",
+      "bpharm",
       "blank-null",
       "blank-empty",
     ]);
   });
 
   it("finds nothing for a program no row carries", () => {
-    expect(filterLeads(set, filters({ program: "B.Pharm" }))).toEqual([]);
+    expect(filterLeads(set, filters({ program: ["BBA"] }))).toEqual([]);
+  });
+
+  /* A hand-edited `?program=` in a URL. `readLeadFilters()` drops it, but
+     `filterLeads()` must not match every blank row if one gets through. */
+  it("matches nothing for a blank value, rather than every blank row", () => {
+    expect(filterLeads(set, filters({ program: [""] }))).toEqual([]);
   });
 });
 
+/**
+ * Every one of the twelve, driven off the table rather than written out.
+ *
+ * ⚠ THIS IS THE CASE THAT WOULD CATCH A FIELD WIRED TO THE WRONG COLUMN. The
+ * table maps `key` → `field`, and four of the twelve deliberately differ
+ * (`payment` → `paymentStatus`, `admission` → `admissionStatus`,
+ * `verification` → `verificationStatus`, `source` → `sourceName`). A typo
+ * there compiles and produces a filter that narrows by somebody else's column
+ * — Admission filtering by payment status, say — which no single-field case
+ * would notice.
+ */
+describe("filterLeads, every field in the table", () => {
+  /*
+   * The value under test is written onto the row rather than read off the
+   * fixture's default, deliberately: `admissionStatus` is null in the fixture
+   * (and `leadFilterOptions` has a case that depends on it being so), and a
+   * loop that skipped a field whose default happened to be blank would quietly
+   * stop testing it. A value no other column carries is what makes "read the
+   * wrong column" fail rather than pass by coincidence.
+   */
+  const CHOSEN = "Chosen value";
+
+  it("narrows by each field's own column", () => {
+    for (const def of LEAD_FILTER_FIELDS) {
+      const match = lead({ id: "match", [def.field]: CHOSEN });
+      const other = lead({ id: "other", [def.field]: "Something else" });
+      const kept = ids(
+        filterLeads([match, other], filters({ [def.key]: [CHOSEN] })),
+      );
+      expect(kept, `filtering by ${def.key} read the wrong column`).toEqual([
+        "match",
+      ]);
+    }
+  });
+
+  it("excludes a row whose value for that field is blank", () => {
+    for (const def of LEAD_FILTER_FIELDS) {
+      const match = lead({ id: "match", [def.field]: CHOSEN });
+      const blank = lead({ id: "blank", [def.field]: null });
+      expect(
+        ids(filterLeads([match, blank], filters({ [def.key]: [CHOSEN] }))),
+        `filtering by ${def.key} kept a blank row`,
+      ).toEqual(["match"]);
+    }
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* filterLeads: composing                                              */
+/* ------------------------------------------------------------------ */
+
 describe("filterLeads, composing", () => {
   const set = [
-    lead({ id: "a", sourceName: "Google Ads", programs: "MBA", name: "Asha Rao" }),
-    lead({ id: "b", sourceName: "Google Ads", programs: "B.Tech", name: "Asha Verma" }),
-    lead({ id: "c", sourceName: "Website", programs: "MBA", name: "Asha Iyer" }),
-    lead({ id: "d", sourceName: "Google Ads", programs: "MBA", name: "Binod Kumar" }),
+    lead({
+      id: "a",
+      sourceName: "Google Ads",
+      programs: "MBA",
+      name: "Asha Rao",
+      city: "Surat",
+    }),
+    lead({
+      id: "b",
+      sourceName: "Google Ads",
+      programs: "B.Tech",
+      name: "Asha Verma",
+      city: "Rajkot",
+    }),
+    lead({
+      id: "c",
+      sourceName: "Website",
+      programs: "MBA",
+      name: "Asha Iyer",
+      city: "Surat",
+    }),
+    lead({
+      id: "d",
+      sourceName: "Google Ads",
+      programs: "MBA",
+      name: "Binod Kumar",
+      city: "Vadodara",
+    }),
   ];
 
   /*
-   * ⚠ ALL THREE AT ONCE, WHICH IS THE REGRESSION WORTH OWNING. Each filter is
+   * ⚠ ALL OF THEM AT ONCE, WHICH IS THE REGRESSION WORTH OWNING. Each field is
    * its own `return false`, so adding one must narrow the set rather than
    * replace the others — and the failure mode of getting that wrong is a PDF
    * with more rows in it than the screen it was launched from.
    */
-  it("applies source and program and search together", () => {
+  it("applies source and program and city and search together", () => {
     expect(
       ids(
-        filterLeads(set, filters({ source: "Google Ads", program: "MBA", q: "asha" })),
+        filterLeads(
+          set,
+          filters({
+            source: ["Google Ads"],
+            program: ["MBA"],
+            city: ["Surat"],
+            q: "asha",
+          }),
+        ),
       ),
     ).toEqual(["a"]);
   });
 
-  it("leaves source alone when only the program is set", () => {
-    expect(ids(filterLeads(set, filters({ program: "MBA" })))).toEqual(["a", "c", "d"]);
+  /*
+   * ⚠ AND IT IS AND ACROSS FIELDS, NEVER OR. ORing across fields would make
+   * every extra tick WIDEN the list, so a rep narrowing by city and then by
+   * programme would watch the count go up — the single most confusing thing a
+   * filter panel can do. Asserted against a row that satisfies each field
+   * SEPARATELY but not both at once.
+   */
+  it("ANDs across fields, so a row matching only one is excluded", () => {
+    // "b" is a Google Ads row and a Rajkot row, but not an MBA row.
+    expect(
+      ids(filterLeads(set, filters({ program: ["MBA"], city: ["Rajkot"] }))),
+    ).toEqual([]);
+    expect(ids(filterLeads(set, filters({ program: ["MBA"] })))).toContain("a");
+    expect(ids(filterLeads(set, filters({ city: ["Rajkot"] })))).toEqual(["b"]);
   });
 
-  it("leaves the program alone when only the source is set", () => {
-    expect(ids(filterLeads(set, filters({ source: "Google Ads" })))).toEqual([
+  /* Multi-select on two fields at once: OR inside each, AND between them. */
+  it("ORs inside each field while ANDing between them", () => {
+    expect(
+      ids(
+        filterLeads(
+          set,
+          filters({ program: ["MBA", "B.Tech"], city: ["Surat", "Rajkot"] }),
+        ),
+      ),
+    ).toEqual(["a", "b", "c"]);
+  });
+
+  it("leaves source alone when only the program is set", () => {
+    expect(ids(filterLeads(set, filters({ program: ["MBA"] })))).toEqual([
       "a",
-      "b",
+      "c",
       "d",
     ]);
   });
 
-  /* Search stays what it was: the name alone, case-insensitive, trimmed. */
-  it("keeps the search on the name alone", () => {
-    expect(ids(filterLeads(set, filters({ q: "  KUMAR " })))).toEqual(["d"]);
-    expect(filterLeads(set, filters({ q: "Surat" }))).toEqual([]);
+  it("leaves the program alone when only the source is set", () => {
+    expect(ids(filterLeads(set, filters({ source: ["Google Ads"] })))).toEqual([
+      "a",
+      "b",
+      "d",
+    ]);
   });
 
   it("returns everything when nothing is filtered", () => {
@@ -220,59 +450,178 @@ describe("filterLeads, composing", () => {
 });
 
 /* ------------------------------------------------------------------ */
-/* 0081's eight Format columns, against the filters                    */
+/* The search box                                                      */
 /* ------------------------------------------------------------------ */
 
 /**
- * ⚠ 0081 ADDED EIGHT COLUMNS AND NOT ONE FILTER, AND THAT ASYMMETRY IS WHAT
- * THESE TEST.
+ * ⚠ TWO FIELDS, NOT ONE AND NOT TWELVE, AND THE WIDENING IS DELIBERATE.
  *
- * The temptation on adding eight columns is to let one of them be searchable,
- * and the brief rules it out: `LeadFilters` is still exactly `q`, `source` and
- * `program`. Three things could break that quietly, and none of them would fail
- * any test above:
+ * The box used to say "Search by name" and match the name alone, with a note on
+ * why widening it would make the two pickers beside it redundant. That argument
+ * held with two pickers and is now the other way round: every categorical
+ * column has its own multi-select, so the only things a rep CANNOT pick from a
+ * list are the values that are unique per lead. There are exactly two of those
+ * on the row they may see, and an application id is the number a counsellor
+ * reads down the phone.
  *
- *   - the search box starting to match a Format column, so a query for "Yes"
- *     returns every lead whose exam was given and the "Search by name" label
- *     becomes a lie;
- *   - `filterLeads()` rebuilding its rows instead of returning the originals,
- *     which would drop the eight on the floor — the screens would then render
- *     eight em dashes for data that was there, and the PDF would agree with the
- *     screen about being wrong;
- *   - `leadFilterParams()` growing a parameter for one of them, which is the
- *     failure the Program tests above describe: a narrowing the printout does
- *     not know about.
+ * It stops at two. A query for "Yes" must not return every lead whose exam was
+ * given — that is the Verification dropdown's job, and `does not match a
+ * categorical column` below is what holds the line.
  */
-describe("filterLeads and the Format columns", () => {
+describe("filterLeads, the search box", () => {
+  const set = [
+    lead({ id: "a", name: "Asha Rao", applicationId: "APP-1001" }),
+    lead({ id: "b", name: "Binod Kumar", applicationId: "APP-2002" }),
+    lead({ id: "c", name: null, applicationId: "APP-3003" }),
+  ];
+
+  it("matches the name, case-insensitively and trimmed", () => {
+    expect(ids(filterLeads(set, filters({ q: "  KUMAR " })))).toEqual(["b"]);
+    expect(ids(filterLeads(set, filters({ q: "asha" })))).toEqual(["a"]);
+  });
+
+  it("matches the application id too", () => {
+    expect(ids(filterLeads(set, filters({ q: "APP-2002" })))).toEqual(["b"]);
+    // Case-insensitive on the id as well, and a partial is enough: a rep
+    // reading the last four digits off a form should find the row.
+    expect(ids(filterLeads(set, filters({ q: "app-3003" })))).toEqual(["c"]);
+    expect(ids(filterLeads(set, filters({ q: "1001" })))).toEqual(["a"]);
+  });
+
+  /* A row with no name is still findable by its id — the `?? ""` in
+     `filterLeads()` has to tolerate a null on either of the two. */
+  it("finds a row with no name by its id", () => {
+    expect(ids(filterLeads(set, filters({ q: "3003" })))).toEqual(["c"]);
+  });
+
+  it("matches either field, so a prefix every id shares returns them all", () => {
+    expect(ids(filterLeads(set, filters({ q: "APP-" })))).toEqual(["a", "b", "c"]);
+  });
+
+  /* ⚠ The line that keeps the dropdowns meaningful. Each of these is a real
+     value in the fixture, reachable by its own filter, and none of them may be
+     reachable by typing. */
+  it("does not match a categorical column", () => {
+    expect(filterLeads(set, filters({ q: "Verified" }))).toEqual([]);
+    expect(filterLeads(set, filters({ q: "Priya" }))).toEqual([]);
+    expect(filterLeads(set, filters({ q: "Google" }))).toEqual([]);
+    expect(filterLeads(set, filters({ q: "Surat" }))).toEqual([]);
+    expect(filterLeads(set, filters({ q: "Approved" }))).toEqual([]);
+    // And the name search still works, so the five above are not passing
+    // because the filter stopped matching anything at all.
+    expect(ids(filterLeads(set, filters({ q: "asha" })))).toEqual(["a"]);
+  });
+
+  it("matches everything for a search of nothing but spaces", () => {
+    expect(ids(filterLeads(set, filters({ q: "   " })))).toEqual(["a", "b", "c"]);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Masking, on this side of the wall                                   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * ⚠ THE MASK ITSELF IS `my_leads()`'s AND IS PROVEN IN SQL. What is this
+ * layer's, and what these cases own, is that a row whose contact fields ALREADY
+ * arrived null cannot have them turned into a filter option or matched by the
+ * search. Twelve new filters and a widened search box are exactly the change
+ * that could have leaked one, so the invariant is asserted rather than assumed.
+ *
+ * Both halves fall out of the DATA rather than from a rule — which is why there
+ * is no `if (lead.masked)` anywhere in `lead-filters.ts` and must never be
+ * (`leads.ts:20-26`). These tests would fail if somebody added a mobile or
+ * email filter, or put either field in `LEAD_SEARCH_FIELDS`.
+ */
+describe("filterLeads and masking", () => {
+  /** What `my_leads()` returns for a masked row: the two fields already null. */
+  const maskedRow = lead({
+    id: "masked",
+    name: "Masked Asha",
+    masked: true,
+    mobile: null,
+    email: null,
+  });
+  const plainRow = lead({
+    id: "plain",
+    name: "Visible Binod",
+    mobile: "9876500002",
+    email: "binod@example.test",
+  });
+
+  it("offers no filter over mobile or email at all", () => {
+    const fields = LEAD_FILTER_FIELDS.map((def) => def.field);
+    expect(fields).not.toContain("mobile");
+    expect(fields).not.toContain("email");
+  });
+
+  it("does not let the search read the masked pair", () => {
+    expect(LEAD_SEARCH_FIELDS).not.toContain("mobile");
+    expect(LEAD_SEARCH_FIELDS).not.toContain("email");
+  });
+
+  /* Belt and braces: even if the search did read them, a masked row's value is
+     null, so there is nothing to match. */
+  it("cannot find a masked row by a number it no longer carries", () => {
+    expect(filterLeads([maskedRow, plainRow], filters({ q: "9876543210" }))).toEqual(
+      [],
+    );
+    expect(
+      filterLeads([maskedRow, plainRow], filters({ q: "asha@example.com" })),
+    ).toEqual([]);
+  });
+
+  /* A masked row is an ordinary row to every other filter — masking hides how
+     to CONTACT a lead, not what stage their application is at. */
+  it("leaves a masked row filterable and findable by everything else", () => {
+    expect(ids(filterLeads([maskedRow, plainRow], filters({ q: "masked" })))).toEqual(
+      ["masked"],
+    );
+    expect(
+      ids(filterLeads([maskedRow, plainRow], filters({ verification: ["Verified"] }))),
+    ).toEqual(["masked", "plain"]);
+  });
+
+  /* And it survives with its mask flag and its nulls intact, rather than being
+     rebuilt into something a table would render as "—" instead of "Hidden". */
+  it("returns the masked row untouched", () => {
+    const [row] = filterLeads([maskedRow], filters());
+    expect(row).toEqual(maskedRow);
+    expect(row.masked).toBe(true);
+    expect(row.mobile).toBeNull();
+    expect(row.email).toBeNull();
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* The row comes back whole                                            */
+/* ------------------------------------------------------------------ */
+
+describe("filterLeads and the full row", () => {
   const set = [
     lead({ id: "a", name: "Asha Rao", examGiven: "Yes" }),
     lead({ id: "b", name: "Binod Kumar", examGiven: "No" }),
   ];
 
-  it("carries every Format column through untouched", () => {
+  /*
+   * ⚠ `filterLeads()` IS GENERIC OVER THE ROW AND MUST RETURN THE ORIGINALS.
+   * Its parameter is a structural contract naming only the fourteen fields it
+   * reads, so a non-generic signature would narrow `MyLead` down to that
+   * contract — and the two tables render eighteen columns. The symptom would be
+   * a screen of em dashes for data that was there, with the PDF agreeing about
+   * being wrong.
+   */
+  it("carries every column through untouched", () => {
     const [first] = filterLeads(set, filters({ q: "asha" }));
     expect(first).toEqual(set[0]);
     expect(first.registrationDate).toBe("28/11/2026");
     expect(first.counsellorName).toBe("Priya Nair");
     expect(first.interviewGiven).toBe("No");
+    expect(first.uploadedAt).toBe("2026-12-01T06:00:00Z");
   });
 
-  /* The box says "Search by name". A Format column matching it would make the
-     source and program pickers beside it redundant and a two-letter query
-     match the whole list. */
-  it("does not let the search match a Format column", () => {
-    expect(filterLeads(set, filters({ q: "Verified" }))).toEqual([]);
-    expect(filterLeads(set, filters({ q: "Priya" }))).toEqual([]);
-    expect(filterLeads(set, filters({ q: "APP-1001" }))).toEqual([]);
-    // And the name search still works, so the three above are not passing
-    // because the filter stopped matching anything at all.
-    expect(ids(filterLeads(set, filters({ q: "asha" })))).toEqual(["a"]);
-  });
-
-  it("adds no URL parameter for any of the eight", () => {
-    expect(
-      leadFilterParams(filters({ q: "asha", source: "Website", program: "MBA" })),
-    ).toEqual({ q: "asha", source: "Website", program: "MBA" });
+  it("returns the same object, not a copy", () => {
+    expect(filterLeads(set, filters())[0]).toBe(set[0]);
   });
 
   /* A lead whose Format columns are all null is an ordinary lead — which is
@@ -291,7 +640,7 @@ describe("filterLeads and the Format columns", () => {
       interviewGiven: null,
     });
     expect(ids(filterLeads([blank], filters()))).toEqual(["blank"]);
-    expect(ids(filterLeads([blank], filters({ source: "Google Ads" })))).toEqual([
+    expect(ids(filterLeads([blank], filters({ source: ["Google Ads"] })))).toEqual([
       "blank",
     ]);
   });
@@ -305,23 +654,304 @@ describe("leadFilterParams", () => {
   /* ⚠ This is the only thing that carries a filter into the printout and the
      pager, so a filter missing from here narrows the screen and widens the
      download. */
-  it("carries the program alongside the others", () => {
+  it("carries the search and every selected value", () => {
     expect(
-      leadFilterParams(filters({ q: " asha ", source: "Website", program: "MBA" })),
-    ).toEqual({ q: "asha", source: "Website", program: "MBA" });
+      leadFilterParams(
+        filters({ q: " asha ", source: ["Website"], program: ["MBA"] }),
+      ),
+    ).toEqual([
+      ["q", "asha"],
+      ["source", "Website"],
+      ["program", "MBA"],
+    ]);
   });
 
-  it("leaves an unset program out rather than writing program=", () => {
-    expect(leadFilterParams(filters({ source: "Website" }))).toEqual({
-      source: "Website",
+  /*
+   * ⚠ ENTRIES RATHER THAN A RECORD, WHICH IS THE MULTI-SELECT'S ONE STRUCTURAL
+   * CONSEQUENCE. A `Record<string, string>` cannot express two values for one
+   * key — the second overwrites the first — so a record would have silently
+   * reduced every multi-select to whichever value happened to be last, and the
+   * PDF would have carried that one. This is the case that proves the shape.
+   */
+  it("repeats a key once per value", () => {
+    expect(
+      leadFilterParams(filters({ city: ["Rajkot", "Surat", "Vadodara"] })),
+    ).toEqual([
+      ["city", "Rajkot"],
+      ["city", "Surat"],
+      ["city", "Vadodara"],
+    ]);
+  });
+
+  it("survives the round trip through a query string", () => {
+    const chosen = filters({
+      q: "asha",
+      city: ["Rajkot", "Surat"],
+      program: ["MBA"],
     });
-    expect(leadFilterParams(filters())).toEqual({});
+    const query = new URLSearchParams(leadFilterParams(chosen)).toString();
+    expect(query).toBe("q=asha&program=MBA&city=Rajkot&city=Surat");
+    // And back again, which is what the printout does with it.
+    expect(readLeadFilters(paramsToObject(query))).toEqual(chosen);
+  });
+
+  it("leaves an unselected field out rather than writing an empty parameter", () => {
+    expect(leadFilterParams(filters({ source: ["Website"] }))).toEqual([
+      ["source", "Website"],
+    ]);
+    expect(leadFilterParams(filters())).toEqual([]);
+    expect(leadFilterParams(filters({ q: "   " }))).toEqual([]);
+  });
+
+  it("drops a blank value rather than round-tripping a parameter that matches nothing", () => {
+    expect(leadFilterParams(filters({ city: ["", "Surat"] }))).toEqual([
+      ["city", "Surat"],
+    ]);
   });
 
   it("is what the Download PDF link's query string is built from", () => {
     const query = new URLSearchParams(
-      leadFilterParams(filters({ source: "Google Ads", program: "B.Tech" })),
+      leadFilterParams(filters({ source: ["Google Ads"], program: ["B.Tech"] })),
     ).toString();
     expect(query).toBe("source=Google+Ads&program=B.Tech");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* readLeadFilters                                                     */
+/* ------------------------------------------------------------------ */
+
+/** What Next hands a page, from a query string. */
+function paramsToObject(query: string): Record<string, string | string[]> {
+  const params = new URLSearchParams(query);
+  const out: Record<string, string | string[]> = {};
+  for (const key of new Set(params.keys())) {
+    const all = params.getAll(key);
+    out[key] = all.length === 1 ? (all[0] as string) : all;
+  }
+  return out;
+}
+
+describe("readLeadFilters", () => {
+  /* ⚠ BOTH SHAPES. Next gives a STRING for `?city=Surat` and an ARRAY for
+     `?city=Surat&city=Rajkot`, so a reader that handled only one would drop
+     every single-value filter or every multi-value one. */
+  it("reads a single value and a repeated key alike", () => {
+    expect(readLeadFilters({ city: "Surat" }).city).toEqual(["Surat"]);
+    expect(readLeadFilters({ city: ["Surat", "Rajkot"] }).city).toEqual([
+      "Surat",
+      "Rajkot",
+    ]);
+  });
+
+  it("reads nothing as the zero state", () => {
+    expect(readLeadFilters({})).toEqual(emptyLeadFilters());
+  });
+
+  it("trims the search and ignores an array for it", () => {
+    expect(readLeadFilters({ q: "  asha  " }).q).toBe("asha");
+    // `?q=a&q=b` is nonsense a hand-edited URL can produce; one search box
+    // means one string, so the array is ignored rather than guessed at.
+    expect(readLeadFilters({ q: ["a", "b"] }).q).toBe("");
+  });
+
+  it("drops a blank value", () => {
+    expect(readLeadFilters({ city: "" }).city).toEqual([]);
+    expect(readLeadFilters({ city: ["", "Surat", ""] }).city).toEqual(["Surat"]);
+  });
+
+  it("ignores a parameter that is not a filter", () => {
+    const read = readLeadFilters({ page: "3", mobile: "9876543210" });
+    expect(read).toEqual(emptyLeadFilters());
+  });
+
+  /* ⚠ `page` MUST NOT BECOME A FILTER, and must not be carried back out by
+     `leadFilterParams()` either — a filter change resets to page one, and the
+     printout has no pages at all. */
+  it("does not carry page back into the parameters", () => {
+    const read = readLeadFilters({ page: "3", city: "Surat" });
+    expect(leadFilterParams(read)).toEqual([["city", "Surat"]]);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* The panel's own summary                                             */
+/* ------------------------------------------------------------------ */
+
+describe("leadFiltersActive and leadFiltersActiveCount", () => {
+  it("counts one per narrowing field, however many values it carries", () => {
+    expect(leadFiltersActiveCount(filters({ city: ["Surat"] }))).toBe(1);
+    expect(
+      leadFiltersActiveCount(filters({ city: ["Surat", "Rajkot", "Bhuj"] })),
+    ).toBe(1);
+    expect(
+      leadFiltersActiveCount(filters({ city: ["Surat"], program: ["MBA"] })),
+    ).toBe(2);
+  });
+
+  it("counts the search as one", () => {
+    expect(leadFiltersActiveCount(filters({ q: "asha" }))).toBe(1);
+    expect(leadFiltersActiveCount(filters({ q: "asha", city: ["Surat"] }))).toBe(2);
+  });
+
+  it("ignores a search of nothing but spaces" , () => {
+    expect(leadFiltersActiveCount(filters({ q: "   " }))).toBe(0);
+    expect(leadFiltersActive(filters({ q: "   " }))).toBe(false);
+  });
+
+  it("agrees with leadFiltersActive", () => {
+    for (const state of [
+      filters(),
+      filters({ q: "asha" }),
+      filters({ city: ["Surat"] }),
+      filters({ q: "asha", examGiven: ["Yes"] }),
+    ]) {
+      expect(leadFiltersActive(state)).toBe(leadFiltersActiveCount(state) > 0);
+    }
+  });
+});
+
+describe("describeLeadFilters", () => {
+  /* ⚠ The printout's own header is built from this, because a sheet that is
+     narrowed with nothing on the paper to say so is indistinguishable from a
+     short list. */
+  it("names each narrowing field, with its values joined", () => {
+    expect(
+      describeLeadFilters(filters({ city: ["Rajkot", "Surat"], program: ["MBA"] })),
+    ).toEqual(["program “MBA”", "city “Rajkot, Surat”"]);
+  });
+
+  it("puts the search last and calls it a search", () => {
+    expect(describeLeadFilters(filters({ q: "asha", city: ["Surat"] }))).toEqual([
+      "city “Surat”",
+      "search “asha”",
+    ]);
+  });
+
+  it("says nothing when nothing is narrowing", () => {
+    expect(describeLeadFilters(filters())).toEqual([]);
+    expect(describeLeadFilters(filters({ q: "  " }))).toEqual([]);
+  });
+
+  /* The clause reads mid-sentence, after "filtered by", so the heading is
+     lower-cased — including the one whose label is two words. */
+  it("lower-cases the heading", () => {
+    expect(describeLeadFilters(filters({ payment: ["Approved"] }))).toEqual([
+      "application status “Approved”",
+    ]);
+    expect(describeLeadFilters(filters({ formInitiated: ["Yes"] }))).toEqual([
+      "form initiated “Yes”",
+    ]);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* ⚠ THE DERIVATION — the guard that replaces a rule nobody could keep         */
+/* ------------------------------------------------------------------ */
+
+/**
+ * ⚠ READ THIS BLOCK FIRST IF A THIRTEENTH FILTER IS BEING ADDED.
+ *
+ * `leads.ts:272-276` recorded the failure these replace: a filter added to
+ * `LeadFilters` and forgotten in `leadFilterParams()` narrows the SCREEN and
+ * silently widens the DOWNLOAD — the rep gets a PDF with rows in it they had
+ * filtered away, and nothing fails. That was a rule to remember with three
+ * filters. With twelve it is a certainty, so it is no longer a rule: every
+ * consumer iterates `LEAD_FILTER_FIELDS`, and these cases assert that the
+ * derivation is still intact rather than trusting the next reader to notice it.
+ *
+ * Together they say: the keys of `LeadFilters`, the parameters the PDF carries,
+ * the parameters the printout reads back, and the option lists the panel
+ * renders controls from are ALL the same twelve, in one list, with no fourth
+ * place for a filter to go missing.
+ */
+describe("the filter table is the only list", () => {
+  const keys = LEAD_FILTER_FIELDS.map((def) => def.key);
+
+  it("names each key and each label exactly once", () => {
+    expect(new Set(keys).size).toBe(keys.length);
+    const labels = LEAD_FILTER_FIELDS.map((def) => def.label);
+    expect(new Set(labels).size).toBe(labels.length);
+  });
+
+  /* `LeadFilters`' own properties ARE the table's keys plus `q`. A filter typed
+     into the interface by hand and left out of the table would compile and be
+     invisible to every consumer below. */
+  it("is exactly what LeadFilters carries, plus the search", () => {
+    expect(Object.keys(emptyLeadFilters()).sort()).toEqual(["q", ...keys].sort());
+  });
+
+  /*
+   * ⚠ THE PDF-DIVERGENCE GUARD, ASSERTED DIRECTLY. A value selected on any
+   * field must come back out of `leadFilterParams()` under its own key — which
+   * is what the printout reads. A field the builder skipped would narrow the
+   * list and not the download.
+   */
+  it("emits a parameter for every single field it filters by", () => {
+    for (const def of LEAD_FILTER_FIELDS) {
+      const emitted = leadFilterParams(filters({ [def.key]: ["X"] }));
+      expect(emitted, `${def.key} is filtered but never reaches the PDF`).toEqual([
+        [def.key, "X"],
+      ]);
+    }
+  });
+
+  /* And the printout reads back exactly what the list wrote, field by field —
+     the other half of the same promise. */
+  it("round-trips every field through the URL the two screens share", () => {
+    const chosen = filters();
+    for (const def of LEAD_FILTER_FIELDS) chosen[def.key] = ["One", "Two"];
+    chosen.q = "asha";
+
+    const query = new URLSearchParams(leadFilterParams(chosen)).toString();
+    expect(readLeadFilters(paramsToObject(query))).toEqual(chosen);
+  });
+
+  /* Every key in the table has an option list, so the panel cannot be handed a
+     filter with no options to render and no way to find out. */
+  it("has an option list per field", () => {
+    const options = leadFilterOptions([lead({ id: "a" })]);
+    for (const def of LEAD_FILTER_FIELDS) {
+      expect(options[def.key as LeadFilterKey]).toBeDefined();
+    }
+  });
+
+  /* The four keys that deliberately differ from their column. Pinned so a
+     "tidy-up" renaming them to match cannot happen silently: they are URL
+     parameters, and changing one breaks every bookmark anybody holds. */
+  it("keeps the four keys that differ from their column", () => {
+    const byKey = new Map(LEAD_FILTER_FIELDS.map((def) => [def.key, def.field]));
+    expect(byKey.get("source")).toBe("sourceName");
+    expect(byKey.get("program")).toBe("programs");
+    expect(byKey.get("payment")).toBe("paymentStatus");
+    expect(byKey.get("admission")).toBe("admissionStatus");
+    expect(byKey.get("verification")).toBe("verificationStatus");
+  });
+
+  /* ⚠ The twelve, named. Not a count — a count passes when a field is swapped
+     for another — and the one place the whole set is written out, so a filter
+     disappearing from the panel fails here rather than being noticed by a rep. */
+  it("is these twelve fields", () => {
+    expect(keys).toEqual([
+      "source",
+      "program",
+      "verification",
+      "formInitiated",
+      "payment",
+      "city",
+      "state",
+      "counsellorStatus",
+      "counsellorName",
+      "examGiven",
+      "interviewGiven",
+      "admission",
+    ]);
+  });
+
+  /* The search's own fields, pinned for the same reason — and because adding
+     `mobile` or `email` here is the one change that would make a masked value
+     searchable. See the masking block above. */
+  it("searches these two fields", () => {
+    expect([...LEAD_SEARCH_FIELDS]).toEqual(["name", "applicationId"]);
   });
 });

@@ -8,15 +8,14 @@ import { TableFrame } from "@/components/ui/table-frame";
 import { EmptyState, ErrorState } from "@/components/states";
 import { LeadsFilters } from "@/components/leads/leads-filters";
 import { getCurrentUser, isStaff } from "@/lib/auth";
-import { auditHref, auditWindow } from "@/lib/audit-pagination";
+import { auditWindow } from "@/lib/audit-pagination";
 import { formatDateTime } from "@/lib/dates";
 import {
   filterLeads,
+  leadFilterOptions,
   leadFilterParams,
-  leadProgramOptions,
-  leadSourceOptions,
   myLeads,
-  type LeadFilters,
+  readLeadFilters,
 } from "@/lib/leads";
 
 export const metadata = { title: "Leads" };
@@ -38,6 +37,19 @@ const PER_PAGE = 15;
 
 const first = (value: string | string[] | undefined) =>
   typeof value === "string" && value !== "" ? value : undefined;
+
+/**
+ * ⚠ `auditHref()` IS NOT USED HERE ANY MORE, AND ITS FIVE OTHER CALLERS ARE
+ * UNTOUCHED. That helper takes `Record<string, string>`, which cannot express
+ * `?city=Surat&city=Rajkot` — a record's second value overwrites the first, so
+ * a pager link would have silently dropped all but one value of every
+ * multi-select and a rep on page two would have been looking at a wider list
+ * than page one. `leadFilterParams()` returns entries for that reason, so the
+ * two pager links build their own href from the same entries the Download PDF
+ * link uses, plus the page. `auditWindow()` is unchanged and still shared.
+ */
+const pageHref = (params: [string, string][], page: number) =>
+  `/leads?${new URLSearchParams([...params, ["page", String(page)]]).toString()}`;
 
 /**
  * THE WIDTH OF THESE TWO SCREENS, WHICH IS A BREAKOUT AND HAS TO BE.
@@ -119,9 +131,16 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
   if (isStaff(user)) redirect("/leads/manage");
 
   const searchParams = await props.searchParams;
-  const q = first(searchParams.q) ?? "";
-  const source = first(searchParams.source) ?? "";
-  const program = first(searchParams.program) ?? "";
+  /*
+   * ⚠ READ BY THE SHARED READER, SO THE PRINTOUT CANNOT READ FEWER PARAMETERS
+   * THAN THIS SCREEN WROTE. Both pages used to pick their three apart by hand,
+   * and `leads-print.test.ts` had to assert that `searchParams.program`
+   * appeared in both files because nothing else would have caught it missing
+   * from one. Twelve filters makes that a losing game: `readLeadFilters()`
+   * iterates `LEAD_FILTER_FIELDS`, handles the single-value and repeated-key
+   * shapes Next hands over, and is the same call `/leads/print` makes.
+   */
+  const filters = readLeadFilters(searchParams);
 
   const result = await myLeads();
 
@@ -136,19 +155,27 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
 
   const { leads } = result;
 
-  // What the two pickers may offer, taken from the rows this rep was actually
-  // given rather than from `lead_sources` or a programme catalogue, so a filter
-  // can only ever offer something that would find a row. Derived in `leads.ts`
-  // beside the filter that consumes them — see `leadProgramOptions()` for the
-  // blank rule, which is why an empty Programs column yields no options at all
-  // and the Program control arrives disabled.
-  const sources = leadSourceOptions(leads);
-  const programs = leadProgramOptions(leads);
+  /*
+   * What every picker may offer, taken from the rows this rep was actually
+   * given rather than from `lead_sources` or a programme catalogue, so a filter
+   * can only ever offer something that would find a row. Derived in
+   * `validation/lead-filters.ts` beside the filter that consumes them — see
+   * `distinctSorted()` for the blank rule, which is both why an empty column
+   * yields no options at all (and so no control) and why a MASKED mobile or
+   * email can never become an option: `my_leads()` returns those as null.
+   */
+  const options = leadFilterOptions(leads);
 
-  // ⚠ The SHARED filter, not a local copy — `/leads/print` applies the same
-  // function to the same set, which is the only thing that makes "filter, then
-  // download" a promise rather than an approximation. See `filterLeads()`.
-  const filters: LeadFilters = { q, source, program };
+  /*
+   * ⚠ The SHARED filter, not a local copy — `/leads/print` applies the same
+   * function to the same set, which is the only thing that makes "filter, then
+   * download" a promise rather than an approximation. See `filterLeads()`.
+   *
+   * ⚠ AND IT FILTERS THE ARRAY `myLeads()` RETURNED, never a second read. That
+   * is what keeps the mask intact through twelve new filters: a masked row
+   * arrives with `mobile` and `email` already null, so no filter can match one
+   * and no search can reveal one, with no masking code on this side of the wall.
+   */
   const filtered = filterLeads(leads, filters);
 
   const window = auditWindow(first(searchParams.page), filtered.length, PER_PAGE);
@@ -197,13 +224,7 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
         }
       />
 
-      <LeadsFilters
-        sources={sources}
-        programs={programs}
-        q={q}
-        source={source}
-        program={program}
-      />
+      <LeadsFilters options={options} filters={filters} />
 
       {leads.length === 0 ? (
         <EmptyState
@@ -226,7 +247,7 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
               <Link
                 prefetch={false}
                 className="min-h-11 p-3 underline"
-                href={auditHref("/leads", params, window.page - 1)}
+                href={pageHref(params, window.page - 1)}
               >
                 Previous
               </Link>
@@ -235,7 +256,7 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
               <Link
                 prefetch={false}
                 className="min-h-11 p-3 underline"
-                href={auditHref("/leads", params, window.page + 1)}
+                href={pageHref(params, window.page + 1)}
               >
                 Next
               </Link>
@@ -245,7 +266,7 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
           {page.length === 0 ? (
             <EmptyState
               title="Nothing matches"
-              description="No lead of yours matches those filters. Clear the search or choose another source or program."
+              description="No lead of yours matches those filters. Clear all above, or untick a value to widen the list."
             />
           ) : (
             <Card>

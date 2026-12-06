@@ -129,38 +129,100 @@ describe("the print pages", () => {
 /* ------------------------------------------------------------------ */
 
 /**
- * Pass 3's Program filter and column, on both of the rep's screens.
+ * The rep's filter panel and the Program column, on both of the rep's screens.
  *
- * ⚠ THE FILTER'S BEHAVIOUR IS TESTED IN `leads-filter.test.ts`, by calling it.
- * What is left over — and what is asserted here, against the files, the way
- * this suite asserts everything else — is the WIRING, which is the half that
- * fails silently: a parameter the printout never reads is a PDF that quietly
- * carries rows the screen had filtered out, and a column added to one table and
- * not the other makes the printout a different document from the screen it was
- * launched from. Neither shows up in a test of `filterLeads()`.
+ * ⚠ THE FILTERS' BEHAVIOUR IS TESTED IN `leads-filter.test.ts`, by calling
+ * them — including the structural guard that a filter cannot reach the screen
+ * without reaching the PDF, which is what the hand-written assertions this
+ * block used to carry were standing in for. What is left over, and what is
+ * asserted here against the files the way this suite asserts everything else,
+ * is the WIRING THAT IS NOT CALLABLE: which module each page reads its
+ * parameters through, and which columns each table renders. Both fail silently
+ * — a parameter the printout never reads is a PDF that quietly carries rows the
+ * screen had filtered out, and a column added to one table and not the other
+ * makes the printout a different document from the screen it was launched from.
+ *
+ * ⚠ WHAT CHANGED IN PASS 1 OF THE ADVANCED FILTERS, AND WHY THESE ASSERTIONS
+ * MOVED RATHER THAN RELAXED. The old block pinned five strings that no longer
+ * exist, and each was a proxy for something now held in a better place:
+ *
+ *   `searchParams.program` in both files      the two pages each picked their
+ *                                             three parameters apart by hand,
+ *                                             so "both screens read the same
+ *                                             set" was a promise kept by
+ *                                             matching literals. Both now call
+ *                                             `readLeadFilters()`, which
+ *                                             iterates `LEAD_FILTER_FIELDS` —
+ *                                             so they cannot read different
+ *                                             sets even in principle, and the
+ *                                             assertion is that both call it.
+ *   `params.program = filters.program`        one line per filter in
+ *                                             `leadFilterParams()`. The builder
+ *                                             now loops the table, and
+ *                                             `leads-filter.test.ts`'s "emits a
+ *                                             parameter for every single field
+ *                                             it filters by" is that guard,
+ *                                             asserted by CALLING it for all
+ *                                             twelve rather than by grepping
+ *                                             for one.
+ *   `by program` on the printed header        one hand-written clause per
+ *                                             filter. `describeLeadFilters()`
+ *                                             builds them all from the table.
+ *   `All programs`, `aria-label="Program"`,   the Radix Select's sentinel and
+ *   `disabled={programs.length === 0}`,       its disabled-when-empty state.
+ *   `nextProgram !== ALL`                     Both go with the Selects: a
+ *                                             multi-select has a real empty
+ *                                             state, so `__all__` has nothing
+ *                                             to stand in for, and a field with
+ *                                             no values renders NO control
+ *                                             rather than a disabled one.
+ *
+ * None of the column, heading, order, "Hidden", `myLeads()` or `filterLeads()`
+ * assertions in this file moved, and the Program COLUMN case below is unchanged.
  */
-describe("the program filter and column", () => {
+describe("the rep's filter panel and the Program column", () => {
   const list = src("app/(app)/leads/page.tsx");
   const repPrint = src("app/(app)/leads/print/page.tsx");
   const controls = src("components/leads/leads-filters.tsx");
-  const lib = src("lib/leads.ts");
+  const picker = src("components/leads/filter-multi-select.tsx");
 
-  /* Read on BOTH screens, the same way `source` is. The printout reading one
-     filter and not the other is the failure this exists to catch. */
-  it("is read from the query string by the list and by the printout", () => {
-    expect(list).toContain("searchParams.program");
-    expect(repPrint).toContain("searchParams.program");
-    expect(list).toContain("searchParams.source");
-    expect(repPrint).toContain("searchParams.source");
+  /*
+   * ⚠ COMMENTS STRIPPED FOR THE NEGATIVE ASSERTIONS, AND ONLY FOR THOSE. Both
+   * of those components' headers EXPLAIN why there is no `__all__` sentinel any
+   * more and why the mask lives in `my_leads()` rather than in TypeScript — so
+   * they quote both strings verbatim, and a `not.toContain` over the raw text
+   * fails on the very documentation that exists to prevent the thing being
+   * asserted against. `lead-parse.test.ts` hit this first, against
+   * `xlsx-read.ts`'s blob-worker note, and solved it the same way: the checks
+   * that say "this must NOT appear" look at code, the checks that say "this
+   * must appear" look at the file.
+   */
+  const code = (source: string) =>
+    source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+
+  /*
+   * ⚠ THE ONE ASSERTION THAT REPLACES "read on both screens". Both pages read
+   * their filters through the SAME function, so a parameter the list writes is
+   * a parameter the printout reads — by construction rather than by a pair of
+   * literals somebody has to keep matching. A page that went back to picking
+   * parameters apart itself is what this catches.
+   */
+  it("reads every filter through the one shared reader, on both screens", () => {
+    expect(list).toContain("readLeadFilters(searchParams)");
+    expect(repPrint).toContain("readLeadFilters(searchParams)");
   });
 
-  /* Carried into the Download PDF link by the SHARED builder, not by a query
-     string either screen writes for itself. */
-  it("rides into the printout on leadFilterParams()", () => {
+  /* Carried into the Download PDF link and the "back to the list" link by the
+     SHARED builder, not by a query string either screen writes for itself. */
+  it("rides between the screens on leadFilterParams()", () => {
     expect(list).toContain("leadFilterParams");
-    expect(lib).toContain("params.program = filters.program");
+    expect(repPrint).toContain("leadFilterParams");
   });
 
+  /*
+   * ⚠ UNCHANGED FROM PASS 3. The Program COLUMN is not the Program FILTER, and
+   * this pass touched only the second of them.
+   */
   it("renders a Program column on the screen and on paper", () => {
     expect(list).toMatch(/>\s*Program\s*</);
     expect(repPrint).toMatch(/>\s*Program\s*</);
@@ -168,13 +230,20 @@ describe("the program filter and column", () => {
     expect(repPrint).toContain("lead.programs");
   });
 
-  it("names the program filter on the printed header", () => {
-    expect(repPrint).toContain("filters.program");
-    expect(repPrint).toContain("by program");
+  /*
+   * WHICH FILTERS PRODUCED THE SHEET, still named on the sheet. The clause per
+   * filter is gone; what replaced it must actually be rendered, or a narrowed
+   * printout goes out with nothing on the paper to say so — which is the whole
+   * point of that line.
+   */
+  it("names the filters on the printed header, from the shared describer", () => {
+    expect(repPrint).toContain("describeLeadFilters(filters)");
+    expect(repPrint).toContain("filterSummary");
+    expect(repPrint).toContain("filtered by");
   });
 
-  /* The printout stays unpaginated and still says "Hidden" — Pass 3 added a
-     column and must not have disturbed either. */
+  /* The printout stays unpaginated and still says "Hidden" — this pass changed
+     the filters and must not have disturbed either. */
   it("leaves the printout unpaginated and the mask intact", () => {
     expect(repPrint).not.toContain("auditWindow");
     expect(repPrint).toContain("Hidden");
@@ -183,23 +252,118 @@ describe("the program filter and column", () => {
   });
 
   /*
-   * ⚠ THE EMPTY OPTION SET IS THE NORMAL CASE, not an edge one: every export
-   * the client has sent has the Programs column blank throughout, so
-   * `leadProgramOptions()` returns `[]` and the picker has nothing but its own
-   * "All programs" to show. Disabled rather than open onto a one-item list,
-   * and present rather than hidden — see the component's header.
+   * ⚠ THE PANEL IS DERIVED FROM THE TABLE, NOT TYPED OUT. Twelve hand-written
+   * blocks would be twelve places for a label or a parameter name to drift,
+   * which is exactly the problem the three-filter version had and solved with a
+   * comment asking the next person to keep two of them identical.
    */
-  it("offers an All programs default and disables the picker when there is nothing to pick", () => {
-    expect(controls).toContain("All programs");
-    expect(controls).toContain('aria-label="Program"');
-    expect(controls).toContain("disabled={programs.length === 0}");
+  it("builds its controls by mapping the field table", () => {
+    expect(controls).toContain("LEAD_FILTER_FIELDS");
+    expect(controls).toContain("options[def.key].length > 0");
+    expect(controls).toContain("FilterMultiSelect");
   });
 
-  /* The Radix sentinel is turned back into an absent parameter in the control
-     and nowhere else, so `filterLeads()` only ever sees "" for "all". */
-  it("writes the parameter only for a real program", () => {
-    expect(controls).toContain('params.set("program", nextProgram)');
-    expect(controls).toContain("nextProgram !== ALL");
+  /*
+   * ⚠ A FIELD WITH NO VALUES GETS NO CONTROL, which is this pass's dynamic half
+   * and replaces the disabled-picker answer. Every export the client has sent
+   * carries none of migration 0081's eight Format headings, so a static panel
+   * would be eight dead dropdowns above four live ones. The option lists come
+   * from the rows, so each control appears on its own the first time an upload
+   * carries its column.
+   */
+  it("renders a control only for a field that has values", () => {
+    expect(list).toContain("leadFilterOptions(leads)");
+    // `live` is the filtered list of fields; the empty case has its own copy.
+    expect(controls).toContain("live.length === 0");
+    expect(controls).not.toContain("disabled={programs.length === 0}");
+  });
+
+  /*
+   * ⚠ THE RADIX SENTINEL IS GONE AND MUST NOT COME BACK. `__all__` existed only
+   * because a Radix `Select` cannot hold an empty string, so "any" had to be a
+   * magic value the panel translated back into an absent parameter. A
+   * multi-select has a real empty state — the empty array — so a reappearance
+   * of the sentinel would mean somebody had put a single-select back.
+   */
+  it("needs no all-values sentinel any more", () => {
+    expect(code(controls)).not.toContain("__all__");
+    expect(code(picker)).not.toContain("__all__");
+    // And the strip did not simply delete the files, which would make the two
+    // assertions above pass for the wrong reason.
+    expect(code(controls)).toContain("export function LeadsFilters");
+    expect(code(picker)).toContain("export function FilterMultiSelect");
+  });
+
+  /* Clear all, and the total match count that was already there. The count is
+     the page's, not the panel's — no per-option counts were asked for. */
+  it("offers Clear all and keeps the total match count", () => {
+    expect(controls).toContain("Clear all");
+    expect(controls).toContain('router.push("/leads")');
+    expect(list).toContain("matching");
+  });
+
+  /*
+   * ⚠ NO MOBILE OR EMAIL FILTER, ON EITHER SIDE. `my_leads()` returns both as
+   * NULL for a masked row, so the values are absent from the payload rather
+   * than withheld from the screen — and `leads-filter.test.ts` asserts the same
+   * two absences by calling the model. This is the file-level half: a panel
+   * that grew a Mobile control would be reading a column that is blank for some
+   * readers and not others.
+   */
+  it("offers no filter over the masked pair", () => {
+    expect(controls).not.toContain('label="Mobile"');
+    expect(controls).not.toContain('label="Email"');
+    expect(controls).not.toContain("lead.mobile");
+    expect(controls).not.toContain("lead.email");
+  });
+
+  /*
+   * ⚠ AND NO SECOND READ PATH. The panel filters nothing itself — it writes the
+   * URL and the server filters the array `my_leads()` returned — so neither it
+   * nor the picker may reach a client or a table. A masking rule applied in
+   * TypeScript is a masking rule that has already travelled
+   * (`leads.ts:20-26`).
+   */
+  it("keeps the panel and the picker away from any read", () => {
+    for (const file of [controls, picker]) {
+      expect(code(file)).not.toContain("createClient");
+      expect(code(file)).not.toContain('from("leads")');
+      expect(code(file)).not.toContain("my_leads");
+      expect(code(file)).not.toContain("lead.masked");
+    }
+    // Neither is a server module either, which is the other half of "it writes
+    // the URL and the server does the filtering".
+    expect(code(controls)).toContain('"use client"');
+    expect(code(picker)).toContain('"use client"');
+  });
+
+  /*
+   * ⚠ THE PANEL TAKES THE FILTER MODEL FROM `validation/lead-filters.ts`, NEVER
+   * FROM `lib/leads.ts`, AND THAT IS THE WHOLE REASON THE MODULE WAS SPLIT OUT.
+   * `lib/leads.ts` carries `import "server-only"`, so a client component
+   * importing it is a BUILD error — and the error names the marker package
+   * rather than the line that caused it, which is a confusing half-hour for
+   * whoever hits it. The panel needs the field table (twelve keys, headings and
+   * columns) and nothing else from that layer, so the pure half lives on its own
+   * and `lib/leads.ts` re-exports it for the two server pages.
+   *
+   * Asserted here rather than left to the build for two reasons: `vitest.config`
+   * aliases `server-only` to its own empty module, so this suite would NOT catch
+   * it, and a `next build` takes minutes against this file's milliseconds.
+   */
+  it("takes the filter model from the pure module, not the server-only one", () => {
+    for (const file of [controls, picker]) {
+      expect(code(file)).not.toContain('from "@/lib/leads"');
+    }
+    expect(code(controls)).toContain('from "@/lib/validation/lead-filters"');
+  });
+
+  /* And the two server pages go on importing it through `lib/leads.ts`, so
+     there is one place a page asks for anything leads-shaped. */
+  it("leaves the server pages importing through lib/leads.ts", () => {
+    for (const file of [list, repPrint]) {
+      expect(code(file)).toContain('from "@/lib/leads"');
+    }
   });
 });
 

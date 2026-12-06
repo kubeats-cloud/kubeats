@@ -10,13 +10,15 @@ import { AutoPrint } from "@/components/leads/auto-print";
 import { PrintButton } from "@/components/leads/print-button";
 import { getCurrentUser, isStaff } from "@/lib/auth";
 import { formatDateTime } from "@/lib/dates";
-import { filterLeads, leadFilterParams, type LeadFilters } from "@/lib/leads";
+import {
+  describeLeadFilters,
+  filterLeads,
+  leadFilterParams,
+  readLeadFilters,
+} from "@/lib/leads";
 import { myLeads } from "@/lib/leads";
 
 export const metadata = { title: "Leads — print" };
-
-const first = (value: string | string[] | undefined) =>
-  typeof value === "string" && value !== "" ? value : undefined;
 
 /**
  * THE WIDTH OF THESE TWO SCREENS, WHICH IS A BREAKOUT AND HAS TO BE.
@@ -101,16 +103,24 @@ export default async function LeadsPrintPage(props: PageProps<"/leads/print">) {
   if (isStaff(user)) redirect("/leads/report");
 
   const searchParams = await props.searchParams;
-  // ⚠ READ HERE OR THE DOWNLOAD IS A DIFFERENT SELECTION FROM THE SCREEN. The
-  // list carries every filter into this page's query string via
-  // `leadFilterParams()`; a parameter that arrives and is not read would mean a
-  // rep filtering to one program and printing all of them, with nothing on the
-  // sheet to say so. Program is read the same way source is, for that reason.
-  const filters: LeadFilters = {
-    q: first(searchParams.q) ?? "",
-    source: first(searchParams.source) ?? "",
-    program: first(searchParams.program) ?? "",
-  };
+  /*
+   * ⚠ READ HERE OR THE DOWNLOAD IS A DIFFERENT SELECTION FROM THE SCREEN. The
+   * list carries every filter into this page's query string via
+   * `leadFilterParams()`; a parameter that arrives and is not read would mean a
+   * rep filtering to three cities and printing all of them, with nothing on the
+   * sheet to say so.
+   *
+   * ⚠ AND IT IS THE SAME FUNCTION THE LIST CALLS, WHICH IS WHAT RETIRES THAT
+   * WHOLE CLASS OF BUG. Each page used to pick its three parameters apart by
+   * hand, so "the printout reads every filter the list wrote" was a promise kept
+   * by a pair of matching literals and an assertion in `leads-print.test.ts`
+   * that `searchParams.program` appeared in both files. `readLeadFilters()`
+   * iterates `LEAD_FILTER_FIELDS`, so the two screens cannot read different
+   * sets of parameters even in principle — and it handles the repeated-key
+   * shape (`?city=Surat&city=Rajkot`) that a multi-select produces, which a
+   * `first()`-style reader would have silently truncated to one value.
+   */
+  const filters = readLeadFilters(searchParams);
 
   const result = await myLeads();
   if (!result.ok) {
@@ -131,6 +141,12 @@ export default async function LeadsPrintPage(props: PageProps<"/leads/print">) {
     const query = new URLSearchParams(params).toString();
     return query ? `/leads?${query}` : "/leads";
   })();
+  /*
+   * ⚠ OFF THE FILTERS, NOT OFF THE ROWS, so a filter that matched nothing is
+   * still named on the sheet. "0 leads" with no clause reads as a broken
+   * download; "0 leads · filtered by city “Bhuj”" reads as an answer.
+   */
+  const filterSummary = describeLeadFilters(filters);
 
   return (
     /*
@@ -188,16 +204,17 @@ export default async function LeadsPrintPage(props: PageProps<"/leads/print">) {
             WHICH FILTERS PRODUCED THIS SHEET, named on the sheet itself. A
             printout is read away from the screen that made it, so "180 leads"
             and "11 leads" look like the same document unless the narrowing is
-            written down. Every filter in `LeadFilters` therefore gets a clause
-            here.
+            written down.
+
+            ⚠ BUILT BY `describeLeadFilters()` RATHER THAN A CLAUSE PER FILTER.
+            This block used to be one hand-written `{filters.source && …}` per
+            filter with a note asking the next person to add one — fine at
+            three, and at twelve a filter with no clause is a sheet that is
+            narrowed with nothing on the paper to say so. The helper iterates
+            `LEAD_FILTER_FIELDS`, so a thirteenth filter names itself here.
           */}
-          {(filters.q || filters.source || filters.program) && (
-            <>
-              {" · filtered"}
-              {filters.source && <> by source “{filters.source}”</>}
-              {filters.program && <> by program “{filters.program}”</>}
-              {filters.q && <> by name “{filters.q}”</>}
-            </>
+          {filterSummary.length > 0 && (
+            <> · filtered by {filterSummary.join(", ")}</>
           )}
         </p>
       </div>
@@ -205,7 +222,7 @@ export default async function LeadsPrintPage(props: PageProps<"/leads/print">) {
       {leads.length === 0 ? (
         <EmptyState
           title="Nothing to print"
-          description="No lead of yours matches those filters. Go back and clear the search or choose another source or program."
+          description="No lead of yours matches those filters. Go back to the list and clear them, or untick a value to widen it."
         />
       ) : (
         <Card>
