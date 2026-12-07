@@ -22,9 +22,9 @@ import {
  * is 1152px, so the table scrolls sideways inside its own frame whatever
  * happens — but inside the shell's column it would do so in a box three
  * hundred pixels narrower than the monitor it is being read on. `WIDE` is the
- * same breakout the leads screens use, and its own comment there explains the
- * `left-1/2` / `-translate-x-1/2` arithmetic and why the `md:` prefix leaves
- * the phone layout untouched.
+ * leads screens' breakout with ONE NUMBER CHANGED — see the constant below —
+ * and their comment explains the `left-1/2` / `-translate-x-1/2` arithmetic
+ * and why the `md:` prefix leaves the phone layout untouched.
  *
  * ⚠ ALL OF IT IS BEHIND `md:`, so below 48rem this is exactly the single
  * mobile column every other screen is, and the frame's horizontal scroll is
@@ -44,9 +44,32 @@ import {
  * which CONTROLS are worth showing.
  */
 
-/** See the header, and the matching comment on `/leads`. */
+/**
+ * The breakout, capped against the space BESIDE THE SIDEBAR.
+ *
+ * ⚠ `100vw - 17rem - 4rem`, WHERE THE LEADS SCREENS USE `100vw - 4rem`, AND
+ * THE DIFFERENCE IS NOT AN INCONSISTENCY TO TIDY UP. `left: 50%` resolves
+ * against this card's OFFSET PARENT, which is `<main>` — and a supervisor's
+ * `<main>` now sits to the right of a 17rem sidebar, while `100vw` still
+ * measures the whole window. So the card was centred on main's centre and
+ * sized against the window: at 1008px it started 111px UNDER the sidebar and
+ * ran 97px past the right edge, and the page scrolled sideways. Measured at
+ * 1008 / 1264 / 1424 before and after.
+ *
+ * ⚠ THE LEADS SCREENS MUST NOT COPY THIS. `/leads` and `/leads/print` are
+ * rep-only (`REP_ONLY_PATTERNS`' anchored `/^\/leads$/` and `REP_ONLY_PATHS`),
+ * a rep's shell has NO sidebar — `(app)/layout.tsx` renders `AppSidebar` only
+ * when `role !== "rep"` — and subtracting 17rem there would shrink their
+ * printout by a sidebar that is not on the screen. Three separate constants in
+ * three files, deliberately: the number encodes what is beside the card, and
+ * that genuinely differs. Collapsing them into one shared `WIDE` is the one
+ * refactor to refuse here.
+ *
+ * 17rem is `AppSidebar`'s `md:w-[17rem]`. The two have to move together; if
+ * the sidebar is ever resized, this is the other half.
+ */
 const WIDE =
-  "md:relative md:left-1/2 md:w-[72rem] md:max-w-[calc(100vw_-_4rem)] md:-translate-x-1/2";
+  "md:relative md:left-1/2 md:w-[72rem] md:max-w-[calc(100vw_-_17rem_-_4rem)] md:-translate-x-1/2";
 
 /**
  * Where the grid's Download Excel points.

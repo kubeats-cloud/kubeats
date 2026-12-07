@@ -578,10 +578,42 @@ describe("the Daily Field Activity table", () => {
     expect(fieldTable).not.toContain("toLocaleString");
   });
 
-  it("breaks out to full width the way the leads screens do, behind md:", () => {
+  /**
+   * ⚠ THE SAME BREAKOUT AS THE LEADS SCREENS WITH ONE NUMBER CHANGED, and the
+   * number is the point.
+   *
+   * `left: 50%` resolves against the card's offset parent, which is
+   * `<main>` — and a supervisor's `<main>` sits to the right of a 17rem
+   * sidebar while `100vw` still measures the whole window. Capped against the
+   * window, the card was centred on main's centre and sized for the screen: at
+   * 1008px it began 111px under the sidebar and ran 97px past the right edge,
+   * with the page scrolling sideways to match.
+   */
+  it("caps the breakout against the space beside the sidebar, behind md:", () => {
     expect(fieldBox).toContain("md:w-[72rem]");
-    expect(fieldBox).toContain("md:max-w-[calc(100vw_-_4rem)]");
+    expect(fieldBox).toContain("md:max-w-[calc(100vw_-_17rem_-_4rem)]");
     expect(fieldBox).toContain("md:-translate-x-1/2");
+    // 17rem is the sidebar's own width; the two move together or not at all.
+    expect(read("src/components/layout/sidebar-nav.tsx")).toContain("md:w-[17rem]");
+  });
+
+  /**
+   * ⚠ AND THE REP SCREENS MUST NOT FOLLOW IT. `/leads` and `/leads/print` are
+   * rep-only, a rep's shell renders no sidebar at all, and subtracting 17rem
+   * there would shrink their list and their printout by a column that is not
+   * on the screen. Three constants in three files is deliberate: the number
+   * encodes what sits beside the card, and that genuinely differs. This is the
+   * test that refuses the tidy-up.
+   */
+  it("leaves the rep breakouts at the full window, because reps have no sidebar", () => {
+    for (const path of ["src/app/(app)/leads/page.tsx", "src/app/(app)/leads/print/page.tsx"]) {
+      const source = read(path);
+      expect(source, path).toContain("md:max-w-[calc(100vw_-_4rem)]");
+      expect(source, path).not.toContain("17rem");
+    }
+    // The reason, asserted rather than trusted: the sidebar is staff-only.
+    expect(read("src/app/(app)/layout.tsx")).toContain('const staff = role !== "rep"');
+    expect(read("src/app/(app)/layout.tsx")).toContain("<AppSidebar groups={groups} />");
   });
 
   it("offers a minimise/expand toggle over the table alone", () => {
