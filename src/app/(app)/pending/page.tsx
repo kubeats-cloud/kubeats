@@ -263,11 +263,41 @@ export default async function PendingPage(props: PageProps<"/pending">) {
 
       {result.ok ? (
         <>
+        {/*
+          NO TOTAL, AND NOT BECAUSE ONE WOULD NOT BE NICE. Counting this list
+          exactly meant a second full pass over every open institute in the
+          team, which is what put /pending over the statement timeout for an
+          admin — see getOpenFollowUps()'s own note and migration 0091. So the
+          line says what is honestly known: how many rows are on this page, and
+          whether another page exists.
+
+          It is still an exact total in the one case a reader most wants one —
+          page 1 with no next page IS the whole list — and the cards above
+          carry the authoritative counts in every case.
+        */}
         <nav aria-label="Open institute pages" className="my-3 flex flex-wrap items-center justify-between gap-3 text-sm">
-          <p>{result.total} open institutes · page {result.page} of {result.pages}</p>
+          <p>
+            {result.page === 1 && !result.hasNext
+              ? `${result.items.length} open institute${result.items.length === 1 ? "" : "s"}`
+              : `${result.items.length} open institute${result.items.length === 1 ? "" : "s"} · page ${result.page}`}
+          </p>
           {result.page > 1 && <Link prefetch={false} className="min-h-11 p-3 underline" href={auditHref('/pending',{owner:first(searchParams.owner) ?? ''},result.page-1)}>Previous</Link>}
-          {result.page < result.pages && <Link prefetch={false} className="min-h-11 p-3 underline" href={auditHref('/pending',{owner:first(searchParams.owner) ?? ''},result.page+1)}>Next</Link>}
+          {result.hasNext && <Link prefetch={false} className="min-h-11 p-3 underline" href={auditHref('/pending',{owner:first(searchParams.owner) ?? ''},result.page+1)}>Next</Link>}
         </nav>
+        {/*
+          A page past the end. `auditPeek` cannot clamp to a last page without a
+          total, so `?page=900` on a two-page list lands here — and Previous
+          alone would walk a reader back one empty page at a time. One link to
+          the start instead.
+        */}
+        {result.items.length === 0 && result.page > 1 && (
+          <p className="text-muted-foreground my-3 text-sm">
+            Nothing on this page.{" "}
+            <Link prefetch={false} className="underline" href={auditHref('/pending',{owner:first(searchParams.owner) ?? ''},1)}>
+              Back to the first page
+            </Link>
+          </p>
+        )}
         <FollowUpList
           key={result.page}
           items={result.items}
@@ -282,7 +312,38 @@ export default async function PendingPage(props: PageProps<"/pending">) {
         />
         </>
       ) : (
-        <ErrorState message="We could not load what is still open. Please try again in a moment." />
+        /*
+          A SOFT MISS, NOT A BLANKED SCREEN. This used to be an `ErrorState`
+          standing where the whole section had been, which read as "Pending is
+          broken" — and it is the one block on this page that reads an expensive
+          view, so it is the one most likely to fail on its own while everything
+          around it is fine.
+
+          What survives the failure is the point: the cards above still carry
+          the real totals from `follow_up_tasks`, each still opens its own
+          filtered list at /pending/follow-ups, and "Missed in the last 30 days"
+          is still there. So the notice says which part is missing and that the
+          numbers above are still good, rather than implying nothing on the
+          screen can be trusted.
+
+          `<Link href="/pending" prefetch={false}>` rather than a button with an
+          onClick: this is a server component, the fix for a timed-out read is
+          another request, and a plain link is the one control that needs no
+          client bundle at all.
+        */
+        <Card className="gap-3 p-5">
+          <p className="text-muted-foreground text-sm">
+            We could not load the list of open institutes. The totals above are
+            still accurate — try again in a moment.
+          </p>
+          <div>
+            <Button asChild variant="outline" className="h-11">
+              <Link prefetch={false} href={auditHref('/pending',{owner:first(searchParams.owner) ?? ''},1)}>
+                Try again
+              </Link>
+            </Button>
+          </div>
+        </Card>
       )}
     </>
   );

@@ -1,4 +1,4 @@
-import { auditWindow } from "@/lib/audit-pagination";
+import { auditPeek } from "@/lib/audit-pagination";
 import "server-only";
 
 import { createClient } from "@/lib/supabase/server";
@@ -414,28 +414,73 @@ export function attributeToCurrentStatus<
  * status, and the row says so rather than being hidden. That is deliberate:
  * this list is what is owed in the campus, and silently dropping a school
  * because somebody else touched it last would be a gap nobody could see.
+ *
+ * ⚠ IT DOES NOT COUNT, AND THAT IS A FIX RATHER THAN A SHORTCUT. This used to
+ * run TWO queries: a `count:'exact'` head request and then the page. The count
+ * is the more expensive half at team scale — PostgREST counts by running the
+ * same query without the LIMIT, so an exact total means materialising every
+ * open institute in the team, per-institute laterals and all, to learn a number
+ * that was only ever rendered as "N open institutes". Measured on a team-scale
+ * database as an admin, each half took the full 8s `authenticated`
+ * statement_timeout and BOTH were cancelled; /pending's list came back blank
+ * while the cards above it, which read the cheap `follow_up_tasks` table, were
+ * fine. Migration 0091 made the view about eleven times cheaper and this
+ * halves what is left.
+ *
+ * So it asks for ONE MORE ROW THAN IT SHOWS and reports `hasNext` instead of
+ * `pages`. The drill-down at /pending/follow-ups keeps its own exact counts —
+ * `getFollowUpCardModel()` counts `follow_up_tasks`, which is one table,
+ * indexed, and nothing like this view's per-institute work.
+ *
+ * A TOTAL IS STILL AVAILABLE, AND HAS TO BE ASKED FOR. `withTotal` is what
+ * /team/[memberId] passes: that call is filtered to one `owner`, which is the
+ * case where counting is cheap, and the panel genuinely needs the number to
+ * offer "View all N". The filter is what decides the price — see the note on
+ * the option itself — so the expensive default is simply not the default any
+ * more. `total` is null, never 0, when it was not asked for: a caller that
+ * reads it without asking gets nothing to render rather than a convincing
+ * wrong number.
+ *
+ * `{ok:false}` STILL MEANS "ASK AGAIN", not "there is nothing". The three
+ * callers all treat it as a soft miss: /pending shows the cards and a muted
+ * notice where the list would be, /team renders an empty panel through
+ * `settled()`, and /institutes/[id] leaves its "follow-up owed" block off. None
+ * of them blanks a screen, because this list failing says nothing about whether
+ * the rest of the page is true.
  */
 export async function getOpenFollowUps(
   viewerId: string, requestedPage?: string,
-  filters: {instituteId?: string; owner?: string} = {},
-): Promise<{ok:true;items:FollowUp[];total:number;page:number;pages:number} | {ok:false}> {
+  filters: {instituteId?: string; owner?: string; withTotal?: boolean} = {},
+): Promise<{ok:true;items:FollowUp[];page:number;hasNext:boolean;total:number|null} | {ok:false}> {
   const supabase = await createClient();
-  const build = (head: boolean) => {
-    let q = supabase.from('audit_open_follow_ups').select(
-      'institute_id,institute_name,city,status,status_source,visit_status,call_status,owner,owner_name,attribution_id,attribution_source,member,member_name,set_on,follow_up_date,expected_date,notes',
-      {count:'exact',head}).eq('is_open',true);
-    if (filters.instituteId) q = q.eq('institute_id',filters.instituteId);
-    if (filters.owner) q = q.eq('owner',filters.owner);
-    return q;
-  };
-  const counted = await build(true);
-  if (counted.error) {logError('visits:open-follow-ups-count',counted.error); return {ok:false};}
-  const total = counted.count ?? 0;
-  const window = auditWindow(requestedPage,total);
-  const result = total ? await build(false).order('follow_up_date',{nullsFirst:false})
-    .order('institute_name').order('institute_id').range(window.from,window.to) : {data:[],error:null};
+  const window = auditPeek(requestedPage);
+  /*
+   * `withTotal` IS OPT-IN BECAUSE THE PRICE DEPENDS ON THE FILTER, not on
+   * taste. An exact count makes PostgREST run the query again without the
+   * LIMIT; unfiltered that is every open institute in the team and it was
+   * cancelled at 8s, which is why /pending no longer asks. Filtered to ONE
+   * owner it reads one rep's institutes through `institutes_registered_by_idx`
+   * (0091) and measured 29ms at team scale, so /team/[memberId] — which needs
+   * the number to say "View all N" — still asks and should.
+   *
+   * On the SAME request, not a second one: `count:'exact'` rides along with the
+   * page, so asking costs a count pass and no extra round trip.
+   */
+  let q = supabase.from('audit_open_follow_ups').select(
+    'institute_id,institute_name,city,status,status_source,visit_status,call_status,owner,owner_name,attribution_id,attribution_source,member,member_name,set_on,follow_up_date,expected_date,notes',
+    filters.withTotal ? {count:'exact'} : undefined,
+  ).eq('is_open',true);
+  if (filters.instituteId) q = q.eq('institute_id',filters.instituteId);
+  if (filters.owner) q = q.eq('owner',filters.owner);
+  const result = await q.order('follow_up_date',{nullsFirst:false})
+    .order('institute_name').order('institute_id').range(window.from,window.to);
   if (result.error) {logError('visits:open-follow-ups-page',result.error); return {ok:false};}
-  const items: FollowUp[] = (result.data ?? []).map(row => ({
+  const rows = result.data ?? [];
+  // `window.to` is inclusive, so this asked for size + 1 rows. The extra one is
+  // not shown — it only answers "is there a next page", which is the whole
+  // reason the count is gone.
+  const hasNext = rows.length > window.size;
+  const items: FollowUp[] = rows.slice(0,window.size).map(row => ({
     instituteId:row.institute_id,instituteName:row.institute_name,city:row.city,status:row.status,
     statusSource:row.status_source === 'call' ? 'call' : 'visit',
     visitId:row.attribution_source === 'visit' ? row.attribution_id : null,
@@ -444,7 +489,7 @@ export async function getOpenFollowUps(
     expectedDate:row.expected_date,notes:row.notes,mine:row.member === viewerId,
     owner:row.owner,ownerName:row.owner_name,
   }));
-  return {ok:true,items,total,page:window.page,pages:window.pages};
+  return {ok:true,items,page:window.page,hasNext,total:filters.withTotal ? result.count ?? 0 : null};
 }
 
 /* Lookups kept separate rather than embedded, so nothing depends on PostgREST

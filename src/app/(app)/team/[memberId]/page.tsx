@@ -232,7 +232,10 @@ export default async function MemberHubPage(props: PageProps<"/team/[memberId]">
   // No open-status list is passed: since 0073 the union of the visit and call
   // tracks is `audit_open_follow_ups.is_open`, so one question covers both.
   const followUps = await settled(
-    getOpenFollowUps(gate.user.id, undefined, {owner:memberId}),
+    // `withTotal` — this panel says "View all N open institutes", and an
+    // owner-filtered count is the cheap case (see getOpenFollowUps()). /pending
+    // asks for no total at all, which is what stopped it timing out.
+    getOpenFollowUps(gate.user.id, undefined, {owner:memberId, withTotal:true}),
     { ok: false as const },
     "team-hub:follow-ups",
   );
@@ -395,7 +398,7 @@ export default async function MemberHubPage(props: PageProps<"/team/[memberId]">
         Follow-ups owed
         {theirFollowUps.length > 0 && (
           <Badge variant="warning" className="ml-2">
-            {followUps.ok ? followUps.total : theirFollowUps.length}
+            {followUps.ok ? followUps.total ?? theirFollowUps.length : theirFollowUps.length}
           </Badge>
         )}
       </SectionTitle>
@@ -412,7 +415,7 @@ export default async function MemberHubPage(props: PageProps<"/team/[memberId]">
           readOnly
           preview={FOLLOW_UPS_SHOWN}
         />
-        {followUps.total > theirFollowUps.length && <Link prefetch={false} className="inline-flex min-h-11 items-center underline" href={`/pending?owner=${memberId}`}>View all {followUps.total} open institutes</Link>}
+        {(followUps.total ?? 0) > theirFollowUps.length && <Link prefetch={false} className="inline-flex min-h-11 items-center underline" href={`/pending?owner=${memberId}`}>View all {followUps.total} open institutes</Link>}
         </>
       ) : (
         <ErrorState message="We could not load what is still owed. Please try again in a moment." />
