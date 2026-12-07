@@ -1,10 +1,12 @@
 import Image from "next/image";
 import { DesktopNav } from "@/components/layout/desktop-nav";
+import { NavDrawer } from "@/components/layout/nav-drawer";
 import { NotificationBell } from "@/components/layout/notification-bell";
 import { SignOutButton } from "@/components/layout/sign-out-button";
-import type { NavItem } from "@/lib/nav";
+import type { NavGroup, NavItem } from "@/lib/nav";
 import type { NotificationItem } from "@/lib/notification-kinds";
 import type { Role } from "@/lib/auth";
+import { cn } from "@/lib/utils";
 
 /**
  * How each role is named on screen.
@@ -34,16 +36,33 @@ const ROLE_LABEL: Record<Role, string> = {
  * thing to press" rather than "this is a header". Restraint in the frame is
  * what makes the accents read as deliberate.
  *
+ * ⚠ IT CARRIES TWO DIFFERENT NAVIGATIONS NOW, one per shape of user, and the
+ * split is the whole of the shell redesign:
+ *
+ *   rep    the horizontal tab row at `md` and up (`DesktopNav`), with the
+ *          five-item thumb bar below it. Unchanged.
+ *   staff  a hamburger below `md` that opens the grouped drawer, and NOTHING
+ *          here at `md` and up — the groups are a permanent left sidebar
+ *          (`AppSidebar`, mounted by the layout) at that width.
+ *
+ * So an admin's tab row is gone from this file rather than hidden: fourteen
+ * reachable supervision routes in four named groups is a column, not a row, and
+ * a row of eight was what kept `/pending` and the three leads reports out of
+ * every menu in the app.
+ *
  * Sign-out lives here because reps have no Settings tab, so it has to be
  * reachable from every screen for everyone. It is the one control in this bar
  * that can answer back: a rep with a visit still open is refused and sent to
- * finish it, which is why it is its own client component.
+ * finish it, which is why it is its own client component. The bell sits beside
+ * it for all three roles — neither moved into the drawer or the More page,
+ * because a notification nobody passes is a notification nobody reads.
  */
 export function TopBar({
   name,
   role,
   showRole,
   items,
+  groups,
   notifications,
   showBell,
 }: {
@@ -51,7 +70,10 @@ export function TopBar({
   role: Role;
   /** Only true when a profile row actually loaded, so we never label a guess. */
   showRole: boolean;
+  /** The rep's flat tab row, drawn at `md` and up. Empty for staff. */
   items: NavItem[];
+  /** The grouped menu, for the staff drawer below `md`. Empty for a rep. */
+  groups: NavGroup[];
   /** What is currently due for this reader, computed in the layout. */
   notifications: NotificationItem[];
   /**
@@ -64,6 +86,15 @@ export function TopBar({
    */
   showBell: boolean;
 }) {
+  /*
+   * The one question this component asks about role, and it is about SHAPE
+   * rather than permission: a supervisor's menu is a sidebar and a drawer, a
+   * rep's is a tab row and a thumb bar. Which routes are in either is decided
+   * by `navItemsFor()` / `navGroupsFor()` on the server and enforced by
+   * `proxy.ts`; nothing here grants or hides a route.
+   */
+  const staff = role !== "rep";
+
   return (
     <header
       /*
@@ -76,7 +107,26 @@ export function TopBar({
       data-app-bar
       className="border-border bg-card sticky top-0 z-30 border-b"
     >
-      <div className="mx-auto flex h-14 w-full max-w-2xl items-center gap-3 px-4 md:h-16 md:max-w-6xl md:gap-6 md:px-6">
+      <div
+        className={cn(
+          "flex h-14 w-full items-center gap-3 px-4 md:h-16 md:gap-6 md:px-6",
+          /*
+            A supervisor's bar spans the window, because the sidebar under it is
+            flush to the left edge and a centred container would leave the
+            wordmark floating in the middle of the menu. A rep's keeps the
+            reading-width shell it has always had.
+          */
+          staff ? undefined : "mx-auto max-w-2xl md:max-w-6xl",
+        )}
+      >
+        {/*
+          The way into the grouped menu on a phone. First in the bar, left of
+          the brand, which is where a hamburger is looked for — and `md:hidden`
+          inside the component, so it disappears the moment the sidebar
+          appears.
+        */}
+        {staff && <NavDrawer groups={groups} roleLabel={ROLE_LABEL[role]} />}
+
         {/* Brand ---------------------------------------------------------- */}
         <div className="flex min-w-0 items-center gap-2.5">
           <Image
@@ -99,7 +149,8 @@ export function TopBar({
 
         <div className="flex-1" />
 
-        <DesktopNav items={items} />
+        {/* A rep's tab row. Staff get the sidebar at this width instead. */}
+        {!staff && <DesktopNav items={items} />}
 
         {/* Identity and exit ---------------------------------------------- */}
         <div className="flex shrink-0 items-center gap-2 md:gap-3">

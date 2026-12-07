@@ -25,7 +25,18 @@ export type NavIconName =
   | "report"
   | "leads"
   | "leads-report"
-  | "student-leads";
+  | "student-leads"
+  /*
+   * ⚠ THE UNION IS CLOSED, which is what makes a missing glyph a compile
+   * error in nav-icons.ts rather than an undefined component at runtime.
+   * These four arrived with the grouped sidebar: three routes that had never
+   * been in a bar and so had never needed an icon of their own, plus the rep
+   * bar's More.
+   */
+  | "leads-manage"
+  | "leads-targets"
+  | "student-leads-report"
+  | "more";
 
 export interface NavItem {
   href: string;
@@ -193,6 +204,268 @@ export const TEAM_LEAD_NAV: NavItem[] = [
    */
   { href: "/leads/report", label: "Leads", icon: "leads-report" },
 ];
+
+/* ------------------------------------------------------------------ */
+/* The grouped navigation — presentation only                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * A labelled run of nav items, for the sidebar and the rep's More page.
+ *
+ * ⚠ DERIVED, NOT A REPLACEMENT. The three flat arrays above stay the canonical
+ * route list for each role: `navItemsFor()` returns them, `proxy.ts` is keyed
+ * off the path lists further down, and `nav.test.ts` pins their lengths and
+ * contents. This structure is a SECOND VIEW of the same permission model, laid
+ * out for a desk — it changes where a link is drawn and never who may follow
+ * it.
+ *
+ * ⚠ A GROUP MAY NAME A ROUTE THAT IS NOT IN ITS ROLE'S FLAT ARRAY, and that is
+ * the whole reason it exists. The flat arrays are capped by what fits in a
+ * thumb bar — nine for a rep, eight for an admin — so routes a role can
+ * plainly reach ended up with no entry anywhere and were found only from a
+ * button inside another screen. A sidebar has room, so `/pending`,
+ * `/leads/report` and `/student-leads/report` get a line of their own for an
+ * admin without any of them becoming a tab.
+ *
+ * ⚠ WHAT IT MUST NEVER CONTAIN IS A ROUTE THE ROLE CANNOT REACH. A sidebar
+ * entry that 307s to "/" is worse than a missing one: the first looks broken,
+ * the second merely looks absent. `nav-groups.test.ts` walks every item of
+ * every group against `isAdminOnlyPath` / `isStaffOnlyPath` / `isRepOnlyPath`
+ * for exactly this, which is the same assertion `navItemsFor` already carries
+ * for the flat arrays.
+ *
+ * Sub-pages stay off it deliberately — `/leads/manage/targets`, `/data`,
+ * `/assign`, `/materials/manage`, Settings own Lead Management panel,
+ * `/team/hierarchy`, `/missed` and the per-report routes under `/activity` are
+ * all reached from inside their parent screen, exactly as before. A menu
+ * listing every route in the app is a sitemap, not navigation.
+ *
+ * (That panel is named rather than written as a path on purpose:
+ * `lead-status-campuses-schema.test.ts` asserts this file does not mention its
+ * route at all, because it needs no entry in any list — `/settings` is already
+ * in ADMIN_ONLY_PATHS and `matches()` is prefix-based.)
+ */
+export interface NavGroup {
+  label: string;
+  items: NavItem[];
+}
+
+/**
+ * The four rep routes that earn a place under a thumb.
+ *
+ * Home and Institutes because they are where a day starts and where the
+ * schools are; Log Activity because it is the one thing the app exists to do;
+ * Leads because a lead is a person to CALL, several times a day, from wherever
+ * the rep is standing. Everything else a rep has is one tap deeper under More,
+ * which is `REP_MORE_NAV` below.
+ */
+const REP_FIELDWORK: NavItem[] = [
+  { href: "/", label: "Home", icon: "dashboard" },
+  { href: "/institutes", label: "Institutes", icon: "institutes" },
+  { href: "/log", label: "Log Activity", icon: "log" },
+  { href: "/leads", label: "Leads", icon: "leads" },
+];
+
+/**
+ * What More holds, and why it is a list rather than five more tabs.
+ *
+ * `REP_NAV` is nine items because nine is what a 390px bar can draw at the
+ * 44px tap-target floor — and the comment on it says plainly that a tenth
+ * would break the rule rather than stretch it. The bar is five now, so the
+ * other five rep routes plus `/report` sit here: all six are screens a rep
+ * opens a few times a week rather than a few times an hour.
+ *
+ * ⚠ `/report` IS THE ONE ROUTE HERE THAT WAS IN NO BAR AT ALL. It was reached
+ * from Targets and from the admin Overview and nowhere else, which is exactly
+ * the orphaning this structure exists to fix. It is a rep's OWN activity;
+ * `/report` redirects an admin to `/team/report`, which is why it appears for
+ * this role and no other.
+ */
+export const REP_MORE_NAV: NavItem[] = [
+  { href: "/pending", label: "Pending Follow-ups", icon: "pending" },
+  { href: "/targets", label: "My Targets", icon: "weekly" },
+  { href: "/report", label: "Activity Report", icon: "report" },
+  { href: "/student-leads", label: "Student Leads", icon: "student-leads" },
+  { href: "/slabs", label: "Slabs", icon: "slabs" },
+  { href: "/materials", label: "Materials Library", icon: "materials" },
+];
+
+/**
+ * Where More lives.
+ *
+ * ⚠ IN NO PATH LIST, DELIBERATELY. It is inside the `(app)` group, so the
+ * layout's own `getCurrentUser()` is what gates it — the same gate every other
+ * signed-in screen has. It is not public, not an auth path, and not
+ * role-gated: it holds nothing but links, and every one of those links is
+ * gated where it lands. Adding it to a list would gate a menu rather than a
+ * screen, which would be the first place in this file where a permission
+ * answered a question about layout.
+ */
+export const MORE_PATH = "/more";
+
+/**
+ * The rep's bottom bar: exactly five, with Log Activity in the middle.
+ *
+ * FIVE, AND FIVE IS THE SHAPE RATHER THAN A CEILING. Nine tabs at 390px gave
+ * each about 43px with the label ellipsised to a few characters — legal by the
+ * letter of the 44px rule and unreadable in practice. Five gives each about
+ * 78px, a full word, and room for the centre item to be drawn as the elevated
+ * action it is: Log Activity is the one control the whole app is built around,
+ * so it is the one that does not look like a tab.
+ *
+ * More is a ROUTE and not a drawer for a reason: a rep mid-visit on a weak
+ * connection gets a page that works, with a back button, rather than a sheet
+ * whose state is lost by the first navigation.
+ */
+export const REP_BAR_NAV: NavItem[] = [
+  ...REP_FIELDWORK,
+  { href: MORE_PATH, label: "More", icon: "more" },
+];
+
+/**
+ * The sidebar, per role.
+ *
+ * The four group names are the client's: WORKSPACE is what you read, OUTREACH
+ * is the field pipeline, ADMISSIONS is the leads funnel, MANAGEMENT is the
+ * shared lists and the people. A rep gets the same structure under two names
+ * because their menu is a page rather than a sidebar, and the two halves are
+ * exactly the bar and the More list.
+ *
+ * ⚠ A TEAM LEAD'S GROUPS ARE NOT THE ADMIN'S WITH ROWS GREYED OUT. Settings,
+ * Slabs and Manage Leads are ABSENT, because `isAdminOnlyPath` turns a team
+ * lead away from Settings and `/leads/manage`, and deciding a slab set is
+ * admin-only (FO037). That is the same argument `TEAM_LEAD_NAV` above makes at
+ * length, applied to a wider list.
+ *
+ * ⚠ AND IT IS NOT A SECOND PERMISSION MODEL. The sidebar asks the same three
+ * matchers `proxy.ts` asks, via the test; nothing here grants anything.
+ */
+export const NAV_GROUPS: Record<Role, NavGroup[]> = {
+  /*
+   * The rep's two groups. Fieldwork is the bottom bar minus More; My workspace
+   * is what More opens. Written as groups anyway so `/more` renders from the
+   * same structure the sidebar does rather than from a list of its own.
+   */
+  rep: [
+    { label: "Fieldwork", items: REP_FIELDWORK },
+    { label: "My workspace", items: REP_MORE_NAV },
+  ],
+
+  admin: [
+    {
+      label: "Workspace",
+      items: [
+        { href: "/", label: "Overview", icon: "dashboard" },
+        { href: "/review", label: "Review", icon: "review" },
+        { href: "/activity", label: "Activity & Reports", icon: "report" },
+      ],
+    },
+    {
+      label: "Outreach",
+      items: [
+        { href: "/institutes", label: "Institutes", icon: "institutes" },
+        { href: "/targets", label: "Targets", icon: "weekly" },
+        /*
+         * ⚠ THE ROUTE THIS STRUCTURE WAS MOST NEEDED FOR. `/pending` left
+         * `REP_ONLY_PATHS` so an admin could read what the team still owes —
+         * both of its pages were written for them — but it never got a tab,
+         * because the bar was full. It was reachable only from the Overview's
+         * "Go to" list, which is a long way from "every institute still
+         * waiting on a follow-up". It gets a line here and stays off the bar.
+         */
+        { href: "/pending", label: "Follow-ups", icon: "pending" },
+      ],
+    },
+    {
+      label: "Admissions",
+      items: [
+        { href: "/leads/manage", label: "Manage Leads", icon: "leads-manage" },
+        {
+          href: "/leads/report/targets",
+          label: "Target vs Achievement",
+          icon: "leads-targets",
+        },
+        { href: "/leads/report", label: "Leads Report", icon: "leads-report" },
+        {
+          href: "/student-leads/report",
+          label: "Student Lead Report",
+          icon: "student-leads-report",
+        },
+      ],
+    },
+    {
+      label: "Management",
+      items: [
+        { href: "/team", label: "Team", icon: "team" },
+        { href: "/slabs", label: "Slabs", icon: "slabs" },
+        { href: "/materials", label: "Materials Library", icon: "materials" },
+        { href: "/settings", label: "Settings", icon: "settings" },
+      ],
+    },
+  ],
+
+  team_lead: [
+    {
+      label: "Workspace",
+      items: [
+        { href: "/", label: "Overview", icon: "dashboard" },
+        { href: "/review", label: "Review", icon: "review" },
+        { href: "/activity", label: "Activity", icon: "report" },
+      ],
+    },
+    {
+      label: "Outreach",
+      items: [
+        { href: "/institutes", label: "Institutes", icon: "institutes" },
+        { href: "/targets", label: "Targets", icon: "weekly" },
+        { href: "/pending", label: "Follow-ups", icon: "pending" },
+      ],
+    },
+    {
+      label: "Admissions",
+      items: [
+        /*
+         * ⚠ `/leads/report`, NEVER `/leads` — the same point TEAM_LEAD_NAV
+         * makes. The bare route is anchored in REP_ONLY_PATTERNS, so a team
+         * lead following it would be sent straight back to "/"; and if they
+         * were not, it would hand a supervisor the contact detail the client
+         * ruled out. There is no Manage Leads row either: `/leads/manage` is
+         * admin-only.
+         */
+        { href: "/leads/report", label: "Leads Report", icon: "leads-report" },
+        {
+          href: "/leads/report/targets",
+          label: "Target vs Achievement",
+          icon: "leads-targets",
+        },
+        {
+          href: "/student-leads/report",
+          label: "Student Lead Report",
+          icon: "student-leads-report",
+        },
+      ],
+    },
+    {
+      label: "Management",
+      items: [
+        { href: "/team", label: "Team", icon: "team" },
+        { href: "/materials", label: "Materials Library", icon: "materials" },
+      ],
+    },
+  ],
+};
+
+/**
+ * The grouped view, from the role to BEHAVE as.
+ *
+ * Same contract and same exhaustive switch as `navItemsFor()` above: a fourth
+ * role fails to compile here rather than falling through to a rep's menu. Pass
+ * `effectiveRole(user)`, so a profile that could not be read degrades to the
+ * rep's two groups rather than revealing a workspace.
+ */
+export function navGroupsFor(role: Role): NavGroup[] {
+  return NAV_GROUPS[role];
+}
 
 /**
  * Reachable without a session. Everything else redirects to /login.

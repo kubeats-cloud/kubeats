@@ -360,9 +360,16 @@
  */
 @media print {
   /* The shell. A fixed bottom bar would otherwise print on page one, over the
-     content, and the top bar would repeat nothing useful. */
+     content, and the top bar would repeat nothing useful.
+
+     `aside[data-app-sidebar]` is the supervisor's grouped menu, and it needs
+     its own line even though the nav inside it is already caught by the
+     selector above: the WRAPPER carries the width and the right-hand border,
+     so hiding only its contents leaves an empty 17rem column with a rule down
+     it and starts the report a third of the way across the sheet. */
   nav[aria-label="Primary"],
   header[data-app-bar],
+  aside[data-app-sidebar],
   .no-print {
     display: none !important;
   }

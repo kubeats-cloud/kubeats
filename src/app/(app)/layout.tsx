@@ -1,9 +1,10 @@
 import type { ReactNode } from "react";
 import { redirect } from "next/navigation";
 import { BottomNav } from "@/components/layout/bottom-nav";
+import { AppSidebar } from "@/components/layout/sidebar-nav";
 import { TopBar } from "@/components/layout/top-bar";
-import { effectiveRole, getCurrentUser, isAdmin } from "@/lib/auth";
-import { navItemsFor } from "@/lib/nav";
+import { effectiveRole, getCurrentUser } from "@/lib/auth";
+import { navGroupsFor, navItemsFor, REP_BAR_NAV } from "@/lib/nav";
 import { settled } from "@/lib/errors";
 import { bellFor } from "@/lib/notifications";
 
@@ -37,7 +38,28 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
   // guarantee isAdmin() gave when this took a boolean, now covering three
   // answers instead of two.
   const role = effectiveRole(user);
+
+  /*
+   * TWO SHELLS, CHOSEN ONCE, HERE.
+   *
+   * ⚠ `role !== "rep"` RATHER THAN `isAdmin(user)`, which is what the width
+   * below used to ask. A team lead is a supervisor who reads the same tables an
+   * admin does and was being handed the rep's reading-width column, so the
+   * Activity grid and the Review list arrived in a 672px box on a monitor. They
+   * get the admin's shell now, which is what "same shell, scoped" means: the
+   * LAYOUT follows the shape of the work, and the ROUTES follow the role.
+   *
+   * `effectiveRole()` is what this reads, so an unreadable profile still lands
+   * on the rep shell — a failed lookup must not reveal a workspace, which is
+   * the same reason the navigation asks the same question.
+   */
+  const staff = role !== "rep";
+
+  // Two views of one permission model: the flat per-role array is still the
+  // canonical route list and feeds the rep's tab row, while the grouped
+  // structure is what the sidebar and the drawer draw. See nav.ts.
   const items = navItemsFor(role);
+  const groups = navGroupsFor(role);
   const notice = PROFILE_NOTICE[user.profileStatus];
 
   /*
@@ -63,6 +85,35 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
     "layout:bell",
   );
 
+  /*
+   * ⚠ ONE `<main>`, WITH THE WIDTH AND THE PADDING ON IT, in both branches.
+   *
+   * The `@media print` block in globals.css resets `main { max-width: none;
+   * padding: 0 }` so a printout is not a narrow column up one side of an A4
+   * sheet — the rep's leads printout and the staff leads report both rely on
+   * it. Moving the cap onto an inner div would leave that rule resetting
+   * nothing, and the symptom would appear only on paper.
+   *
+   * Two shapes, not one stretched. A rep's screens are a phone column and stay
+   * one at any width; a supervisor's are worth the desk they are read at, so
+   * the shell opens up at `md` and the wide screens fill it with columns and
+   * tables. Form-shaped pages re-narrow themselves inside this with PageColumn.
+   *
+   * `pb-28` keeps the last element clear of the fixed bottom bar — which now
+   * exists for a rep only, so the supervisor's shell drops it.
+   */
+  const main = (
+    <main
+      className={
+        staff
+          ? "mx-auto w-full min-w-0 max-w-2xl flex-1 px-5 pt-6 pb-12 md:max-w-6xl md:px-6 md:pt-8 md:pb-16"
+          : "mx-auto w-full max-w-2xl flex-1 px-5 pt-6 pb-28 md:pt-8 md:pb-16"
+      }
+    >
+      {children}
+    </main>
+  );
+
   return (
     <div className="flex min-h-dvh flex-col">
       <TopBar
@@ -70,6 +121,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
         role={role}
         showRole={user.profileStatus === "ready"}
         items={items}
+        groups={groups}
         notifications={bell.items}
         showBell={role !== "admin"}
       />
@@ -82,26 +134,27 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
         </div>
       )}
 
-      {/*
-        Two shapes, not one stretched. A rep's screens are a phone column and
-        stay one at any width; an admin's are worth the desk they are read at,
-        so the shell opens up at `md` and the wide screens fill it with columns
-        and tables. Form-shaped pages re-narrow themselves inside this.
+      {staff ? (
+        /*
+          The sidebar is a SIBLING of main rather than a wrapper around it, so
+          `main` keeps the print reset above and the menu simply stops being
+          laid out when the print rules hide it. It is flush to the window's
+          left edge — which is why the app bar spans the window for staff — and
+          sticky under the bar, so a long table scrolls past a menu that stays
+          put.
+        */
+        <div className="flex min-w-0 flex-1">
+          <AppSidebar groups={groups} />
+          {main}
+        </div>
+      ) : (
+        main
+      )}
 
-        pb-28 keeps the last element clear of the fixed bottom bar, which only
-        exists below `md`.
-      */}
-      <main
-        className={
-          isAdmin(user)
-            ? "mx-auto w-full max-w-2xl flex-1 px-5 pt-6 pb-28 md:max-w-6xl md:px-6 md:pt-8 md:pb-16"
-            : "mx-auto w-full max-w-2xl flex-1 px-5 pt-6 pb-28 md:pt-8 md:pb-16"
-        }
-      >
-        {children}
-      </main>
-
-      <BottomNav items={items} />
+      {/* A rep's thumb bar: five items, Log Activity elevated in the middle.
+          Staff navigate from the sidebar at this width and the drawer below it,
+          so they get no bottom bar at all. */}
+      {!staff && <BottomNav items={REP_BAR_NAV} />}
     </div>
   );
 }

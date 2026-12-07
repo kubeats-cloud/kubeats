@@ -37,7 +37,27 @@ import { SIGN_OUT_READY } from "@/lib/sign-out-state";
  * unmounts all of this. `dismissed` is the second half of the condition and
  * exists only because `useActionState` has no reset; see below.
  */
-export function SignOutButton() {
+export function SignOutButton({
+  appearance = "icon",
+}: {
+  /**
+   * How the trigger is drawn, and NOTHING else.
+   *
+   * ⚠ IT CHANGES THE BUTTON, NEVER THE RULE. The refusal, the dialog, the
+   * named institute and the way back to the visit are identical in both
+   * shapes, because all four come from the server's answer and this component
+   * still knows nothing. The only thing a caller may choose is whether the
+   * control is the app bar's 36px glyph or a labelled full-width row.
+   *
+   * "row" exists for the rep's More page, which is a list of labelled rows and
+   * where an unlabelled icon would be the one item on the screen that does not
+   * say what it does. Reusing this component rather than posting the action
+   * from a second button is the point: a rep mid-visit must be refused from
+   * wherever they try to leave, and a second trigger is how one of them would
+   * quietly not be.
+   */
+  appearance?: "icon" | "row";
+} = {}) {
   const [state, formAction, isPending] = useActionState(
     signOutIfFinished,
     SIGN_OUT_READY,
@@ -56,18 +76,31 @@ export function SignOutButton() {
   return (
     <>
       <form action={formAction}>
-        <Button
-          type="submit"
-          variant="ghost"
-          size="icon"
-          className="text-muted-foreground hover:text-foreground size-9"
-          aria-label="Sign out"
-          title="Sign out"
-          disabled={isPending}
-          onClick={() => setDismissed(false)}
-        >
-          <LogOutIcon className="size-[18px]" aria-hidden />
-        </Button>
+        {appearance === "row" ? (
+          <Button
+            type="submit"
+            variant="outline"
+            className="h-11 w-full justify-start"
+            disabled={isPending}
+            onClick={() => setDismissed(false)}
+          >
+            <LogOutIcon className="size-4" aria-hidden />
+            Logout
+          </Button>
+        ) : (
+          <Button
+            type="submit"
+            variant="ghost"
+            size="icon"
+            className="text-muted-foreground hover:text-foreground size-9"
+            aria-label="Sign out"
+            title="Sign out"
+            disabled={isPending}
+            onClick={() => setDismissed(false)}
+          >
+            <LogOutIcon className="size-[18px]" aria-hidden />
+          </Button>
+        )}
       </form>
 
       <Dialog open={showBlock} onOpenChange={(next) => setDismissed(!next)}>
