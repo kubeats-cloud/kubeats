@@ -141,10 +141,15 @@ const TABLES = [
   /*
    * The Daily Field Activity grid (the Activity tab's fifth card). It has the
    * widest body of any table here — three sub-columns per day, so 95 of them
-   * over a month — and TWO frozen columns rather than one: `stickyFirstColumn`
-   * pins Rep Name and the grid pins Total Meetings itself at `left-40`, which
-   * the frame knows nothing about. It is on this list for the reason the list
-   * exists: a new table must not quietly ship the old inert header.
+   * over a month — and TWO frozen columns rather than one.
+   *
+   * ⚠ BOTH ARE THE FRAME'S NOW. It used to hand-pin Total Meetings with
+   * `sticky left-28 md:left-40`, paired by hand against `w-28 md:w-40` on the
+   * cell beside it — two independent literals that agreed only because
+   * somebody checked — and it never froze the BODY's Rep Name cell at all,
+   * because `stickyFirstColumn` only pinned the header corner and left
+   * `sticky left-0` to each table. `stickySecondColumn` and the central body
+   * freeze replace both halves; see the suite at the foot of this file.
    */
   "components/report/field-activity-table.tsx",
   "components/report/institute-presence-table.tsx",
@@ -232,6 +237,79 @@ describe("TableFrame — the bounded scroll box that makes a header stick", () =
     expect(frame).toContain("data-tone={tone}");
     expect(frame).toContain("data-sticky-first-column");
   });
+
+  /**
+   * ⚠ THE FLAG FREEZES THE BODY, NOT ONLY THE CORNER — and this is the half
+   * that was missing.
+   *
+   * `data-sticky-first-column` used to pin the header corner and set a
+   * z-index on the body's first cell, leaving `position: sticky; left: 0` to
+   * every table that wanted it. Eight remembered. Daily Field Activity did
+   * not, so its Rep Name column scrolled out from under a heading that stayed
+   * put — which is worse than no freeze at all, because the heading then
+   * labels the wrong data. Asserted here rather than in that one table's
+   * suite, because the fix is the shared recipe's.
+   */
+  it("freezes the body and footer first column, not just the header corner", () => {
+    expect(css).toContain(
+      ".table-frame[data-sticky-first-column] :is(tbody, tfoot) tr > :first-child",
+    );
+    const rule = css.slice(
+      css.indexOf(".table-frame[data-sticky-first-column] :is(tbody, tfoot)"),
+    );
+    const body = rule.slice(0, rule.indexOf("}"));
+    expect(body).toContain("position: sticky");
+    expect(body).toContain("left: 0");
+
+    // And the z-index still applies to EVERY frame, frozen or not, so an
+    // unfrozen table's first cell keeps its place on the shared ladder.
+    expect(css).toContain(".table-frame :is(tbody, tfoot) tr > :first-child");
+  });
+
+  /**
+   * ⚠ THE SECOND FROZEN COLUMN'S OFFSET IS DERIVED, NOT RESTATED.
+   *
+   * `--tf-col-2-left` is `--tf-col-1-w`, so the offset and the width it must
+   * match are one number with one definition. The pair it replaces —
+   * `w-28 md:w-40` on one cell and `left-28 md:left-40` on another — could
+   * only ever agree by hand, and the responsive step is where that failed.
+   */
+  it("derives the second frozen column's offset from the first one's width", () => {
+    expect(block).toContain("--tf-col-1-w:");
+    expect(block).toContain("--tf-col-2-w:");
+    expect(block).toMatch(/--tf-col-2-left:\s*var\(--tf-col-1-w\)/);
+
+    // The responsive step is a variable override, because a Tailwind `md:`
+    // utility cannot set a custom property on a cell the markup never names.
+    const media = css.slice(css.indexOf("@media (min-width: 48rem)"));
+    expect(media).toContain("--tf-col-1-w: 10rem");
+    expect(media).toContain("--tf-col-2-w: 6rem");
+  });
+
+  it("pins the second column on both axes, under every header row", () => {
+    expect(css).toContain(
+      '.table-frame[data-sticky-columns="2"] thead tr:first-child > th:nth-child(2)',
+    );
+    expect(css).toContain(
+      '.table-frame[data-sticky-columns="2"] :is(tbody, tfoot) tr > :nth-child(2)',
+    );
+
+    const z = (token: string) => {
+      const match = block.match(new RegExp(`${token}:\\s*(\\d+)`));
+      if (!match) throw new Error(`${token} is missing from .table-frame`);
+      return Number(match[1]);
+    };
+    // Above the scrolling body, below every header row — so a frozen count
+    // paints over the dates it scrolls past and under the dates' heading.
+    expect(z("--tf-col-z")).toBeLessThan(z("--tf-col-2-z"));
+    expect(z("--tf-col-2-z")).toBeLessThan(z("--tf-head-row-2-z"));
+
+    // Opt-in, and only alongside the first column: the offset is measured
+    // from it, so a second frozen column without a first is nonsense.
+    const frame = read("components/ui/table-frame.tsx");
+    expect(frame).toContain("stickySecondColumn");
+    expect(frame).toContain("stickyFirstColumn && stickySecondColumn");
+  });
 });
 
 describe("every live table renders inside the frame", () => {
@@ -277,8 +355,46 @@ describe("every live table renders inside the frame", () => {
     ]) {
       const source = read(path);
       expect(source, path).toMatch(/<TableFrame[^>]*stickyFirstColumn/);
+      /*
+       * ⚠ STILL ASSERTED, THOUGH THE FRAME NOW SUPPLIES IT. These eight carry
+       * their own `sticky left-0` and the shared rule declares exactly the
+       * same thing, so the two cannot disagree — and each cell also needs an
+       * OPAQUE background that varies per row (card, muted, secondary, plus
+       * the group hover tint), which no shared rule can choose for them. The
+       * utility is what keeps the pair of declarations together on the cell
+       * that needs both.
+       */
       expect(source, path).toContain("sticky left-0");
     }
+  });
+
+  /**
+   * ⚠ AND THE NINTH TABLE CARRIES NEITHER LITERAL, which is the point of the
+   * recipe. Daily Field Activity freezes two columns and hand-writes no
+   * offset, no width pair and no z-index: the frame's two flags do all of it.
+   */
+  it("leaves Daily Field Activity with no hand-written freeze at all", () => {
+    const source = read("components/report/field-activity-table.tsx");
+    expect(source).toMatch(/<TableFrame[\s\S]{0,160}stickyFirstColumn/);
+    expect(source).toMatch(/<TableFrame[\s\S]{0,160}stickySecondColumn/);
+
+    // Comments explain what was removed and why, so the absences are checked
+    // against the CODE rather than against the prose describing them.
+    const code = source
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/(^|[^:])\/\/.*$/gm, "$1");
+    expect(code).not.toContain("STICKY_TOTAL");
+    expect(code).not.toContain("left-28");
+    expect(code).not.toContain("md:left-40");
+    expect(code).not.toContain("z-[18]");
+    expect(code).not.toMatch(/\bz-10\b/);
+
+    // The widths come from the frame's variables, so the offset follows them.
+    expect(code).toContain("w-[var(--tf-col-1-w)]");
+    expect(code).toContain("w-[var(--tf-col-2-w)]");
+    // The p-0 cell plus inner span survives: it is what makes the first
+    // column exactly --tf-col-1-w wide, which the offset is measured from.
+    expect(code).toContain("p-0");
   });
 });
 

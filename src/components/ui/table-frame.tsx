@@ -26,9 +26,27 @@ import { cn } from "@/lib/utils";
  * through a sticky header; the CSS mixes each tint against the card colour so
  * the result is visually the same but fully opaque.
  *
- * `stickyFirstColumn` is for tables whose body's first cell is already sticky
- * horizontally: it pins the corner header on both axes at a z-index above both
- * header rows. Tables without a sticky first column leave it off.
+ * `stickyFirstColumn` FREEZES THE FIRST COLUMN OUTRIGHT — the corner header on
+ * both axes above both header rows, AND the body and footer cells beneath it.
+ * It used to do only the first half and leave `sticky left-0` to each table,
+ * which worked only for as long as every table remembered: Daily Field Activity
+ * did not, so its Rep Name column scrolled away under a header corner that
+ * stayed put, and the heading then labelled the wrong data. Tables that already
+ * carry `sticky left-0` are unchanged — identical declarations — and keep it,
+ * because each also needs an opaque background the frame cannot choose for them.
+ *
+ * `stickySecondColumn` freezes a SECOND column beside it, at
+ * `--tf-col-2-left` — which is defined as `--tf-col-1-w`, so the offset and
+ * the width it must match cannot drift apart. It only means anything alongside
+ * `stickyFirstColumn`, and only one table needs it: Daily Field Activity, whose
+ * Total Meetings column has to stay beside Rep Name across 95 columns of dates.
+ * Before this flag that table hand-pinned the column with `sticky left-28
+ * md:left-40` paired by hand against `w-28 md:w-40` on another cell.
+ *
+ * ⚠ THE FROZEN CELLS MUST BE `p-0` WITH AN INNER SPAN OF `--tf-col-1-w` /
+ * `--tf-col-2-w`. The second column's offset is measured from the first's
+ * width, so padding on the cell itself makes it wider than the variable says
+ * and the two columns overlap.
  */
 export type TableFrameTone = "muted" | "secondary" | "secondary-soft" | "card";
 
@@ -36,6 +54,7 @@ export function TableFrame({
   children,
   tone = "muted",
   stickyFirstColumn = false,
+  stickySecondColumn = false,
   framed = true,
   className,
   maxHeight,
@@ -43,8 +62,15 @@ export function TableFrame({
   children: React.ReactNode;
   /** Header surface. Matches the tint the table used before the frame existed. */
   tone?: TableFrameTone;
-  /** Pin the first header cell to the left edge as well as the top. */
+  /** Freeze the first column — header corner, body and footer. */
   stickyFirstColumn?: boolean;
+  /**
+   * Freeze a second column beside the first, at `--tf-col-2-left`.
+   *
+   * Meaningless on its own: the offset is measured from the first column's
+   * width, so this is ignored unless `stickyFirstColumn` is also set.
+   */
+  stickySecondColumn?: boolean;
   /** The table's own border. Off inside a Card, which already draws one. */
   framed?: boolean;
   className?: string;
@@ -60,6 +86,15 @@ export function TableFrame({
       )}
       data-tone={tone}
       data-sticky-first-column={stickyFirstColumn ? "" : undefined}
+      /*
+        A COUNT RATHER THAN A SECOND BOOLEAN ATTRIBUTE, so the CSS reads
+        `[data-sticky-columns="2"]` and a third frozen column would be a value
+        rather than a new attribute nobody thinks to look for. Gated on
+        `stickyFirstColumn` because the offset is measured from it.
+      */
+      data-sticky-columns={
+        stickyFirstColumn && stickySecondColumn ? "2" : undefined
+      }
       style={maxHeight ? { maxHeight } : undefined}
     >
       {children}

@@ -36,12 +36,15 @@ export function FieldActivityGrid({
   today,
   caption,
   filters,
+  tableClassName,
 }: {
   model: FieldActivityModel;
   /** The Asia/Kolkata calendar day, resolved on the server. */
   today: string;
   caption: string;
   filters: { campus?: string | null; teamLead?: string | null };
+  /** Straight through to the table's frame; see `field-activity-box.tsx`. */
+  tableClassName?: string;
 }) {
   const [scope, setScope] = useState<FieldDetailScope | null>(null);
 
@@ -52,6 +55,7 @@ export function FieldActivityGrid({
         today={today}
         caption={caption}
         onOpen={setScope}
+        className={tableClassName}
       />
       <FieldActivityPanel
         scope={scope}

@@ -234,6 +234,7 @@
    *
    * The whole z ladder lives here so the values cannot drift again:
    *   body's sticky first column   10
+   *   body's sticky second column  11  (two-column tables only; see below)
    *   second (sub-column) header   16
    *   first (band) header          17
    *   corner cell (both axes)      18
@@ -245,9 +246,32 @@
    */
   .table-frame {
     --tf-col-z: 10;
+    /* Between the first frozen column and the lowest header row, so a second
+     * frozen column paints over the scrolling body and under every header. */
+    --tf-col-2-z: 11;
     --tf-head-row-2-z: 16;
     --tf-head-row-1-z: 17;
     --tf-corner-z: 18;
+
+    /*
+     * THE TWO FROZEN COLUMNS' WIDTHS, AND THE OFFSET BETWEEN THEM.
+     *
+     * ⚠ CUSTOM PROPERTIES RATHER THAN TAILWIND UTILITIES, because the second
+     * column's `left` has to equal the first column's WIDTH exactly, and
+     * Tailwind cannot express that relationship: `w-28 md:w-40` on one cell
+     * and `left-28 md:left-40` on another are two independent literals that
+     * agree only by hand. They were, until one breakpoint was forgotten and
+     * the columns overlapped on every long name. Here the offset is DERIVED —
+     * `--tf-col-2-left` is `--tf-col-1-w` — so the pair cannot disagree, and
+     * the responsive step is one variable override below rather than four.
+     *
+     * Narrow on a phone on purpose: at 10rem + 6rem the frozen pair ate 256px
+     * of a 390px viewport and left room for barely one sub-column, which makes
+     * a date group unreadable.
+     */
+    --tf-col-1-w: 7rem;
+    --tf-col-2-w: 4rem;
+    --tf-col-2-left: var(--tf-col-1-w);
     /* Row 1's height, pinned so row 2's sticky offset is exact rather than a
      * guess. `ActivityGridTable` marks its two rows with `table-head-row-1/2`.
      * `+ 0.5px` is the half of the collapsed border that a row owns when it
@@ -305,10 +329,71 @@
     z-index: var(--tf-corner-z);
   }
 
-  /* Existing body/tfoot sticky cells keep their own `sticky left-0` position;
-   * this only puts them on the shared ladder, below every header row. */
+  /*
+   * ⚠ THE BODY'S FIRST COLUMN IS FROZEN HERE NOW, NOT BY EACH TABLE.
+   *
+   * This rule used to set the z-index ALONE and leave `position: sticky; left:
+   * 0` to every table that wanted it — so the flag pinned the header corner
+   * and the body column only looked frozen because eight tables happened to
+   * remember the two extra utilities. The ninth, Daily Field Activity, did
+   * not: its Rep Name column scrolled away underneath a header corner that
+   * stayed put, which is a worse bug than no freeze at all because the heading
+   * then labels the wrong data.
+   *
+   * The eight that already carry `sticky left-0` are unaffected — identical
+   * declarations — and they keep them, because each also needs an OPAQUE
+   * background that varies per row (card, muted, secondary, plus the group
+   * hover tint) and no shared rule can choose that for them.
+   */
+  .table-frame[data-sticky-first-column] :is(tbody, tfoot) tr > :first-child {
+    position: sticky;
+    left: 0;
+  }
+
+  /* Every frame's first body column sits on the shared ladder, below every
+   * header row, whether it is frozen or not. */
   .table-frame :is(tbody, tfoot) tr > :first-child {
     z-index: var(--tf-col-z);
+  }
+
+  /*
+   * A SECOND FROZEN COLUMN, for the one table that needs two.
+   *
+   * Opt-in via `data-sticky-columns="2"`, and it REQUIRES
+   * `data-sticky-first-column` — a second frozen column with a scrolling
+   * first one would be nonsense, and the offset is measured from the first.
+   *
+   * The first column must actually be `--tf-col-1-w` wide for the offset to
+   * land flush, which is what the `p-0` cell plus an inner span of exactly
+   * that width is for in `field-activity-table.tsx`. Put padding back on the
+   * cell and the two columns overlap.
+   */
+  .table-frame[data-sticky-columns="2"] thead tr:first-child > th:nth-child(2) {
+    left: var(--tf-col-2-left);
+    /* The same layer as the first corner: both are pinned on both axes, and
+     * they never overlap, so neither needs to win against the other. */
+    z-index: var(--tf-corner-z);
+  }
+  .table-frame[data-sticky-columns="2"] :is(tbody, tfoot) tr > :nth-child(2) {
+    position: sticky;
+    left: var(--tf-col-2-left);
+    z-index: var(--tf-col-2-z);
+  }
+
+  /*
+   * The `md:` step, as a variable override.
+   *
+   * It cannot be a Tailwind variant: these feed `left` on a cell the markup
+   * never names, and a custom property set by a `md:` utility would have to
+   * be set on the element that USES it. One media query here keeps the width
+   * and the offset moving together, which is the whole point of deriving one
+   * from the other above.
+   */
+  @media (min-width: 48rem) {
+    .table-frame {
+      --tf-col-1-w: 10rem;
+      --tf-col-2-w: 6rem;
+    }
   }
 }
 

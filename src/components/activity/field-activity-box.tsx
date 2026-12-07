@@ -72,6 +72,75 @@ const WIDE =
   "md:relative md:left-1/2 md:w-[72rem] md:max-w-[calc(100vw_-_17rem_-_4rem)] md:-translate-x-1/2";
 
 /**
+ * THE TABLE FILLS THE VIEWPORT, SO THE FRAME IS WHAT SCROLLS.
+ *
+ * ⚠ THE BUG THIS FIXES IS NOT A STICKY HEADER THAT FAILED TO STICK. The
+ * table's two-level header pins perfectly — to the frame, which is what
+ * `TableFrame` is for. The problem is that PAGE scroll then carried the whole
+ * frame upwards, under `ActivityToolbar` (z-20) and the app bar (z-30), both
+ * of which paint over a header living at z-16/17/18. The reader watched a
+ * correctly-pinned header slide behind the filters. A short table made it
+ * worse: with nothing to scroll internally the header never pinned at all.
+ *
+ * ⚠ AND THE FIX IS NOT `position: sticky` EITHER, which is the thing worth
+ * knowing before touching this line. A sticky box can only travel inside its
+ * containing block, and this column is the LAST child of the card — its
+ * bottom edge already sits on its parent's bottom edge, so it has exactly
+ * zero travel and `sticky` computes to nothing at all. Measured, not assumed:
+ * the column sat at `top: 0` instead of `top: 64px` at full page scroll with
+ * `md:sticky md:top-16` applied.
+ *
+ * WHAT ACTUALLY HOLDS IT is arithmetic. The column is exactly one viewport
+ * below the app bar (`100dvh - 4rem`) and it is the last thing on the page, so
+ * when the page is scrolled to the bottom the column lands precisely in the
+ * space under the bar — and the page cannot scroll past that, because there is
+ * nothing after it. The frame inside takes what the summary cards leave
+ * (`flex-1 min-h-0`), so from that point on every scroll is the frame's, where
+ * the header is already pinned. The header's distance from the top of the
+ * viewport therefore never falls below the app bar's height, at any scroll
+ * position. Verified in the browser at 1440x900: 854 → 626 → 398 → 170 px,
+ * against an app bar whose bottom edge is 65.
+ *
+ * ⚠ THE TOOLBAR IS OUTSIDE IT, AND UNPINNED AT `md`. Both were inside at
+ * first, which looked tidier and left the table a forty-pixel slit: the
+ * filters card alone is most of 300px, and a column holding the filters, the
+ * four summary cards AND the grid inside one viewport has nothing left for
+ * the grid. The two cannot both be pinned anyway — they would pin to the same
+ * `top-16` and the z-20 bar would paint over the table — and the header is
+ * the one the reader is trying to keep. Hence `md:static` on the toolbar.
+ *
+ * ⚠ `md:` ONLY, like the breakout it sits inside. On a phone the summary
+ * cards are most of the viewport, so a viewport-tall column would leave the
+ * table a slit for a second time; below 48rem this stays the single scrolling
+ * column it is today, where the frame's own height cap already gives the
+ * header something to pin against. This is a 95-column report read at a desk.
+ */
+const PINNED = "md:flex md:h-[calc(100dvh-4rem)] md:flex-col";
+
+/** The collapsible, passing the leftover height through to the frame. */
+const FILL_COL = "md:flex md:min-h-0 md:flex-1 md:flex-col";
+
+/**
+ * The frame itself — a flex ITEM, never a flex container.
+ *
+ * ⚠ NO `md:flex` HERE, DELIBERATELY. `.table-frame` is the horizontal
+ * scrollport and the table inside it is `w-max min-w-full`, i.e. deliberately
+ * WIDER than its box. Making the frame a flex container turns the table into
+ * a flex item that stretches to the frame's width instead, and the report
+ * stops scrolling sideways at all — which is the other half of this very fix.
+ *
+ * ⚠ `md:max-h-none` RELEASES THE FRAME'S OWN CAP, and without it this whole
+ * layout is pointless. `.table-frame` caps itself at
+ * `max(18rem, min(70vh, 100dvh - 18rem))` because it normally has to guess how
+ * much page is above it. Here it does not have to guess — the column measures
+ * exactly what is left — and the guess is SMALLER, so the frame came out 517px
+ * inside a 612px slot with 95px of dead space under it and a table scrolling
+ * for no reason. Below `md` the cap is still the only thing sizing the frame,
+ * which is why this is a variant and not a prop.
+ */
+const FILL_ITEM = "md:max-h-none md:min-h-0 md:flex-1";
+
+/**
  * Where the grid's Download Excel points.
  *
  * `fa_range=custom` with the ALREADY-RESOLVED dates, so the route reaches the
@@ -161,7 +230,7 @@ export function FieldActivityBox({
 
   return (
     <div className={WIDE}>
-      <ActivityToolbar>
+      <ActivityToolbar className="md:static">
         <FieldActivityFilters
           preset={preset}
           from={from}
@@ -221,7 +290,7 @@ export function FieldActivityBox({
       {!result.ok ? (
         <ErrorState message={result.error} />
       ) : (
-        <>
+        <div className={PINNED}>
           <p className="text-muted-foreground mb-3 text-xs">
             {FIELD_RANGE_LABELS[preset]} · {formatDate(from)} – {formatDate(to)} ·{" "}
             {result.model.dates.length} day
@@ -249,10 +318,16 @@ export function FieldActivityBox({
             />
           </div>
 
-          <CollapsibleSection label="the Daily Field Activity table">
+          <CollapsibleSection
+            label="the Daily Field Activity table"
+            className={FILL_COL}
+            contentClassName={FILL_COL}
+          >
             <FieldActivityGrid
               model={result.model}
               today={today}
+              /* The frame takes the height the summary cards leave. */
+              tableClassName={FILL_ITEM}
               caption={`Meetings, first check-in and last check-out per rep per day, ${from} to ${to}`}
               /*
                * The report's OWN filter values, unchanged, so a Total
@@ -269,7 +344,7 @@ export function FieldActivityBox({
             with no meetings shows the rep&rsquo;s recorded status where there is
             one, because missing meeting activity is not the same as absence.
           </p>
-        </>
+        </div>
       )}
     </div>
   );

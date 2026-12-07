@@ -506,30 +506,67 @@ describe("the Daily Field Activity table", () => {
   });
 
   /**
-   * ⚠ THE SECOND FROZEN COLUMN'S OFFSET DEPENDS ON THE FIRST ONE'S EXACT
-   * WIDTH. The name cell carries no padding of its own and an inner span of
-   * exactly `w-40` instead, so the cell is 10rem wide whatever the rep is
-   * called — and `left-40` on Total Meetings lands flush against it. Put the
-   * padding back on the cell and the two columns overlap on every long name.
+   * ⚠ BOTH FROZEN COLUMNS ARE THE FRAME'S, AND THE OFFSET IS NO LONGER A
+   * LITERAL TO KEEP IN STEP.
+   *
+   * This used to compare two hand-written strings: `NAME_W` of `w-28 md:w-40`
+   * against `STICKY_TOTAL` of `sticky left-28 md:left-40`, because nothing but
+   * a test could stop one breakpoint being updated without the other.
+   * `--tf-col-2-left` is now DEFINED as `--tf-col-1-w` in the frame's own
+   * recipe, so the width and the offset are one number and the pairing cannot
+   * come apart. What is left to assert here is that this table asks the frame
+   * for both columns and hand-writes neither.
    */
-  it("freezes Rep Name and Total Meetings together, with a matching offset", () => {
-    /*
-     * The widths and the offset must agree at EVERY breakpoint, so they are
-     * compared as strings rather than eyeballed: `w-28 md:w-40` has to pair
-     * with `left-28 md:left-40`, or the second frozen column overlaps the
-     * first on whichever breakpoint was forgotten.
-     */
-    const nameW = /const NAME_W = "([^"]+)"/.exec(fieldTable)?.[1] ?? "";
-    const stickyTotal = /const STICKY_TOTAL = "([^"]+)"/.exec(fieldTable)?.[1] ?? "";
-    expect(nameW).not.toBe("");
-    expect(stickyTotal).toBe(
-      `sticky ${nameW.split(" ").map((c) => c.replace(/\bw-/, "left-").replace("md:w-", "md:left-")).join(" ")}`,
-    );
+  it("asks the frame for both frozen columns rather than pinning one itself", () => {
+    expect(fieldTable).toMatch(/<TableFrame[\s\S]{0,200}stickyFirstColumn/);
+    expect(fieldTable).toMatch(/<TableFrame[\s\S]{0,200}stickySecondColumn/);
 
-    // Header corner, body cell, footer cell — all three, or the column tears
-    // apart halfway down a scroll.
-    expect(fieldTable.match(/STICKY_TOTAL,/g) ?? []).toHaveLength(3);
+    // The widths are the frame's variables, which is what makes the offset
+    // follow them — including across the responsive step.
+    expect(fieldTable).toContain('const NAME_W = "w-[var(--tf-col-1-w)]"');
+    expect(fieldTable).toContain('const TOTAL_W = "w-[var(--tf-col-2-w)]"');
+
+    /*
+     * ⚠ ASSERTED AGAINST THE CODE, NOT THE COMMENTS. The header still names
+     * the literals it dropped, and explains why they were a trap — so a bare
+     * `not.toContain` would fail on the very sentence promising they are
+     * gone. The same strip `sign-out-guard.test.ts` uses, for the same reason.
+     */
+    const code = fieldTable
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/(^|[^:])\/\/.*$/gm, "$1");
+    expect(code).not.toContain("STICKY_TOTAL");
+    expect(code).not.toContain("left-28");
+    expect(code).not.toContain("md:left-40");
+    expect(code).not.toContain("z-[18]");
+
+    // The p-0 cell plus inner span is the half of the old recipe that is still
+    // load-bearing: it makes the first column exactly `--tf-col-1-w` wide,
+    // which the second column's `left` is measured from. Six of them: both
+    // frozen cells in each of the header, a body row and the footer.
+    expect(code.match(/p-0/g) ?? []).toHaveLength(6);
     expect(fieldTable).toContain("truncate");
+  });
+
+  /**
+   * ⚠ THE BODY'S REP NAME CELL IS FROZEN, WHICH IT WAS NOT.
+   *
+   * `stickyFirstColumn` pinned the header corner and nothing beneath it, so
+   * this table's name column scrolled sideways out from under its own heading
+   * — worse than no freeze at all, because the heading then labels the wrong
+   * data. The freeze is the shared rule's now, so what this asserts is that
+   * the cells are still shaped to receive it: first in their row, and OPAQUE,
+   * because a translucent background lets the columns scrolling underneath
+   * show through a frozen cell.
+   */
+  it("freezes the body Rep Name cell, opaque, as the first cell in its row", () => {
+    expect(fieldTable).toMatch(/<th scope="row" className="bg-card[^"]*p-0"/);
+    // The footer's matching cell, solid rather than tinted for the same reason.
+    expect(fieldTable).toMatch(/<th scope="row" className="bg-secondary[^"]*"/);
+    // And the shared recipe that supplies the freeze to both of them.
+    expect(read("src/app/globals.css")).toContain(
+      ".table-frame[data-sticky-first-column] :is(tbody, tfoot) tr > :first-child",
+    );
   });
 
   it("marks today in brand colour rather than tinting a sticky header cell", () => {

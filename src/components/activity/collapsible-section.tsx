@@ -20,6 +20,8 @@ export function CollapsibleSection({
   defaultCollapsed = false,
   showLabel,
   hideLabel,
+  className,
+  contentClassName,
   children,
 }: {
   /** What the region is, for the toggle's own label — "the Pipeline table". */
@@ -29,6 +31,19 @@ export function CollapsibleSection({
   /** Wording for the two states, when "Show/Minimise {label}" does not fit. */
   showLabel?: string;
   hideLabel?: string;
+  /** The wrapper's own classes. Daily Field Activity makes it a flex column. */
+  className?: string;
+  /**
+   * Classes for the region that holds `children`.
+   *
+   * ⚠ APPLIED ONLY WHILE EXPANDED, and that is not a convenience. The region
+   * is hidden with the `hidden` ATTRIBUTE, whose `display: none` comes from
+   * the UA stylesheet and loses to any `display` utility a caller passes —
+   * so a caller asking for `flex` here would silently make "Minimise" stop
+   * minimising. Dropping the classes when collapsed keeps `hidden` the only
+   * thing deciding visibility.
+   */
+  contentClassName?: string;
   children: React.ReactNode;
 }) {
   // One bit of state either way; `defaultCollapsed` decides only how it reads
@@ -38,11 +53,11 @@ export function CollapsibleSection({
   const collapsed = defaultCollapsed ? !toggled : toggled;
 
   return (
-    <div>
+    <div className={className}>
       <Button
         type="button"
         variant="outline"
-        className="mb-2 h-9"
+        className="mb-2 h-9 self-start"
         onClick={() => setToggled((value) => !value)}
         aria-expanded={!collapsed}
       >
@@ -55,7 +70,9 @@ export function CollapsibleSection({
           ? showLabel ?? `Show ${label}`
           : hideLabel ?? `Minimise ${label}`}
       </Button>
-      <div hidden={collapsed}>{children}</div>
+      <div hidden={collapsed} className={collapsed ? undefined : contentClassName}>
+        {children}
+      </div>
     </div>
   );
 }

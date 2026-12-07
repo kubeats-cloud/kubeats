@@ -25,15 +25,24 @@ import {
  * `--tf-corner-z` > `--tf-head-row-1-z` > `--tf-head-row-2-z` > `--tf-col-z`.
  * Re-deriving any of that here would be a second, drifting copy.
  *
- * ⚠ WHAT IT ADDS IS THE SECOND FROZEN COLUMN. `stickyFirstColumn` pins Rep
- * Name; Total Meetings has to be pinned by hand because the frame knows about
- * one column, not two. That is what `NAME_W` and `STICKY_TOTAL` below are for,
- * and they are a PAIR: the name cell carries NO padding of its own and an
- * inner span of exactly `NAME_W` instead, so the cell is that width whatever
- * the rep is called — and `STICKY_TOTAL`'s matching `left-` offset therefore
- * lands flush against it rather than one character-width out. Put the padding
- * back on the cell, or change one of the two without the other, and the
- * columns overlap on every long name.
+ * ⚠ BOTH FROZEN COLUMNS ARE THE FRAME'S NOW. `stickyFirstColumn` freezes Rep
+ * Name — header corner, body and footer — and `stickySecondColumn` freezes
+ * Total Meetings beside it. Neither is pinned here.
+ *
+ * It used to be: this file hand-pinned the second column with
+ * `sticky left-28 md:left-40` and paired it BY HAND against `w-28 md:w-40` on
+ * the first, two independent literals that agreed only because somebody
+ * checked. It also never froze the BODY's Rep Name cell at all — the frame's
+ * flag pinned the header corner and nothing else, so the name column scrolled
+ * out from under its own heading while the heading stayed put.
+ *
+ * What survives of that recipe is the part that is still load-bearing: the
+ * frozen cells carry NO padding of their own and an inner span of exactly
+ * `--tf-col-1-w` / `--tf-col-2-w` instead, so each cell is that width whatever
+ * the rep is called. The frame derives the second column's `left` from
+ * `--tf-col-1-w`, so the offset follows the width — including across the
+ * responsive step, which is one media query in globals.css rather than four
+ * literals here. Put padding back on either cell and the columns overlap.
  *
  * ⚠ EVERY MEETINGS FIGURE IS A DOOR, AND A ZERO IS NOT. Four kinds of number
  * open the drill-down — a rep's Total, a rep × date cell, the grand total and
@@ -56,19 +65,21 @@ import {
  */
 
 /**
- * The frozen name column's exact width. See the header.
+ * The frozen columns' widths, read from the frame rather than restated.
  *
- * ⚠ NARROWER ON A PHONE, AND `STICKY_TOTAL` HAS TO MOVE WITH IT. At 10rem the
- * two frozen columns ate 256px of a 390px viewport and left room for barely
- * one sub-column, which makes a date group unreadable. 7rem + 4rem leaves
- * about 214px to scroll through instead. The `md:` variants restore the roomy
- * desktop widths.
+ * ⚠ THE SAME VARIABLE THE FRAME OFFSETS THE SECOND COLUMN BY. `--tf-col-2-left`
+ * is defined as `--tf-col-1-w` in globals.css, so this span's width and that
+ * column's `left` are one number with one definition — which is what the old
+ * `w-28 md:w-40` / `left-28 md:left-40` pair could never be.
+ *
+ * The responsive step lives there too: at 10rem + 6rem the two frozen columns
+ * ate 256px of a 390px viewport and left room for barely one sub-column, which
+ * makes a date group unreadable, so the phone gets 7rem + 4rem and about 214px
+ * to scroll through. One media query, both widths, and the offset follows.
  */
-const NAME_W = "w-28 md:w-40";
+const NAME_W = "w-[var(--tf-col-1-w)]";
 /** Total Meetings' own width, and where the frozen pair ends. */
-const TOTAL_W = "w-16 md:w-24";
-/** Exactly `NAME_W`, as a left offset. Change one and you must change both. */
-const STICKY_TOTAL = "sticky left-28 md:left-40";
+const TOTAL_W = "w-[var(--tf-col-2-w)]";
 
 const headCell = "px-3 py-2 text-xs";
 const cell = "px-3 py-2 text-sm";
@@ -116,6 +127,7 @@ export function FieldActivityTable({
   today,
   caption,
   onOpen,
+  className,
 }: {
   model: FieldActivityModel;
   /**
@@ -135,12 +147,24 @@ export function FieldActivityTable({
    * would pass — the table stays correct and simply offers no doors.
    */
   onOpen: ((scope: FieldDetailScope) => void) | null;
+  /**
+   * Passed to the frame, and used for one thing: letting the box above size
+   * this table to the viewport so the FRAME is what the reader scrolls. See
+   * `field-activity-box.tsx` — a frame carried up the page by page-scroll
+   * takes its own pinned header under the toolbar with it.
+   */
+  className?: string;
 }) {
   const groups = buildColumnGroups(model, today);
   const columnCount = 2 + groups.length * FIELD_SUB_COLUMNS.length;
 
   return (
-    <TableFrame tone="secondary" stickyFirstColumn className="bg-card">
+    <TableFrame
+      tone="secondary"
+      stickyFirstColumn
+      stickySecondColumn
+      className={cn("bg-card", className)}
+    >
       <table className="w-max min-w-full border-collapse text-left">
         <caption className="sr-only">{caption}</caption>
 
@@ -149,8 +173,8 @@ export function FieldActivityTable({
             {/*
               rowSpan 2, so the two frozen columns span both header rows and
               read as one heading rather than a heading over a blank cell. The
-              frame's own rule gives this first one `left: 0` and the corner
-              z-index; the next one is pinned here.
+              frame pins BOTH — `left: 0` and the corner z-index on the first,
+              `left: var(--tf-col-2-left)` and the same layer on the second.
             */}
             <th
               scope="col"
@@ -162,10 +186,7 @@ export function FieldActivityTable({
             <th
               scope="col"
               rowSpan={2}
-              className={cn(
-                STICKY_TOTAL,
-                "border-border bg-secondary z-[18] border-l p-0 font-semibold tracking-wide uppercase",
-              )}
+              className="border-border bg-secondary border-l p-0 font-semibold tracking-wide uppercase"
             >
               <span className={cn("block text-right", TOTAL_W, headCell)}>
                 Total Meetings
@@ -250,12 +271,7 @@ export function FieldActivityTable({
                     {rep.repName}
                   </span>
                 </th>
-                <td
-                  className={cn(
-                    STICKY_TOTAL,
-                    "border-border bg-card group-hover:bg-accent/40 z-10 border-l p-0",
-                  )}
-                >
+                <td className="border-border bg-card group-hover:bg-accent/40 border-l p-0">
                   <span
                     className={cn(
                       "block text-right font-semibold tabular-nums",
@@ -398,12 +414,7 @@ export function FieldActivityTable({
                 All reps
               </span>
             </th>
-            <td
-              className={cn(
-                STICKY_TOTAL,
-                "border-border bg-secondary z-10 border-l p-0",
-              )}
-            >
+            <td className="border-border bg-secondary border-l p-0">
               <span className={cn("block text-right tabular-nums", TOTAL_W, cell)}>
                 {/*
                   ⚠ A TOTAL OPENS A MULTI-REP PANEL — `rep: null`, which the
