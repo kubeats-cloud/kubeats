@@ -2,6 +2,12 @@
 
 import * as React from "react";
 import { CheckIcon, ChevronsUpDownIcon, SearchIcon } from "lucide-react";
+import {
+  commitThenClose,
+  isTapGesture,
+  keepsComboboxOpen,
+  type OutsideInteraction,
+} from "@/components/ui/combobox-interaction";
 import { Input } from "@/components/ui/input";
 import {
   Popover,
@@ -44,6 +50,19 @@ import { cn } from "@/lib/utils";
  * NO VIRTUALISATION. A substring filter over a few hundred rows is a `useMemo`
  * and a paint; windowing would be a dependency and a scroll-restoration bug in
  * exchange for nothing measurable. Revisit in the thousands.
+ *
+ * ⚠ THE SHEET DOES NOT AUTOFOCUS ITS SEARCH FIELD AND MUST NOT START AGAIN.
+ * That one prop is what made every picker in the app — Institute, Purpose,
+ * Program, Status, the rep switcher — dismiss with nothing selected on a
+ * phone: the keyboard came up with the sheet, `svh` kept the panel pinned to
+ * the unshrunk layout viewport behind it, and a tap aimed at an option landed
+ * on the overlay and dismissed the layer before `onPointerDown` committed. The
+ * popover KEEPS it, because a mouse desktop has no keyboard overlay to move
+ * anything. Each `autoFocus` site below carries the half of that reasoning it
+ * is responsible for, and `combobox-interaction.ts` holds the three decisions
+ * that back it up — the dismiss predicate, the commit-before-close order, and
+ * the tap-versus-scroll test that keeps a finger dragging the list from
+ * selecting the row it started on.
  */
 
 export interface ComboboxOption {
@@ -196,6 +215,10 @@ function keyHandler({
  * that looks perfect, carries the right ARIA, and does nothing at all when
  * clicked. That is exactly what shipped here until it was opened in a browser.
  *
+ * The shell's OWN `ref` rides the same path. Radix's Slot composes it with the
+ * one it is already passing, so the dismiss guard can ask "was this the
+ * trigger?" without the width measurement losing its ref — see `useShell`.
+ *
  * Spread FIRST so the explicit attributes below win: Radix's Popover.Trigger
  * would otherwise label this `aria-haspopup="dialog"` and point aria-controls
  * at the popover element, when the thing being controlled is the listbox.
@@ -255,6 +278,8 @@ function SearchBox({
   onKeyDown,
   placeholder,
   autoFocus,
+  onCompositionStart,
+  onCompositionEnd,
 }: {
   listboxId: string;
   activeId: string | undefined;
@@ -263,6 +288,8 @@ function SearchBox({
   onKeyDown: (event: React.KeyboardEvent) => void;
   placeholder: string;
   autoFocus?: boolean;
+  onCompositionStart?: () => void;
+  onCompositionEnd?: () => void;
 }) {
   return (
     <div className="relative">
@@ -283,6 +310,11 @@ function SearchBox({
         value={query}
         onChange={(event) => setQuery(event.target.value)}
         onKeyDown={onKeyDown}
+        // An IME composition is a keyboard transition in flight: committing a
+        // candidate moves focus, which the dismissable layer would otherwise
+        // read as the rep leaving. See `combobox-interaction.ts`.
+        onCompositionStart={onCompositionStart}
+        onCompositionEnd={onCompositionEnd}
       />
     </div>
   );
@@ -312,6 +344,20 @@ function OptionList({
   className?: string;
 }) {
   const ref = React.useRef<HTMLUListElement>(null);
+
+  /**
+   * Where the finger landed, and on which row.
+   *
+   * One ref for the whole list: a rep has one thumb, and the row is recorded
+   * alongside the point so a lift that somehow arrives on a different row
+   * cannot commit it.
+   */
+  const press = React.useRef<{
+    id: number;
+    x: number;
+    y: number;
+    value: string;
+  } | null>(null);
 
   // Keep the highlight on screen when it is moved by the keyboard. "nearest"
   // so a list already showing the row does not jump.
@@ -350,11 +396,59 @@ function OptionList({
             data-index={index}
             role="option"
             aria-selected={selected}
-            // Pointer down rather than click: click fires after the popover has
-            // already begun closing on blur, which loses the selection.
+            /*
+             * A MOUSE commits on pointer DOWN, and that has not changed: click
+             * fires after the popover has already begun closing on blur, which
+             * loses the selection. A mouse cannot pan a list, so there is no
+             * second gesture to tell it apart from.
+             */
             onPointerDown={(event) => {
+              if (event.pointerType === "mouse") {
+                event.preventDefault();
+                choose(option);
+                return;
+              }
+              /*
+               * ⚠ A FINGER DOES NOT. Committing on pointerdown meant the
+               * instant a thumb touched the list — so a rep dragging to scroll
+               * forty-seven institutes selected the row they started the drag
+               * on and the sheet closed holding the wrong school. Record where
+               * the finger landed and decide on the lift instead.
+               *
+               * No preventDefault here either: suppressing the default on a
+               * touch pointerdown is how you stop the list scrolling at all.
+               */
+              press.current = {
+                id: event.pointerId,
+                x: event.clientX,
+                y: event.clientY,
+                value: option.value,
+              };
+            }}
+            onPointerUp={(event) => {
+              const started = press.current;
+              press.current = null;
+              if (!started) return;
+              if (started.id !== event.pointerId) return;
+              if (started.value !== option.value) return;
+              // Travelled too far to be a tap: that was a scroll, and a scroll
+              // chooses nothing.
+              if (
+                !isTapGesture(started, { x: event.clientX, y: event.clientY })
+              ) {
+                return;
+              }
               event.preventDefault();
               choose(option);
+            }}
+            /*
+             * Chrome fires this the moment it takes the gesture over for
+             * scrolling, which is the common case and the cheapest signal —
+             * the slop test above is what covers a slow drag it has not yet
+             * claimed.
+             */
+            onPointerCancel={() => {
+              press.current = null;
             }}
             onPointerMove={() => setActive(index)}
             className={cn(
@@ -393,10 +487,18 @@ function useShell({ options, value, onSelect, idPrefix }: ShellProps) {
   const state = useComboboxState(options, value);
   const listboxId = `${idPrefix}-listbox`;
 
+  /**
+   * COMMIT FIRST, CLOSE SECOND — `commitThenClose` is where the order is
+   * stated and tested. Closing first let a dismissal landing in the same tick
+   * pre-empt the selection, which on a phone is every tick.
+   */
   const choose = React.useCallback(
     (option: ComboboxOption) => {
-      state.setOpen(false);
-      onSelect(option.value);
+      commitThenClose({
+        value: option.value,
+        onSelect,
+        close: () => state.setOpen(false),
+      });
     },
     [onSelect, state],
   );
@@ -416,6 +518,76 @@ function useShell({ options, value, onSelect, idPrefix }: ShellProps) {
   return { ...state, listboxId, choose, onKeyDown, selected, activeId };
 }
 
+/**
+ * The dismiss guard, and the two elements it needs to be able to recognise.
+ *
+ * ⚠ SEPARATE FROM `useShell` BECAUSE OF THE REFS, not for tidiness. The
+ * `react-hooks/refs` lint rule cannot tell a ref apart from its neighbours
+ * once one is a property of a returned object, so folding these into
+ * `useShell` makes every `shell.open` read in both shells an error. Returning
+ * the refs from their own hook and destructuring them at the call site keeps
+ * the rule able to see what it is looking at.
+ *
+ * The trigger's ref rides `...rest` through Radix's `asChild` clone — the same
+ * path `Trigger`'s comment describes for onClick — and Slot composes it with
+ * the one Radix is already passing, so the width measurement is unaffected.
+ * The content's is the portalled panel, which holds both the search field and
+ * the option list.
+ */
+function useDismissGuard() {
+  const triggerRef = React.useRef<HTMLButtonElement | null>(null);
+  const contentRef = React.useRef<HTMLDivElement | null>(null);
+  const composingRef = React.useRef(false);
+
+  /**
+   * Refuse a dismissal that is not a real outside tap.
+   *
+   * Handed to `onInteractOutside` / `onPointerDownOutside` / `onFocusOutside`
+   * on both shells. It reads `event.detail.originalEvent.type` rather than the
+   * synthetic wrapper's, because the decision turns on whether this was a
+   * deliberate press or the browser moving focus while a keyboard closes —
+   * which the wrapper's own type cannot tell you.
+   */
+  const guardDismiss = React.useCallback(
+    (event: {
+      detail: { originalEvent: Event };
+      preventDefault: () => void;
+    }) => {
+      const original = event.detail.originalEvent;
+      const interaction: OutsideInteraction = {
+        type: original.type,
+        target: original.target,
+        composing: composingRef.current,
+      };
+      if (
+        keepsComboboxOpen(interaction, {
+          trigger: triggerRef.current,
+          content: contentRef.current,
+        })
+      ) {
+        event.preventDefault();
+      }
+    },
+    [],
+  );
+
+  /** Only the flag moves — a composition never touches `open` or the query. */
+  const onCompositionStart = React.useCallback(() => {
+    composingRef.current = true;
+  }, []);
+  const onCompositionEnd = React.useCallback(() => {
+    composingRef.current = false;
+  }, []);
+
+  return {
+    triggerRef,
+    contentRef,
+    guardDismiss,
+    onCompositionStart,
+    onCompositionEnd,
+  };
+}
+
 function ComboboxPopover(props: ShellProps) {
   const {
     placeholder = "Select…",
@@ -427,6 +599,13 @@ function ComboboxPopover(props: ShellProps) {
     value,
   } = props;
   const shell = useShell(props);
+  const {
+    triggerRef,
+    contentRef,
+    guardDismiss,
+    onCompositionStart,
+    onCompositionEnd,
+  } = useDismissGuard();
 
   return (
     <Popover
@@ -435,6 +614,7 @@ function ComboboxPopover(props: ShellProps) {
     >
       <PopoverTrigger asChild>
         <Trigger
+          ref={triggerRef}
           listboxId={shell.listboxId}
           open={shell.open}
           label={label}
@@ -444,9 +624,26 @@ function ComboboxPopover(props: ShellProps) {
         />
       </PopoverTrigger>
       <PopoverContent
+        ref={contentRef}
         className="w-(--radix-popover-trigger-width) min-w-64 p-2"
         // Focus belongs in the search field, not on the first option.
         onOpenAutoFocus={(event) => event.preventDefault()}
+        /*
+         * The dismiss guard. Non-modal, so this layer closes on FOCUS moving
+         * out as well as on a press out — and the autofocused field below is
+         * what makes that reachable: a browser parking focus on <body> while a
+         * keyboard or an IME transition settles would close the picker between
+         * the rep pressing an option and the press committing.
+         *
+         * Both hooks, deliberately. `onInteractOutside` sees pointer and focus
+         * alike and is the one that matters; `onPointerDownOutside` is named
+         * separately so a Radix change that stops composing them cannot
+         * silently drop half the guard. Escape goes nowhere near either, and a
+         * real outside click still closes — see `combobox-interaction.ts`.
+         */
+        onInteractOutside={guardDismiss}
+        onPointerDownOutside={guardDismiss}
+        onFocusOutside={guardDismiss}
       >
         <SearchBox
           listboxId={shell.listboxId}
@@ -455,6 +652,13 @@ function ComboboxPopover(props: ShellProps) {
           setQuery={shell.setQuery}
           onKeyDown={shell.onKeyDown}
           placeholder={searchPlaceholder}
+          onCompositionStart={onCompositionStart}
+          onCompositionEnd={onCompositionEnd}
+          /*
+           * KEPT, and only here. A mouse desktop has no keyboard overlay, so
+           * nothing moves when the field takes focus and type-to-search is the
+           * right first action. The sheet below is the opposite case.
+           */
           autoFocus
         />
         <div className="mt-1">
@@ -487,6 +691,13 @@ function ComboboxSheet(props: ShellProps) {
     value,
   } = props;
   const shell = useShell(props);
+  const {
+    triggerRef,
+    contentRef,
+    guardDismiss,
+    onCompositionStart,
+    onCompositionEnd,
+  } = useDismissGuard();
 
   return (
     <Sheet
@@ -495,6 +706,7 @@ function ComboboxSheet(props: ShellProps) {
     >
       <SheetTrigger asChild>
         <Trigger
+          ref={triggerRef}
           listboxId={shell.listboxId}
           open={shell.open}
           label={label}
@@ -504,6 +716,7 @@ function ComboboxSheet(props: ShellProps) {
         />
       </SheetTrigger>
       <SheetContent
+        ref={contentRef}
         side="bottom"
         /*
          * `data-[side=bottom]:h-[80svh]`, NOT a bare `h-[80svh]`.
@@ -521,6 +734,18 @@ function ComboboxSheet(props: ShellProps) {
          */
         className="data-[side=bottom]:h-[80svh] gap-0 rounded-t-xl"
         onOpenAutoFocus={(event) => event.preventDefault()}
+        /*
+         * The dismiss guard, same callback as the popover's.
+         *
+         * This shell is MODAL, so the live dismissal is an overlay press —
+         * which is precisely what a mis-aimed tap became while the keyboard
+         * was up. Radix already refuses a focus-outside on a modal layer; the
+         * hook is passed anyway so the behaviour does not depend on that
+         * staying true. An overlay tap the rep meant still closes the sheet.
+         */
+        onInteractOutside={guardDismiss}
+        onPointerDownOutside={guardDismiss}
+        onFocusOutside={guardDismiss}
       >
         <SheetHeader className="pb-2">
           <SheetTitle>{label}</SheetTitle>
@@ -536,7 +761,24 @@ function ComboboxSheet(props: ShellProps) {
             setQuery={shell.setQuery}
             onKeyDown={shell.onKeyDown}
             placeholder={searchPlaceholder}
-            autoFocus
+            onCompositionStart={onCompositionStart}
+            onCompositionEnd={onCompositionEnd}
+            /*
+             * ⚠ NO autoFocus — and this is the fix, not a tidy-up.
+             *
+             * Autofocusing here raised the on-screen keyboard the instant the
+             * sheet opened. `svh` is a static unit, so the panel stayed
+             * pinned to the bottom of the unshrunk LAYOUT viewport — i.e.
+             * behind the keyboard — and a tap aimed at an option landed on
+             * the overlay, which dismissed the layer before the option's
+             * onPointerDown could commit. The rep saw a dropdown that closed
+             * with nothing selected.
+             *
+             * Without it the rep sees the options first and the keyboard
+             * appears only when they tap the field, which is what
+             * `leads/filter-multi-select.tsx` — the copy of this component
+             * that never had the bug — has always done.
+             */
           />
         </div>
         <div className="min-h-0 flex-1 px-2 pt-2 pb-4">
