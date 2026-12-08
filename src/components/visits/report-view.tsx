@@ -5,7 +5,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { VisitPhotoThumb } from "@/components/visits/visit-photo";
 import { activityLabelFor } from "@/lib/validation/visit";
 import { hasCampusVisit, hasSession } from "@/lib/validation/closing-report";
-import { discussionOf, metPersonOf } from "@/lib/report-display";
+import { checkTimesOf, discussionOf, metPersonOf } from "@/lib/report-display";
 import type { VisitReport } from "@/lib/closing-report";
 
 /**
@@ -17,6 +17,16 @@ import type { VisitReport } from "@/lib/closing-report";
  */
 export function ReportView({ report }: { report: VisitReport }) {
   const coords = formatCoordinates(report.latitude, report.longitude);
+  /*
+   * Arrival, departure and time on site, all three always printable.
+   *
+   * Display only, and a READ of the plan row rather than anything this report
+   * recorded — see report-display.ts for which of the three states a visit is
+   * in and why every fallback is a non-empty string. The location rule does
+   * not apply: hiding the readout is about what a rep sees DURING a visit, and
+   * this is the finished record.
+   */
+  const times = checkTimesOf(report);
 
   const row = (label: string, value: React.ReactNode) =>
     value === null || value === undefined || value === "" ? null : (
@@ -156,6 +166,14 @@ export function ReportView({ report }: { report: VisitReport }) {
                 "Not captured"
               ),
             )}
+            {/* Under the GPS, because they answer the other half of the same
+                question: the coordinates say where the rep was, these say when
+                they got there, when they left and how long they stayed. All
+                three render on every report — the fallbacks are honest
+                sentences, not blanks, so a row never silently disappears. */}
+            {row("Check-in time", times.checkIn)}
+            {row("Check-out time", times.checkOut)}
+            {row("Visit duration", times.duration)}
             {row(
               "Photo",
               report.photo ? (

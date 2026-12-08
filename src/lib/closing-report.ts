@@ -47,6 +47,27 @@ export interface VisitReport {
   reported_at: string | null;
   photo: VisitPhoto | null;
 
+  /**
+   * WHEN THE REP ARRIVED AND WHEN THEY LEFT — read from the PLAN row, not from
+   * this one.
+   *
+   * A visit has no check-in of its own. The arrival is stamped onto
+   * `daily_plans.checkin_at` by the check-in, the departure onto `checkout_at`
+   * by `close_visit()`, and `visits.daily_plan_id` is the way across. These
+   * three are that plan row's, lifted here so the report can show them without
+   * every reader having to know where they live.
+   *
+   * ALL THREE ARE NULL WHENEVER THE PLAN CANNOT BE READ, which is not an error:
+   * a visit may have no plan row at all, and a plan row RLS will not show
+   * returns null rather than throwing. `checkTimesOf()` in report-display.ts
+   * turns that into "Not Recorded" — the one answer that is true of every one
+   * of those cases.
+   */
+  checkin_at: string | null;
+  checkout_at: string | null;
+  /** Closed without a check-out: completed, departure time unknown. */
+  checkout_missing: boolean | null;
+
   institute: {
     id: string;
     name: string;
@@ -122,7 +143,7 @@ export interface VisitReport {
 
 const REPORT_COLUMNS = `
   id, member, activity, lifecycle_status, date, expected_date, latitude, longitude,
-  notes, photo_url, reported_at, institute_id,
+  notes, photo_url, reported_at, institute_id, daily_plan_id,
   activities_conducted, session_topic, session_class, session_streams,
   students_attended, session_duration_mins, other_faculty_present,
   other_faculty_count, session_participation, student_questions, students_reached,
@@ -154,9 +175,10 @@ export async function getVisitReport(visitId: string): Promise<VisitReport | nul
     institute_id: string;
     member: string;
     photo_url: string | null;
+    daily_plan_id: string | null;
   };
 
-  const [instituteResult, memberResult, peopleResult, photos] = await Promise.all([
+  const [instituteResult, memberResult, peopleResult, photos, planResult] = await Promise.all([
     supabase
       .from("institutes")
       // ONE LITERAL, not a concatenation: supabase-js infers the row type from
@@ -173,9 +195,31 @@ export async function getVisitReport(visitId: string): Promise<VisitReport | nul
       .eq("visit_id", visitId)
       .order("created_at"),
     signVisitPhotos([row.photo_url]),
+    /*
+     * The arrival and the departure, which live on the PLAN row.
+     *
+     * A separate query rather than an embed on the foreign key, so
+     * REPORT_COLUMNS stays the single literal the comment above insists on —
+     * an embed would have to be written into that string, and it is the one
+     * string in this file that cannot be built up.
+     *
+     * GUARDED, because a visit with no plan row has nothing to ask for:
+     * `.eq("id", null)` would be a pointless round trip whose answer is already
+     * known. A plan the caller may not read comes back as null data and no
+     * error, which lands in the same place — see the interface above.
+     */
+    row.daily_plan_id
+      ? supabase
+          .from("daily_plans")
+          .select("checkin_at, checkout_at, checkout_missing")
+          .eq("id", row.daily_plan_id)
+          .maybeSingle()
+      : Promise.resolve(null),
   ]);
 
   if (peopleResult.error) logError("closing:people", peopleResult.error);
+  if (planResult?.error) logError("closing:plan", planResult.error);
+  const plan = planResult?.data ?? null;
 
   const value = <T>(key: string): T => row[key] as T;
 
@@ -199,6 +243,9 @@ export async function getVisitReport(visitId: string): Promise<VisitReport | nul
     notes: value("notes"),
     reported_at: value("reported_at"),
     photo: row.photo_url ? (photos.get(row.photo_url) ?? { status: "expired" }) : null,
+    checkin_at: plan?.checkin_at ?? null,
+    checkout_at: plan?.checkout_at ?? null,
+    checkout_missing: plan?.checkout_missing ?? null,
     institute: instituteResult.data ?? null,
     people: peopleResult.data ?? [],
     activities_conducted: value("activities_conducted"),
