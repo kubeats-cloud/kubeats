@@ -286,6 +286,53 @@ describe("Field presence shows both ends the same way", () => {
     expect(checkoutPanel).toContain("visit.checkoutLat");
     expect(checkoutPanel).toContain("visit.checkoutArea");
   });
+
+  /*
+   * THE SPLIT KEEPS BOTH PANELS ON BOTH HALVES. The recorded cards are
+   * reordered and numbered; the unrecorded ones are folded away. Neither is a
+   * cut-down card — they are the SAME component, so a plan with no arrival
+   * still prints "Checked in / Not recorded" rather than omitting the row and
+   * leaving an admin to guess whether the field was missing or the visit was.
+   */
+  it("renders both halves through the one card", () => {
+    expect(SUMMARY).toContain("function PresenceCard(");
+    const cards = SUMMARY.slice(SUMMARY.indexOf("function PresenceCards("));
+    expect(cards).toContain("recorded.map(({ sequence, visit })");
+    expect(cards).toContain("notRecorded.map((visit)");
+    // One <PresenceCard> per half, and no cut-down variant beside it.
+    expect(SUMMARY.split("<PresenceCard ")).toHaveLength(3);
+    expect(SUMMARY).not.toContain("function NotRecordedCard");
+  });
+
+  it("takes the split, the order and the totals from the pure helper", () => {
+    // Not recomputed here: the strip over the cards has to be the cards added
+    // up, and a second pass over the array is a second answer.
+    expect(SUMMARY).toContain("splitFieldPresence(visits)");
+    expect(SUMMARY).not.toContain(".sort(");
+  });
+
+  it("shows the six summary facts, and the duration through formatDuration", () => {
+    for (const label of [
+      "First check-in",
+      "Last check-out",
+      "Overall span",
+      "Visits recorded",
+      "Not recorded",
+      "Total visit duration",
+    ]) {
+      expect(SUMMARY).toContain(`label="${label}"`);
+    }
+    expect(SUMMARY).toContain("formatDuration(summary.totalMinutes)");
+    expect(SUMMARY).toContain("formatDuration(summary.spanMinutes)");
+    // The same wording the cards use for a time, so the strip and the rows
+    // below it cannot disagree about what a timestamp looks like.
+    expect(SUMMARY).toContain("formatDateTime(summary.firstCheckinAt)");
+    expect(SUMMARY).toContain("formatDateTime(summary.lastCheckoutAt)");
+  });
+
+  it("keeps the two panels side by side on a wide screen and stacked on a phone", () => {
+    expect(SUMMARY).toContain("grid gap-px sm:grid-cols-2");
+  });
 });
 
 /**

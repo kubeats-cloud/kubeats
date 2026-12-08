@@ -1,9 +1,11 @@
 "use client";
 
-import { useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
-import { PreviewToggle } from "@/components/preview-toggle";
-import { previewWindow } from "@/lib/list-preview";
+import { CollapsibleSection } from "@/components/activity/collapsible-section";
+import {
+  splitFieldPresence,
+  type FieldPresenceSummary,
+} from "@/lib/field-presence";
 import {
   ACCURACY_UNAVAILABLE,
   LOCATION_UNAVAILABLE,
@@ -212,44 +214,153 @@ function PresencePanel({
   );
 }
 
-/** One planned visit, arrival and departure side by side. */
-function PresenceCards({
-  visits,
-  preview,
-  open,
-  onToggle,
+/**
+ * One number of the day, for the summary strip.
+ *
+ * Deliberately NOT `Stat` above: those are four counts at 26px, and a
+ * timestamp set in the same type would wrap on a phone and dominate the
+ * section it is only introducing.
+ */
+function SummaryFact({
+  label,
+  value,
+  hint,
 }: {
-  visits: ActivityReport["plannedVisits"];
-  preview: number | undefined;
-  open: boolean;
-  onToggle: () => void;
+  label: string;
+  value: string;
+  hint?: string;
 }) {
-  const shown = previewWindow(visits, preview, open);
+  return (
+    <div>
+      <p className="text-muted-foreground text-[11px] font-medium tracking-wide">
+        {label}
+      </p>
+      <p className="mt-0.5 text-sm font-semibold tabular-nums">{value}</p>
+      {hint && <p className="text-muted-foreground mt-0.5 text-[11px]">{hint}</p>}
+    </div>
+  );
+}
+
+/**
+ * The six facts about the period's field presence, above the visits themselves.
+ *
+ * SOURCED FROM THE SAME ARRAY THE CARDS BELOW RENDER, through
+ * `splitFieldPresence()`, so a reader can always add the cards up and get this
+ * strip. A second query would be a second answer.
+ *
+ * `formatDateTime` and not a bare clock time, because `plannedVisits` is
+ * period-scoped, not day-scoped: on a monthly report "9:05 am" with no date
+ * under it names no particular morning.
+ */
+function PresenceSummary({ summary }: { summary: FieldPresenceSummary }) {
+  return (
+    <Card className="mb-3 gap-0 p-4 shadow-xs">
+      <p className="text-muted-foreground text-[11px] font-medium tracking-wide uppercase">
+        Field presence summary
+      </p>
+      <div className="mt-3 grid gap-x-4 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">
+        <SummaryFact
+          label="First check-in"
+          value={
+            summary.firstCheckinAt ? formatDateTime(summary.firstCheckinAt) : NOT_RECORDED
+          }
+        />
+        <SummaryFact
+          label="Last check-out"
+          value={
+            summary.lastCheckoutAt ? formatDateTime(summary.lastCheckoutAt) : NOT_RECORDED
+          }
+        />
+        {/* Span and total are two different facts and the hint says which: how
+            long the rep was out, against how much of it was inside an
+            institute. See the note on `spanMinutes`. */}
+        <SummaryFact
+          label="Overall span"
+          value={formatDuration(summary.spanMinutes)}
+          hint="First check-in to last check-out"
+        />
+        <SummaryFact label="Visits recorded" value={String(summary.recorded)} />
+        <SummaryFact label="Not recorded" value={String(summary.notRecorded)} />
+        <SummaryFact
+          label="Total visit duration"
+          value={formatDuration(summary.totalMinutes)}
+          hint="Time on site, completed visits only"
+        />
+      </div>
+    </Card>
+  );
+}
+
+/**
+ * The whole "Field presence" block: the summary, the day in order, and the
+ * plans that never happened folded away underneath.
+ *
+ * EVERY RECORDED VISIT IS SHOWN, with no preview window. The member hub used
+ * to cap this at three cards behind a "View all" — which, now that the list is
+ * in check-in order and numbered, would have meant "Visit 1, 2, 3" and a
+ * button where the rest of the day goes. What is folded instead is the half
+ * with nothing to read: the plans with no arrival, whose count is on the
+ * toggle itself so a collapsed section still says how much it is hiding.
+ */
+function PresenceCards({ visits }: { visits: ActivityReport["plannedVisits"] }) {
+  const { recorded, notRecorded, summary } = splitFieldPresence(visits);
+
   return (
     <>
-      <div className="space-y-3">
-        {shown.visible.map((visit) => (
-          <PresenceCard key={visit.id} visit={visit} />
-        ))}
-      </div>
-      {shown.canToggle && (
-        <PreviewToggle
-          expanded={open}
-          total={visits.length}
-          onToggle={onToggle}
-          listLabel={visits.length === 1 ? "visit" : "visits"}
-        />
+      <PresenceSummary summary={summary} />
+
+      {recorded.length === 0 ? (
+        <p className="text-muted-foreground mb-3 text-sm">
+          No check-in was recorded against any planned visit in this period.
+        </p>
+      ) : (
+        <div className="space-y-3">
+          {recorded.map(({ sequence, visit }) => (
+            <PresenceCard key={visit.id} visit={visit} sequence={sequence} />
+          ))}
+        </div>
+      )}
+
+      {notRecorded.length > 0 && (
+        <CollapsibleSection
+          className="mt-4"
+          label={`Not recorded (${notRecorded.length})`}
+          defaultCollapsed
+          showLabel={`Show not recorded (${notRecorded.length})`}
+          hideLabel={`Hide not recorded (${notRecorded.length})`}
+          contentClassName="space-y-3"
+        >
+          {notRecorded.map((visit) => (
+            <PresenceCard key={visit.id} visit={visit} sequence={null} />
+          ))}
+        </CollapsibleSection>
       )}
     </>
   );
 }
 
-function PresenceCard({ visit }: { visit: ActivityReport["plannedVisits"][number] }) {
+function PresenceCard({
+  visit,
+  sequence,
+}: {
+  visit: ActivityReport["plannedVisits"][number];
+  /** Its place in the day, or null for a plan with no arrival to place. */
+  sequence: number | null;
+}) {
   return (
     <Card className="gap-0 overflow-hidden p-0 shadow-xs">
       <div className="flex flex-wrap items-start justify-between gap-2 border-b px-4 py-3">
         <div className="min-w-0">
-          <p className="truncate text-sm font-medium">{visit.instituteName}</p>
+          <p className="truncate text-sm font-medium">
+            {/* The number is the READING ORDER, not an identifier, so it reads
+                in front of the institute rather than as a badge beside it. */}
+            {sequence !== null && (
+              <span className="text-muted-foreground mr-1.5 font-semibold tabular-nums">
+                Visit {sequence}
+              </span>
+            )}
+            {visit.instituteName}
+          </p>
           <p className="text-muted-foreground truncate text-xs">
             {formatDate(visit.date)} · {visit.purpose}
           </p>
@@ -306,10 +417,8 @@ function PresenceCard({ visit }: { visit: ActivityReport["plannedVisits"][number
 export function ActivitySummary({
   report,
   instituteActivity,
-  presencePreview,
 }: {
   report: ActivityReport;
-  presencePreview?: number;
   /**
    * R7's institute-wise table (rows + an overall-totals footer), from the
    * SAME shared model Admin A1 and R1 use (`getInstituteActivityModel()`).
@@ -328,19 +437,6 @@ export function ActivitySummary({
     totals: InstituteActivityTotals;
   } | null;
 }) {
-  const [presenceOpen, setPresenceOpen] = useState(false);
-  const presenceAnchor = useRef<HTMLDivElement>(null);
-
-  function togglePresence() {
-    setPresenceOpen((open) => {
-      if (open) {
-        requestAnimationFrame(() =>
-          presenceAnchor.current?.scrollIntoView({ block: "start" }),
-        );
-      }
-      return !open;
-    });
-  }
   const {
     totalVisits,
     institutesCovered,
@@ -479,7 +575,7 @@ export function ActivitySummary({
         )}
       </div>
 
-      <div ref={presenceAnchor}>
+      <div>
         <SectionTitle>
           {instituteActivity ? "Institute activity" : "Field presence"}
         </SectionTitle>
@@ -509,15 +605,11 @@ export function ActivitySummary({
            * for. Two labelled panels side by side say more in less room, and
            * stack rather than scroll when there is none.
            *
-           * The member hub passes a preview limit. Expanding shows this same
-           * array, not a second query, so nothing in the period is left out.
+           * SPLIT IN TWO SINCE, with a summary over the top — see
+           * `PresenceCards` for why the recorded half is never windowed and
+           * the unrecorded half always is.
            */
-          <PresenceCards
-            visits={plannedVisits}
-            preview={presencePreview}
-            open={presenceOpen}
-            onToggle={togglePresence}
-          />
+          <PresenceCards visits={plannedVisits} />
         )}
       </div>
 

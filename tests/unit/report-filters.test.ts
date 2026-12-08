@@ -343,6 +343,63 @@ describe("getActivityReport — the institute search", () => {
   });
 });
 
+/**
+ * The presence list reads live plans only.
+ *
+ * A cancelled plan would otherwise land in the hub's "Not recorded" half,
+ * where it reads as a visit the rep failed to make rather than one that was
+ * called off — on the single screen a rep is judged from. Filtered in the
+ * QUERY, which is also what keeps a cancelled row's coordinates out of the
+ * place-cache read.
+ */
+describe("getActivityReport — cancelled plans", () => {
+  it("asks daily_plans for live rows, and carries the column onto the shape", async () => {
+    mocks.rows = {
+      institutes: REGISTRY,
+      visits: [visit()],
+      daily_plans: [
+        {
+          id: "plan-1",
+          date: "2026-11-12",
+          purpose: "First meeting",
+          institute_id: "inst-raj",
+          checkin_at: "2026-11-12T09:05:00+05:30",
+          checkin_lat: null,
+          checkin_lng: null,
+          checkin_accuracy: null,
+          checkin_location_manual: false,
+          checkin_manual_reason: null,
+          checkout_at: "2026-11-12T10:05:00+05:30",
+          checkout_lat: null,
+          checkout_lng: null,
+          checkout_accuracy: null,
+          checkout_missing: false,
+          cancelled_at: null,
+          institutes: { name: "Rajkot Science Academy" },
+        },
+      ],
+    };
+
+    const result = await getActivityReport(MEMBER, "Rep", "monthly", "2026-11-01");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    const plans = mocks.calls.filter((c) => c.table === "daily_plans");
+    // Two reads of the table: Rule 7's meetings count, and the presence list.
+    // Only the second one selects columns, and it is the one that must filter.
+    const presence = plans.find((c) =>
+      c.filters.some(([op, value]) => op === "select" && String(value).includes("checkin_at")),
+    );
+    expect(presence).toBeDefined();
+    expect(presence!.filters).toContainEqual(["is:cancelled_at", null]);
+    expect(presence!.filters.find(([op]) => op === "select")![1]).toContain(
+      "cancelled_at",
+    );
+
+    expect(result.report.plannedVisits[0]!.cancelledAt).toBeNull();
+  });
+});
+
 /** The RPC half: the search has to reach `p_search`, not a browser filter. */
 describe("getInstituteActivityModel — p_search", () => {
   const rpcPayload = (total = 2, pages = 1) => ({

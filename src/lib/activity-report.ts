@@ -95,6 +95,15 @@ export interface PlannedVisit {
   minutes: number | null;
   /** Whether the visit logged against this plan carries a closing report. */
   reportFiled: boolean | null;
+  /**
+   * When the plan was called off (migration 0049), or null.
+   *
+   * ⚠ ALWAYS NULL AS THIS REPORT BUILDS IT, because the query below filters
+   * cancelled rows out — carried on the type anyway so the shape is honest
+   * about what a `daily_plans` row holds, and so `splitFieldPresence()` can
+   * ask the question itself rather than trusting whoever assembled the array.
+   */
+  cancelledAt: string | null;
 }
 
 export interface ActivityReport {
@@ -219,6 +228,7 @@ interface RawPlan {
   checkout_lng: number | null;
   checkout_accuracy: number | null;
   checkout_missing: boolean | null;
+  cancelled_at: string | null;
   institutes: { name: string | null } | null;
 }
 
@@ -543,13 +553,26 @@ export async function getActivityReport(
   let allVisitsQuery = supabase.from("visits").select("date").eq("member", memberId);
   if (instituteIds) allVisitsQuery = allVisitsQuery.in("institute_id", instituteIds);
 
-  // The planned visits themselves, which is where the presence record lives.
+  /*
+   * The planned visits themselves, which is where the presence record lives.
+   *
+   * CANCELLED PLANS ARE EXCLUDED, and that is the same predicate the Daily
+   * Field Activity report counts by (`dp.cancelled_at is null`, migration
+   * 0080) — so the two screens cannot disagree about how many arrivals a day
+   * holds. A plan that was called off is not a visit the rep failed to make;
+   * leaving it in would put it in the "Not recorded" list below, which reads
+   * as an omission rather than a cancellation.
+   *
+   * Filtered in the QUERY rather than in the mapping so a cancelled row's
+   * coordinates never reach the place-cache read either.
+   */
   let plannedQuery = supabase
     .from("daily_plans")
     .select(
-      "id, date, purpose, institute_id, checkin_at, checkin_lat, checkin_lng, checkin_accuracy, checkin_location_manual, checkin_manual_reason, checkout_at, checkout_lat, checkout_lng, checkout_accuracy, checkout_missing, institutes(name)",
+      "id, date, purpose, institute_id, checkin_at, checkin_lat, checkin_lng, checkin_accuracy, checkin_location_manual, checkin_manual_reason, checkout_at, checkout_lat, checkout_lng, checkout_accuracy, checkout_missing, cancelled_at, institutes(name)",
     )
-    .eq("member", memberId);
+    .eq("member", memberId)
+    .is("cancelled_at", null);
   if (bounded) {
     plannedQuery = plannedQuery.gte("date", bounded.start).lte("date", bounded.end);
   }
@@ -723,6 +746,7 @@ export async function getActivityReport(
           reportByPlan.get(plan.id) ??
           reportByDayAndInstitute.get(`${plan.date}|${plan.institute_id}`) ??
           null,
+        cancelledAt: plan.cancelled_at,
       };
     },
   );

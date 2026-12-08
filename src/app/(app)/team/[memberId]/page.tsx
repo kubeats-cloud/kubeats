@@ -71,11 +71,15 @@ const first = (value: string | string[] | undefined) =>
 const RECENT_VISITS = 10;
 const INSTITUTES_SHOWN = 8;
 /**
- * Follow-ups owed and Field presence stay on this page. A short preview is
- * the default; "View all" reveals the same arrays in full.
+ * Follow-ups owed stays on this page behind a short preview; "View all"
+ * reveals the same array in full.
+ *
+ * FIELD PRESENCE NO LONGER HAS ONE. It is now a numbered sequence in check-in
+ * order, and a window over a sequence is a button where the rest of the day
+ * goes — what folds there instead is the "Not recorded" half, inside the
+ * section's own collapsible. See `PresenceCards`.
  */
 const FOLLOW_UPS_SHOWN = 3;
-const PRESENCE_SHOWN = 3;
 
 /**
  * EVERYTHING ABOUT ONE REP, IN ONE PLACE.
@@ -455,10 +459,7 @@ export default async function MemberHubPage(props: PageProps<"/team/[memberId]">
         basePath={`/team/${memberId}`}
       />
       {report.ok ? (
-        <ActivitySummary
-          report={{ ...report.report, memberName: member.name }}
-          presencePreview={PRESENCE_SHOWN}
-        />
+        <ActivitySummary report={{ ...report.report, memberName: member.name }} />
       ) : (
         <ErrorState message="We could not load this rep's activity report. Please try again in a moment." />
       )}

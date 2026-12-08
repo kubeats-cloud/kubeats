@@ -101,16 +101,41 @@ describe("previewNamedList — Settings Team, search then cap", () => {
   });
 });
 
-describe("the member hub is the only screen that previews these two lists", () => {
+describe("the member hub is the only screen that previews Follow-ups owed", () => {
   const hub = read("src/app/(app)/team/[memberId]/page.tsx");
   const pending = read("src/app/(app)/pending/page.tsx");
   const report = read("src/app/(app)/report/page.tsx");
+  const summary = read("src/components/report/activity-summary.tsx");
 
-  it("passes a preview limit into Follow-ups owed and Field presence", () => {
+  it("passes a preview limit into Follow-ups owed", () => {
     expect(hub).toContain("preview={FOLLOW_UPS_SHOWN}");
-    expect(hub).toContain("presencePreview={PRESENCE_SHOWN}");
     expect(hub).toContain("const FOLLOW_UPS_SHOWN = 3");
-    expect(hub).toContain("const PRESENCE_SHOWN = 3");
+  });
+
+  /*
+   * FIELD PRESENCE LOST ITS WINDOW, and that is the point of the split rather
+   * than a relaxation of it. The recorded half is a numbered sequence in
+   * check-in order, so a cap at three would read "Visit 1, 2, 3" and then a
+   * button where the rest of the day goes — the admin would be told how the
+   * morning went and have to ask for the afternoon.
+   */
+  it("shows every recorded visit, with no preview limit anywhere", () => {
+    expect(hub).not.toContain("PRESENCE_SHOWN");
+    expect(hub).not.toContain("presencePreview");
+    expect(summary).not.toContain("presencePreview");
+    expect(summary).not.toContain("previewWindow");
+    // Rendered straight off the split, not off a window over it.
+    expect(summary).toContain("recorded.map(({ sequence, visit })");
+  });
+
+  /*
+   * What folds instead is the half with nothing to read. It carries its own
+   * count on the toggle, so a collapsed section still says how much it hides.
+   */
+  it("folds the unrecorded half away, under its own count", () => {
+    expect(summary).toContain("CollapsibleSection");
+    expect(summary).toContain("defaultCollapsed");
+    expect(summary).toContain("`Not recorded (${notRecorded.length})`");
   });
 
   it("leaves Pending and the activity report showing every row", () => {
