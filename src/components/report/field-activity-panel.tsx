@@ -2,12 +2,11 @@
 
 import { useEffect, useMemo, useState } from "react";
 import {
-  ExternalLinkIcon,
+  FileTextIcon,
   FileSpreadsheetIcon,
   SearchIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import Link from "next/link";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -38,6 +37,14 @@ import {
  * this is a Sheet over the page, opened by a callback, and nothing it does
  * touches the URL. A `router.push` would re-run the server page, rebuild a
  * 95-column grid and land the reader back at the top of it.
+ *
+ * ⚠ AND THAT NOW INCLUDES THE FULL REPORT. "View Complete Visit Report" was a
+ * `<Link href="/review/[id]">`, which is the one thing on this panel that DID
+ * navigate — and it took the whole drill-down with it: the filters, the open
+ * rep+date, the search box, and both scroll positions inside `.table-frame`.
+ * It is a button now, and the visit id goes UP to the grid, which owns the
+ * overlay. This component does not render the report and must not: a dialog
+ * mounted inside this Sheet would unmount with it.
  *
  * ⚠ IT FETCHES FROM THE BROWSER, and that is safe for the same reason the
  * screen is: `field_activity_detail()` is SECURITY INVOKER, it refuses anybody
@@ -81,11 +88,17 @@ export function FieldActivityPanel({
   scope,
   filters,
   onClose,
+  onViewReport,
 }: {
   /** Null when nothing is open — the Sheet stays closed and nothing fetches. */
   scope: FieldDetailScope | null;
   filters: { campus?: string | null; teamLead?: string | null };
   onClose: () => void;
+  /**
+   * Hands one visit id to whoever owns the report overlay — the grid. NOT a
+   * navigation, and not something this panel resolves itself; see the header.
+   */
+  onViewReport: (visitId: string) => void;
 }) {
   /**
    * ⚠ BOTH STATES CARRY THE SCOPE KEY THEY BELONG TO, AND NOTHING IS RESET BY
@@ -290,16 +303,15 @@ export function FieldActivityPanel({
                   )}
 
                   {/* Only when a report was actually filed. An arrival with no
-                      visit row has nothing at /review/[id] to open. */}
-                  {row.visitId && (
-                    <Link
-                      prefetch={false}
-                      href={`/review/${row.visitId}`}
-                      className="text-primary mt-2 inline-flex items-center gap-1 text-xs hover:underline"
-                    >
-                      View Complete Visit Report
-                      <ExternalLinkIcon className="size-3" aria-hidden />
-                    </Link>
+                      visit row has no report to open. Guarded on `visitId` for
+                      that reason, exactly as the link it replaced was — and
+                      narrowed to a const so the callback cannot be handed the
+                      null TypeScript would otherwise still see inside it. */}
+                  {row.visitId !== null && (
+                    <ViewReportButton
+                      visitId={row.visitId}
+                      onViewReport={onViewReport}
+                    />
                   )}
                 </li>
               ))}
@@ -336,6 +348,30 @@ export function FieldActivityPanel({
         )}
       </SheetContent>
     </Sheet>
+  );
+}
+
+/**
+ * ⚠ A BUTTON, NOT AN ANCHOR. The report opens over this panel; an `<a href>`
+ * would navigate and lose the drill-down. Styled as the link it replaced so
+ * nothing moves on screen, but it is `type="button"` and it calls up.
+ */
+function ViewReportButton({
+  visitId,
+  onViewReport,
+}: {
+  visitId: string;
+  onViewReport: (visitId: string) => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onViewReport(visitId)}
+      className="text-primary focus-visible:ring-ring mt-2 inline-flex items-center gap-1 rounded-sm text-xs hover:underline focus-visible:ring-2 focus-visible:outline-none"
+    >
+      View Complete Visit Report
+      <FileTextIcon className="size-3" aria-hidden />
+    </button>
   );
 }
 

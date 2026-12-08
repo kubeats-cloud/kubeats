@@ -4,6 +4,7 @@ import { useState } from "react";
 
 import { FieldActivityPanel } from "@/components/report/field-activity-panel";
 import { FieldActivityTable } from "@/components/report/field-activity-table";
+import { VisitReportDialog } from "@/components/report/visit-report-dialog";
 import type {
   FieldActivityModel,
   FieldDetailScope,
@@ -12,12 +13,21 @@ import type {
 /**
  * The table and its drill-down, and the one piece of state they share.
  *
- * ⚠ THIS COMPONENT EXISTS ONLY TO HOLD `scope`, and that is worth stating
- * because the obvious alternative is worse. The spec requires that closing the
- * panel leaves the report's filters and scroll position exactly as they were,
- * so the drill-down cannot be a route — and a count deep inside the table has
- * to reach the panel somehow. One `useState` here, a callback down, is the
- * whole mechanism: no context, no store, no URL.
+ * ⚠ THIS COMPONENT EXISTS ONLY TO HOLD THE TWO PIECES OF OPEN STATE, and that
+ * is worth stating because the obvious alternative is worse. The spec requires
+ * that closing either overlay leaves the report's filters and scroll position
+ * exactly as they were, so neither the drill-down nor the report it opens can
+ * be a route — and a count deep inside the table has to reach the panel
+ * somehow. Two `useState`s here and a callback down each is the whole
+ * mechanism: no context, no store, no URL.
+ *
+ * ⚠ THE REPORT IS OWNED HERE AND NOT BY THE PANEL, which is the one thing to
+ * get right. The panel is the Sheet's own child, so a dialog rendered inside
+ * it would share the Sheet's fate; owning the visit id a level up means the
+ * report layers OVER the panel and closing it reveals the panel exactly as it
+ * was — same rows, same search, same page. Opening visit 1, closing it and
+ * opening visit 2 only swaps `report`, so nothing above refetches and the
+ * table never re-renders from the server.
  *
  * ⚠ IT IS THE CLIENT BOUNDARY, AND IT IS DRAWN AS LOW AS IT GOES. Everything
  * above — the box, the summary cards, the filters' server-resolved range — is
@@ -47,6 +57,8 @@ export function FieldActivityGrid({
   tableClassName?: string;
 }) {
   const [scope, setScope] = useState<FieldDetailScope | null>(null);
+  /** The visit whose full report is open over the panel, or null. */
+  const [report, setReport] = useState<string | null>(null);
 
   return (
     <>
@@ -61,7 +73,9 @@ export function FieldActivityGrid({
         scope={scope}
         filters={filters}
         onClose={() => setScope(null)}
+        onViewReport={setReport}
       />
+      <VisitReportDialog visitId={report} onClose={() => setReport(null)} />
     </>
   );
 }

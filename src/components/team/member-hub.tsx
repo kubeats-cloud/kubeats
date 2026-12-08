@@ -6,6 +6,7 @@ import { EmptyState } from "@/components/states";
 import { InstituteStatusBadge } from "@/components/institutes/status-badge";
 import { VisitPhotoThumb } from "@/components/visits/visit-photo";
 import { formatDate } from "@/lib/dates";
+import { withReturnTo } from "@/lib/review-links";
 import { TYPE_LABELS } from "@/lib/validation/institute";
 import type { StatusCatalogue } from "@/lib/validation/institute";
 import type { Institute } from "@/lib/institutes";
@@ -291,7 +292,20 @@ export function TheirInstitutes({
  * destinations because they are two questions, and the plan's whole point is
  * that a name gets you to the thing it names.
  */
-export function RecentVisits({ visits }: { visits: VisitRow[] }) {
+export function RecentVisits({
+  visits,
+  backHref,
+}: {
+  visits: VisitRow[];
+  /**
+   * This hub's own URL, stamped onto each Open link so the report's Back
+   * returns here. Passed in rather than assembled from the rows: a hub is a
+   * route (`/team/[memberId]`) and only the page knows which one it is — the
+   * rows carry a `memberId`, but reading it from row one to build the page's
+   * own address would be the component guessing where it lives.
+   */
+  backHref: string;
+}) {
   if (visits.length === 0) {
     return (
       <EmptyState
@@ -333,7 +347,7 @@ export function RecentVisits({ visits }: { visits: VisitRow[] }) {
               {visit.reportedAt ? "Filed" : "No report"}
             </Badge>
             <Link
-              href={`/review/${visit.id}`}
+              href={withReturnTo(`/review/${visit.id}`, backHref)}
               className="text-muted-foreground hover:text-foreground focus-visible:ring-ring rounded-sm text-xs underline underline-offset-2 focus-visible:ring-2 focus-visible:outline-none"
             >
               Open

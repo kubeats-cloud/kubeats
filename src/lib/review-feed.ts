@@ -2,6 +2,7 @@ import type { CallReport } from "@/lib/call-reports";
 import type { VisitFilters, VisitRow } from "@/lib/admin-workspace";
 import { todayISO } from "@/lib/dates";
 import { instituteNameOr } from "@/lib/institute-scope";
+import { withReturnTo } from "@/lib/review-links";
 
 export interface ReviewRow extends VisitRow {
   kind: "visit" | "call";
@@ -40,16 +41,23 @@ export function reviewKinds(filters: VisitFilters): {
   return { visits: true, calls: true };
 }
 
-export function visitToReviewRow(visit: VisitRow): ReviewRow {
+/**
+ * `from` is the register's own current URL — filters, page and all — so the
+ * detail page's Back returns to the list the reader was reading rather than to
+ * a freshly unfiltered one. OPTIONAL on purpose: omitted, the href is exactly
+ * what it has always been, which is what keeps a caller that has no URL to
+ * offer (and every link already in the wild) working unchanged.
+ */
+export function visitToReviewRow(visit: VisitRow, from?: string): ReviewRow {
   return {
     ...visit,
     kind: "visit",
-    href: `/review/${visit.id}`,
+    href: withReturnTo(`/review/${visit.id}`, from),
     reportLabel: "Log Visit Report",
   };
 }
 
-export function callToReviewRow(report: CallReport): ReviewRow {
+export function callToReviewRow(report: CallReport, from?: string): ReviewRow {
   return {
     id: report.id,
     date: todayISO(new Date(report.reported_at)),
@@ -69,7 +77,8 @@ export function callToReviewRow(report: CallReport): ReviewRow {
     instituteStatusUpdatedAt: null,
     instituteFollowUpDate: null,
     kind: "call",
-    href: `/review/${report.id}?kind=call`,
+    // Already has a query string, so `withReturnTo` appends with `&`.
+    href: withReturnTo(`/review/${report.id}?kind=call`, from),
     reportLabel: "Call Report",
   };
 }
@@ -92,6 +101,8 @@ export function mergeReviewFeed(input: {
   callTotal: number;
   requestedPage: number;
   pageSize: number;
+  /** The register's own URL, stamped onto every row's link. See above. */
+  from?: string;
 }): ReviewFeed {
   const total = input.visitTotal + input.callTotal;
   const pageCount = Math.max(1, Math.ceil(total / input.pageSize));
@@ -100,8 +111,10 @@ export function mergeReviewFeed(input: {
     pageCount,
   );
   const rows = [
-    ...input.visits.map(visitToReviewRow),
-    ...input.calls.map(callToReviewRow),
+    // Arrow functions, not bare references: `Array#map` passes the index as a
+    // second argument, which would land in `from` and put `?from=0` on row one.
+    ...input.visits.map((visit) => visitToReviewRow(visit, input.from)),
+    ...input.calls.map((call) => callToReviewRow(call, input.from)),
   ].sort(compareRows);
   const start = (page - 1) * input.pageSize;
   return {

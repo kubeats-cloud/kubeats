@@ -33,6 +33,7 @@ import { activityLabel } from "@/lib/activities";
 import { listStatusCatalogue, listCallStatusCatalogue } from "@/lib/statuses";
 import { listCallReports } from "@/lib/call-reports";
 import { getCurrentUser, isAdmin, isStaff } from "@/lib/auth";
+import { withReturnTo } from "@/lib/review-links";
 import { getOpenFollowUps } from "@/lib/visits";
 import { instituteCounts, workedItBy } from "@/lib/institute-hub";
 import {
@@ -755,7 +756,15 @@ export default async function InstituteDetailPage(
                       <Link
                         href={
                           isStaff(user)
-                            ? `/review/${visit.id}`
+                            ? /* Back comes back HERE, to the institute whose
+                                 history this row is in — not to a register the
+                                 reader never opened. Only the staff branch
+                                 takes it: /pending/[id] is the rep's own
+                                 closing-report screen and has no such link. */
+                              withReturnTo(
+                                `/review/${visit.id}`,
+                                `/institutes/${id}`,
+                              )
                             : `/pending/${visit.id}`
                         }
                       >

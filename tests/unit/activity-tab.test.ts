@@ -31,6 +31,7 @@ const fieldTable = read("src/components/report/field-activity-table.tsx");
 const fieldFilters = read("src/components/report/field-activity-filters.tsx");
 const fieldGrid = read("src/components/report/field-activity-grid.tsx");
 const fieldPanel = read("src/components/report/field-activity-panel.tsx");
+const reportDialog = read("src/components/report/visit-report-dialog.tsx");
 /** The muted zero treatment, named once so the test cannot drift from it. */
 const COUNT_ZERO = "COUNT_ZERO_CLASS";
 const toolbar = read("src/components/activity/activity-toolbar.tsx");
@@ -483,6 +484,66 @@ describe("Daily Field Activity: the fifth panel, with Student Lead Report last",
     expect(fieldGrid).toContain("useState<FieldDetailScope | null>(null)");
     expect(fieldGrid).not.toMatch(/from ["']next\/navigation["']/);
     expect(fieldPanel).not.toMatch(/router\.(push|replace)\(/);
+  });
+
+  /**
+   * ⚠ AND NEITHER DOES THE FULL REPORT, which is the half that used to.
+   *
+   * "View Complete Visit Report" was a `<Link href="/review/[id]">` — the one
+   * control on this panel that navigated — and it took the entire drill-down
+   * with it: the report's filters, the open rep+date, the panel's search box
+   * and page, and both scroll offsets, which live inside `.table-frame` and
+   * not on the window. Back then landed on `/review`, a screen the reader had
+   * never opened.
+   *
+   * So the panel has NO route to the report at all now. It raises the visit id
+   * and the grid opens an overlay over a page that never unmounts.
+   */
+  it("opens the full report as an overlay, with no navigation from the panel", () => {
+    // The panel does not link anywhere any more — not to /review/[id], not at
+    // all. Asserted against the code, so the header's own prose (which names
+    // the link it dropped, and why) is not read as the link coming back.
+    const panelCode = fieldPanel
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/(^|[^:])\/\/.*$/gm, "$1");
+    expect(panelCode).not.toContain('from "next/link"');
+    expect(panelCode).not.toContain("<Link");
+    expect(panelCode).not.toContain("/review/");
+
+    // It calls UP instead, guarded on a filed report exactly as the link was.
+    expect(fieldPanel).toContain("onViewReport: (visitId: string) => void");
+    expect(fieldPanel).toContain("{row.visitId !== null && (");
+    expect(fieldPanel).toContain('type="button"');
+    expect(fieldPanel).toContain("onClick={() => onViewReport(visitId)}");
+
+    // The GRID owns the open report, not the panel: a dialog mounted inside
+    // the Sheet would unmount with it, which is the bug this fixes.
+    expect(fieldGrid).toContain("useState<string | null>(null)");
+    expect(fieldGrid).toContain("onViewReport={setReport}");
+    expect(fieldGrid).toContain(
+      "<VisitReportDialog visitId={report} onClose={() => setReport(null)} />",
+    );
+    expect(fieldGrid).not.toMatch(/from ["']next\/navigation["']/);
+  });
+
+  /**
+   * The overlay renders the SAME component `/review/[id]` does, from a
+   * staff-gated action — not a second, thinner report that could drift.
+   */
+  it("renders ReportView from the server action, and fails quietly", () => {
+    expect(reportDialog).toContain('from "@/components/visits/report-view"');
+    expect(reportDialog).toContain("<ReportView report={state.report} />");
+    expect(reportDialog).toContain("fetchVisitReport(visitId)");
+
+    // Three states, and the failure is an inline message rather than a throw:
+    // an error boundary here would take the drill-down and its filters down.
+    expect(reportDialog).toContain('{ phase: "loading" }');
+    expect(reportDialog).toContain('phase: "error"');
+    expect(reportDialog).toContain("<p className=\"text-muted-foreground text-sm\">{state.message}</p>");
+
+    // It never navigates either — the whole point of being an overlay.
+    expect(reportDialog).not.toMatch(/from ["']next\/navigation["']/);
+    expect(reportDialog).not.toContain('from "next/link"');
   });
 
   it("passes the report's own filters to the panel, so a Total matches", () => {

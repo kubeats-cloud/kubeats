@@ -8,6 +8,7 @@ import { listStatusCatalogue, listCallStatusCatalogue } from "@/lib/statuses";
 import { listInstitutesForPicker } from "@/lib/visits";
 import { listCallReports } from "@/lib/call-reports";
 import { mergeReviewFeed, reviewKinds } from "@/lib/review-feed";
+import { currentUrl } from "@/lib/review-links";
 import { permittedCampuses, resolveCampusFilter } from "@/lib/campuses";
 
 export const metadata = { title: "Review" };
@@ -168,6 +169,15 @@ export default async function ReviewPage(props: PageProps<"/review">) {
     callTotal: calls.total,
     requestedPage: resolvedPage,
     pageSize: REVIEW_PAGE_SIZE,
+    /*
+     * THE LIST AS THE READER HAS IT, stamped onto every row's link so
+     * `/review/[id]`'s Back comes back to it — the same filters, the same
+     * page. The raw `searchParams` rather than the parsed `filters` above: a
+     * param this page does not read today (or reads under another name, as
+     * `status` is read into `instituteStatus`) still belongs in the URL the
+     * reader was looking at.
+     */
+    from: currentUrl("/review", searchParams),
   });
 
   return (

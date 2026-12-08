@@ -10,6 +10,7 @@ import { ReportView } from "@/components/visits/report-view";
 import { VisitProof } from "@/components/admin/visit-proof";
 import { requireStaff } from "@/lib/admin";
 import { getVisitReport } from "@/lib/closing-report";
+import { reviewBackHref } from "@/lib/review-links";
 import { activityLabelFor } from "@/lib/validation/visit";
 import { getCallReport } from "@/lib/call-reports";
 import { CallReportDetails } from "@/components/admin/call-reports";
@@ -40,12 +41,32 @@ export default async function ReviewVisitPage(props: PageProps<"/review/[id]">) 
 
   const { id } = await props.params;
   const searchParams = await props.searchParams;
+
+  /*
+   * WHERE BACK GOES, and it used to go to the wrong place four times out of
+   * five: this was a hardcoded "/review" that consulted nothing, so a reader
+   * who arrived from the Overview, a team member's hub or an institute's
+   * history was sent to a register they had never opened — and one who came
+   * from the register itself lost its filters and its page on the way back.
+   *
+   * `?from=` carries the source. It is reader-supplied and therefore
+   * untrusted, so `reviewBackHref()` accepts only a single-slash internal
+   * path and falls back to "/review" for everything else — see
+   * `review-links.ts` for why the guard is `safeNextPath()`'s and why it is
+   * compared rather than called.
+   *
+   * ⚠ NOT TO BE CONFUSED with `/review?from=`, which is the register's
+   * date-range start. Different route, different param; the register's own
+   * `from` rides along inside the encoded value.
+   */
+  const backHref = reviewBackHref(searchParams.from);
+
   if (searchParams.kind === "call") {
     const call = await getCallReport(id);
     if (!call) notFound();
     return <PageColumn>
       <PageHeader title="Call Report" description={call.institutes?.name}
-        action={<Button asChild variant="outline"><Link href="/review">Review</Link></Button>} />
+        action={<Button asChild variant="outline"><Link href={backHref}>Review</Link></Button>} />
       <CallReportDetails report={call} />
       {/*
         ADMIN ONLY. `gate.isAdmin` is requireStaff()'s own flag — a team lead
@@ -89,7 +110,7 @@ export default async function ReviewVisitPage(props: PageProps<"/review/[id]">) 
         description={`${activity} · ${report.date} · logged by ${who}`}
         action={
           <Button asChild variant="outline" className="h-10">
-            <Link href="/review">
+            <Link href={backHref}>
               <ArrowLeftIcon className="size-4" aria-hidden />
               Back
             </Link>

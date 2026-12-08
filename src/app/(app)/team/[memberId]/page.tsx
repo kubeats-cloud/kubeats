@@ -27,6 +27,7 @@ import { getActivityReport } from "@/lib/activity-report";
 import { getWeekSummary, memberName } from "@/lib/week-summary";
 import { listInstitutes } from "@/lib/institutes";
 import { listStatusCatalogue, listCallStatusCatalogue } from "@/lib/statuses";
+import { currentUrl } from "@/lib/review-links";
 import { getOpenFollowUps } from "@/lib/visits";
 import { listPurposesForMembers } from "@/lib/purpose-availability";
 import { getMemberToday, pipelineOf } from "@/lib/team-hub";
@@ -434,7 +435,12 @@ export default async function MemberHubPage(props: PageProps<"/team/[memberId]">
         Recent visits
       </SectionTitle>
       {visits.ok ? (
-        <RecentVisits visits={recent} />
+        /* This hub as the reader has it — its period and week params
+           included — so a report's Back returns to the same view. */
+        <RecentVisits
+          visits={recent}
+          backHref={currentUrl(`/team/${memberId}`, searchParams)}
+        />
       ) : (
         <ErrorState message="We could not load this rep's visits just now. Please try again in a moment." />
       )}

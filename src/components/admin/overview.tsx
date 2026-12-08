@@ -12,6 +12,7 @@ import {
   SendIcon,
   UsersIcon,
 } from "lucide-react";
+import { withReturnTo } from "@/lib/review-links";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -167,8 +168,17 @@ export function AdminOverview({
                     <div className="border-border mt-2 size-16 shrink-0 rounded-md border border-dashed" />
                   )}
                   <div className="min-w-0 flex-1">
+                    {/*
+                      `from=%2F` — the Overview — so the report's Back returns
+                      here rather than to a register this reader never opened.
+                      A literal rather than this page's full URL: the recent
+                      list is the same five visits whatever `?start=`/`?end=`
+                      the rep-range control above it is set to, so there is no
+                      list state to preserve, and threading searchParams into a
+                      component that takes none would buy nothing.
+                    */}
                     <Link prefetch={false}
-                      href={`/review/${visit.id}`}
+                      href={withReturnTo(`/review/${visit.id}`, "/")}
                       className="block truncate font-medium hover:underline"
                     >
                       {visit.instituteName}
