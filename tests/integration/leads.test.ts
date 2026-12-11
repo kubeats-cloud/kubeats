@@ -9,7 +9,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
  * misspelled "Registation Date" lives. `validation/lead.ts` is pure and imports
  * only zod, so it costs this suite nothing.
  */
-import { parseLeadSheet } from "@/lib/validation/lead";
+import {
+  parseLeadSheet,
+  sliceLeadRows,
+  type LeadRow,
+} from "@/lib/validation/lead";
 /*
  * ⚠ THE SCREEN'S OWN TWO STEPS, IMPORTED FOR THE SAME REASON `parseLeadSheet`
  * is. The "Manage Targets' own path" block at the foot of this file drives a
@@ -91,6 +95,15 @@ const tag = `test:leads:${Date.now().toString(36)}`;
 const service = configured
   ? createClient(url!, serviceKey!, { auth: { persistSession: false } })
   : (null as unknown as SupabaseClient);
+
+/**
+ * What `replace_leads()` and `lead_upload_commit()` both return.
+ *
+ * ⚠ ONE TYPE FOR BOTH, because "the two paths report the same receipt" is one
+ * of the things 0092's block below asserts — two shapes here would let the
+ * comparison typecheck while comparing different things.
+ */
+type LeadReceipt = { total: number; unassigned: number; new_sources: number };
 
 /** Two sources, so "a rep sees theirs and not the other's" is askable. */
 const SOURCE_A = `${tag} source A`;
@@ -1328,6 +1341,766 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
        */
       expect(bySource.get(SOURCE_A)).toMatchObject({ verified: 1 });
       expect(bySource.get(SOURCE_B)).toMatchObject({ verified: 0 });
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* 0092 - the staged, chunked upload                                 */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * Migration 0092's behavioural half.
+   *
+   * ⚠ WHAT THE DO BLOCK CANNOT PROVE, which is everything that matters here.
+   * 0092 §6 proves the SHAPE - the tables exist, the four RPCs are INVOKER with
+   * a pinned search_path, the chunks carry no DELETE grant. None of that says
+   * the chunked path produces the SAME LEADS as the direct one, and that is the
+   * only claim the feature actually rests on: if the two ever disagree, a large
+   * file imports slightly wrongly and nothing errors anywhere.
+   *
+   * THE FIVE GUARANTEES:
+   *
+   *   1. a staged upload yields exactly what one replace_leads() of the same
+   *      rows yields - every column, the masking, and Unassigned;
+   *   2. nothing reaches public.leads until the commit, so a cancel or a
+   *      refusal leaves the PREVIOUS snapshot whole;
+   *   3. one admin cannot touch another admin's batch, and no rep or team lead
+   *      can touch any of it;
+   *   4. a committed batch takes its slices with it, through a cascade that
+   *      reaches a table the caller holds no DELETE on;
+   *   5. a slice cannot be sent twice and silently doubled.
+   */
+  describe("0092 staged chunked upload", () => {
+    /** Two fresh sources, so "which are new" is answerable within the block. */
+    const CHUNK_A = `${tag} chunk A`;
+    const CHUNK_B = `${tag} chunk B`;
+
+    /** A second admin, for the ownership half. The fixture only has one. */
+    let other: SupabaseClient;
+
+    /**
+     * The header row both paths are fed through.
+     *
+     * ⚠ IT SAYS "Source", NOT "SOU", ON PURPOSE - that is the second blocker
+     * this change fixes, and driving a real header through `parseLeadSheet()`
+     * is what proves the alias reaches the database rather than merely existing
+     * in a lookup table. Hand-written row objects would skip the link that was
+     * actually broken.
+     *
+     * ALL NINETEEN COLUMNS ARE POPULATED below, because a column that is null
+     * on both paths proves nothing about either.
+     */
+    const HEADED = [
+      "Registered Name",
+      "Source",
+      "Registered Email",
+      "Registered Mobile",
+      "State",
+      "City",
+      "User Id",
+      "Payment Status",
+      "Candidate id",
+      "Programs",
+      "Admission Status",
+      "Registation Date",
+      "Verification Status",
+      "Form Initiated",
+      "Application Id",
+      "Counsellor Status",
+      "Counsellor Name",
+      "Exam Given",
+      "Interview Given",
+    ];
+
+    const sheetRow = (index: number) => {
+      // Three sources in rotation: A (masked), B (not), and blank, so the
+      // Unassigned bucket exists on both paths.
+      const source = index % 3 === 0 ? CHUNK_A : index % 3 === 1 ? CHUNK_B : "";
+      return [
+        `Chunked Person ${index}`,
+        source,
+        `person.${index}@example.test`,
+        `98765${String(index).padStart(5, "0")}`,
+        "Gujarat",
+        "Ahmedabad",
+        `USR-${index}`,
+        index % 2 === 0 ? "Approved" : "Payment Pending",
+        `CAND-${String(index).padStart(6, "0")}`,
+        "B.Tech Computer Science and Engineering",
+        "Application Submitted",
+        "28/11/2026",
+        index % 2 === 0 ? "Verified" : "Pending",
+        "Yes",
+        `APP-${index}`,
+        "Contacted",
+        "Priyanka Deshmukh",
+        "Yes",
+        "No",
+      ];
+    };
+
+    /*
+     * ⚠ ENOUGH ROWS TO NEED SEVERAL SLICES AT THE REAL BUDGET, which is the
+     * whole point of the number. A count that fitted in one slice would
+     * exercise begin -> append -> commit and prove nothing about reassembly,
+     * ordering or the `seq` the commit sorts by - and reassembly is exactly
+     * where a chunked upload goes wrong. These rows are fully populated, so at
+     * `UPLOAD_CHUNK_BYTES` they come out as several slices; the first test
+     * asserts that rather than assuming it.
+     */
+    const ROW_COUNT = 2_400;
+
+    const GRID = [
+      HEADED,
+      ...Array.from({ length: ROW_COUNT }, (_, i) => sheetRow(i)),
+    ];
+
+    /**
+     * Every written column of the snapshot, in a comparable order.
+     *
+     * ⚠ PAGED, BECAUSE PostgREST CAPS A RESPONSE AT 1,000 ROWS. That cap
+     * (`max_rows` in supabase/config.toml, and the hosted default) is per
+     * REQUEST and silent: the first version of this helper asked for the lot and
+     * got exactly 1,000 back with no error, so a 2,400-row fixture "failed" with
+     * a length mismatch that said nothing about the upload. Worth recording
+     * because the same trap is waiting for anything else in this repo that reads
+     * a whole table over REST.
+     *
+     * `order` is needed for the paging to be stable - without it two ranges can
+     * overlap or skip - and the result is re-sorted here anyway, so the
+     * comparison is of CONTENT rather than of whatever order Postgres returned.
+     */
+    const PAGE = 1_000;
+    const snapshot = async () => {
+      const columns =
+        "source_name, name, email, mobile, state, city, user_id, payment_status, candidate_id, programs, admission_status, registration_date, verification_status, form_initiated, application_id, counsellor_status, counsellor_name, exam_given, interview_given, masked";
+      const all: Record<string, unknown>[] = [];
+      for (let from = 0; ; from += PAGE) {
+        const page = await service
+          .from("leads")
+          .select(columns)
+          .order("candidate_id", { ascending: true, nullsFirst: true })
+          .order("name", { ascending: true })
+          .range(from, from + PAGE - 1);
+        expect(page.error).toBeNull();
+        const rows = (page.data ?? []) as Record<string, unknown>[];
+        all.push(...rows);
+        if (rows.length < PAGE) break;
+      }
+      return all.sort((a, b) => `${a.name}`.localeCompare(`${b.name}`));
+    };
+
+    /** The whole chunked upload, as the form performs it. */
+    const stagedUpload = async (
+      client: SupabaseClient,
+      rows: LeadRow[],
+      masked: string[],
+    ) => {
+      const begun = await client.rpc("lead_upload_begin");
+      if (begun.error) throw begun.error;
+      const batch = begun.data as string;
+
+      const slices = sliceLeadRows(rows);
+      for (const slice of slices) {
+        const appended = await client.rpc("lead_upload_append", {
+          p_batch: batch,
+          p_rows: slice,
+        });
+        if (appended.error) throw appended.error;
+      }
+
+      const committed = await client.rpc("lead_upload_commit", {
+        p_batch: batch,
+        p_masked_sources: masked,
+      });
+      if (committed.error) throw committed.error;
+      return {
+        batch,
+        slices: slices.length,
+        receipt: committed.data as LeadReceipt,
+      };
+    };
+
+    let parsedRows: LeadRow[] = [];
+    let stagedReceipt: LeadReceipt | null = null;
+    let stagedSnapshot: Awaited<ReturnType<typeof snapshot>> = [];
+    let sliceCount = 0;
+
+    beforeAll(async () => {
+      const otherAdmin = await makeUser("admin", null);
+      other = otherAdmin.client;
+
+      /*
+       * ⚠ THE PARSE IS PART OF WHAT IS UNDER TEST. A "Source"-headed sheet had
+       * to be RENAMED in Excel before this change, because "sou" was the only
+       * heading that mapped to the source column - so the sheet was not
+       * IDENTIFIED at all and the admin was told their leads sheet could not be
+       * found. If this throws, that blocker is back.
+       */
+      const parsed = parseLeadSheet(GRID);
+      if (!parsed.ok) {
+        throw new Error(`a "Source"-headed sheet was refused: ${parsed.error}`);
+      }
+      parsedRows = parsed.rows;
+
+      const staged = await stagedUpload(admin, parsedRows, [CHUNK_A]);
+      stagedReceipt = staged.receipt;
+      sliceCount = staged.slices;
+      stagedSnapshot = await snapshot();
+    });
+
+    afterAll(async () => {
+      if (!configured) return;
+      // This block's own sources, cleaned up here rather than left to the
+      // suite's teardown, which only knows about SOURCE_A and SOURCE_B.
+      await service.from("leads").delete().in("source_name", [CHUNK_A, CHUNK_B]);
+      await service.from("leads").delete().is("source_name", null);
+      await service.from("lead_sources").delete().in("name", [CHUNK_A, CHUNK_B]);
+    });
+
+    /* ---- 1. the same leads as a direct replace --------------------- */
+
+    it("accepts a Source-headed sheet and stages it in several slices", () => {
+      expect(parsedRows).toHaveLength(ROW_COUNT);
+      // The alias reached the ROWS, not merely the lookup table.
+      expect(parsedRows[0].source_name).toBe(CHUNK_A);
+      expect(parsedRows[1].source_name).toBe(CHUNK_B);
+      expect(parsedRows[2].source_name).toBeNull();
+
+      /*
+       * Several slices, which is what makes the reassembly assertions below
+       * mean anything. Asserted rather than assumed: if the slicer's budget
+       * were ever raised past this fixture's size, these tests would silently
+       * stop testing reassembly and nothing would fail.
+       */
+      expect(sliceCount).toBeGreaterThan(1);
+    });
+
+    it("reports the same totals a direct replace of the same rows reports", async () => {
+      /*
+       * ⚠ `new_sources` IS DELIBERATELY NOT COMPARED, AND THE REASON IS THE
+       * BEHAVIOUR ITSELF. Source learning is ADD-ONLY: the staged upload in
+       * `beforeAll` introduced both sources, so a direct replace of the same
+       * rows a moment later finds them already in the catalogue and correctly
+       * reports zero new. Asserting the two were equal would be asserting that
+       * the add-only rule is broken. Both halves are checked explicitly.
+       */
+      const direct = await admin.rpc("replace_leads", {
+        p_rows: parsedRows,
+        p_masked_sources: [CHUNK_A],
+      });
+      expect(direct.error).toBeNull();
+      const receipt = direct.data as LeadReceipt;
+
+      expect(stagedReceipt?.total).toBe(ROW_COUNT);
+      expect(receipt.total).toBe(stagedReceipt?.total);
+      expect(receipt.unassigned).toBe(stagedReceipt?.unassigned);
+      // Every third row carries a blank source: indices 2, 5, 8 ...
+      expect(stagedReceipt?.unassigned).toBe(Math.floor((ROW_COUNT + 1) / 3));
+
+      // The staged path learned both sources; the direct one found them.
+      expect(stagedReceipt?.new_sources).toBe(2);
+      expect(receipt.new_sources).toBe(0);
+    });
+
+    /*
+     * ⚠ THE ASSERTION THE WHOLE MIGRATION EXISTS FOR. `lead_upload_commit()`
+     * and `replace_leads()` call the SAME extracted core, and this proves it
+     * rather than taking the migration's word for it: a copy of the
+     * nineteen-column insert that had drifted by one column would show up here
+     * as a column null on one path and populated on the other, which is
+     * otherwise invisible - both paths "work".
+     */
+    it("writes exactly the same leads as a direct replace, column for column", async () => {
+      const direct = await admin.rpc("replace_leads", {
+        p_rows: parsedRows,
+        p_masked_sources: [CHUNK_A],
+      });
+      expect(direct.error).toBeNull();
+
+      const directSnapshot = await snapshot();
+
+      expect(directSnapshot).toHaveLength(ROW_COUNT);
+      expect(stagedSnapshot).toHaveLength(ROW_COUNT);
+      expect(directSnapshot).toEqual(stagedSnapshot);
+
+      // And the three behaviours a drifted copy would lose first: masking by
+      // source, Unassigned, and the eight Format columns.
+      const byName = new Map(directSnapshot.map((row) => [row.name, row]));
+      expect(byName.get("Chunked Person 0")).toMatchObject({
+        source_name: CHUNK_A,
+        masked: true,
+        counsellor_name: "Priyanka Deshmukh",
+        registration_date: "28/11/2026",
+        interview_given: "No",
+      });
+      expect(byName.get("Chunked Person 1")).toMatchObject({
+        source_name: CHUNK_B,
+        masked: false,
+      });
+      expect(byName.get("Chunked Person 2")).toMatchObject({
+        source_name: null,
+        /*
+         * ⚠ An unsourced row is never masked, because there is no source to
+         * have ticked. `r.source_name is not null and ... = any (v_masked)` is
+         * what holds that, and dropping the null test would mask every
+         * Unassigned lead the moment the array was non-empty.
+         */
+        masked: false,
+      });
+    });
+
+    /* ---- 2. nothing is written before the commit ------------------- */
+
+    /*
+     * ⚠ THE PREVIOUS SNAPSHOT SURVIVES EVERY WAY AN UPLOAD CAN FAIL, which is
+     * the guarantee the client cares about most: the old list is the one their
+     * reps are working from, and a half-replaced one is worse than no upload.
+     *
+     * WHY THERE IS NO "FAILS HALFWAY THROUGH THE INSERT" CASE HERE, stated
+     * plainly rather than left as a gap: `public.leads` has no CHECK
+     * constraint, no NOT NULL the swap does not fill, and its only foreign key
+     * is satisfied by the source-learning step that runs BEFORE the delete - so
+     * a post-delete failure is not reachable through the API at all. What is
+     * reachable is every refusal below, including the two that get inside the
+     * function, and each is asserted to leave the snapshot whole. The rollback
+     * itself is plpgsql's: the delete and the insert are statements in one
+     * function body, inside the caller's transaction.
+     */
+    it("leaves the previous snapshot standing when a batch is cancelled", async () => {
+      const before = await snapshot();
+      expect(before.length).toBeGreaterThan(0);
+
+      const begun = await admin.rpc("lead_upload_begin");
+      expect(begun.error).toBeNull();
+      const batch = begun.data as string;
+
+      const appended = await admin.rpc("lead_upload_append", {
+        p_batch: batch,
+        p_rows: [{ source_name: CHUNK_B, name: "Never Committed" }],
+      });
+      expect(appended.error).toBeNull();
+
+      // Staged, and NOT in the leads table - which is the half that makes the
+      // atomic snapshot true rather than merely likely.
+      const stagedOnly = await service
+        .from("leads")
+        .select("id")
+        .eq("name", "Never Committed");
+      expect(stagedOnly.data ?? []).toHaveLength(0);
+
+      const cancelled = await admin.rpc("lead_upload_cancel", {
+        p_batch: batch,
+      });
+      expect(cancelled.error).toBeNull();
+
+      expect(await snapshot()).toEqual(before);
+    });
+
+    it("refuses to commit a cancelled batch and leaves the snapshot standing", async () => {
+      const before = await snapshot();
+
+      const begun = await admin.rpc("lead_upload_begin");
+      const batch = begun.data as string;
+      await admin.rpc("lead_upload_append", {
+        p_batch: batch,
+        p_rows: [{ source_name: CHUNK_B, name: "Also Never Committed" }],
+      });
+      await admin.rpc("lead_upload_cancel", { p_batch: batch });
+
+      const committed = await admin.rpc("lead_upload_commit", {
+        p_batch: batch,
+        p_masked_sources: [],
+      });
+      expect(committed.error).not.toBeNull();
+      expect(await snapshot()).toEqual(before);
+    });
+
+    /*
+     * An empty batch is the one refusal an admin could reach by accident - a
+     * browser that lost its connection before the first slice landed. It must
+     * not replace the snapshot with nothing, which is what `jsonb_agg` over no
+     * rows would otherwise invite: it returns NULL, and a core that took NULL
+     * for "no rows" would have emptied the table.
+     */
+    it("refuses to commit a batch with no slices, rather than emptying the list", async () => {
+      const before = await snapshot();
+      expect(before.length).toBeGreaterThan(0);
+
+      const begun = await admin.rpc("lead_upload_begin");
+      const batch = begun.data as string;
+
+      const committed = await admin.rpc("lead_upload_commit", {
+        p_batch: batch,
+        p_masked_sources: [],
+      });
+      expect(committed.error).not.toBeNull();
+      expect(await snapshot()).toEqual(before);
+
+      await admin.rpc("lead_upload_cancel", { p_batch: batch });
+    });
+
+    /* ---- 3. ownership and role gating ----------------------------- */
+
+    /*
+     * ⚠ `is_admin()` ALONE WOULD NOT HAVE BEEN ENOUGH, and this is the test
+     * that says so. Without the owner clause, admin B could append rows to
+     * admin A's open batch and have them land in A's snapshot, under A's name,
+     * with A's receipt reporting a total they never uploaded.
+     */
+    it("stops another admin appending to, committing or cancelling someone else's batch", async () => {
+      const begun = await admin.rpc("lead_upload_begin");
+      const batch = begun.data as string;
+      await admin.rpc("lead_upload_append", {
+        p_batch: batch,
+        p_rows: [{ source_name: CHUNK_B, name: "Mine Alone" }],
+      });
+
+      const smuggled = await other.rpc("lead_upload_append", {
+        p_batch: batch,
+        p_rows: [{ source_name: CHUNK_B, name: "Smuggled In" }],
+      });
+      expect(
+        smuggled.error,
+        "another admin appended to the batch",
+      ).not.toBeNull();
+
+      const hijacked = await other.rpc("lead_upload_commit", {
+        p_batch: batch,
+        p_masked_sources: [],
+      });
+      expect(hijacked.error, "another admin committed the batch").not.toBeNull();
+
+      // Nor can they see it.
+      const peeked = await other
+        .from("lead_upload_batches")
+        .select("id")
+        .eq("id", batch);
+      expect(peeked.data ?? []).toHaveLength(0);
+
+      // Cancel is SILENT by design - it is called on an error path, where a
+      // second error would hide the first - so the proof is that the batch
+      // SURVIVES, not that an error came back.
+      const sabotaged = await other.rpc("lead_upload_cancel", {
+        p_batch: batch,
+      });
+      expect(sabotaged.error).toBeNull();
+      const still = await admin
+        .from("lead_upload_batches")
+        .select("id")
+        .eq("id", batch);
+      expect(
+        still.data ?? [],
+        "another admin cancelled the batch",
+      ).toHaveLength(1);
+
+      // And the owner's own commit still works, with only their own row in it.
+      const committed = await admin.rpc("lead_upload_commit", {
+        p_batch: batch,
+        p_masked_sources: [],
+      });
+      expect(committed.error).toBeNull();
+      expect((committed.data as LeadReceipt).total).toBe(1);
+
+      const after = await service.from("leads").select("name");
+      expect((after.data ?? []).map((row) => row.name)).toEqual(["Mine Alone"]);
+
+      // Put the comparison snapshot back for the tests that follow.
+      const restored = await admin.rpc("replace_leads", {
+        p_rows: parsedRows,
+        p_masked_sources: [CHUNK_A],
+      });
+      expect(restored.error).toBeNull();
+      expect(await snapshot()).toEqual(stagedSnapshot);
+    });
+
+    it("refuses a rep and a team lead at every one of the four RPCs", async () => {
+      const before = await snapshot();
+
+      // A real open batch of the admin's, so "refused" cannot be confused with
+      // "no such batch".
+      const begun = await admin.rpc("lead_upload_begin");
+      const batch = begun.data as string;
+
+      for (const [who, client] of [
+        ["rep", repA],
+        ["team lead", lead],
+      ] as const) {
+        const started = await client.rpc("lead_upload_begin");
+        expect(started.error, `${who} opened a batch`).not.toBeNull();
+
+        const appended = await client.rpc("lead_upload_append", {
+          p_batch: batch,
+          p_rows: [{ source_name: CHUNK_B, name: `Smuggled by ${who}` }],
+        });
+        expect(appended.error, `${who} appended a slice`).not.toBeNull();
+
+        const committed = await client.rpc("lead_upload_commit", {
+          p_batch: batch,
+          p_masked_sources: [],
+        });
+        expect(committed.error, `${who} committed a batch`).not.toBeNull();
+
+        const cancelled = await client.rpc("lead_upload_cancel", {
+          p_batch: batch,
+        });
+        expect(cancelled.error, `${who} cancelled a batch`).not.toBeNull();
+
+        // And they can read neither staging table.
+        for (const table of ["lead_upload_batches", "lead_upload_chunks"]) {
+          const read = await client.from(table).select("*");
+          expect((read.data ?? []).length, `${who} read ${table}`).toBe(0);
+        }
+      }
+
+      await admin.rpc("lead_upload_cancel", { p_batch: batch });
+      expect(await snapshot()).toEqual(before);
+    });
+
+    /* ---- 4 and 5. the slices themselves --------------------------- */
+
+    /*
+     * ⚠ THE CASCADE REACHES A TABLE THE CALLER HOLDS NO DELETE ON, which is the
+     * one thing in 0092's design that is a claim about Postgres rather than
+     * about this schema: a referential action is performed by the system and is
+     * not subject to the caller's privileges or to row security. The header says
+     * so; this checks it. If it were wrong, every committed batch would leave
+     * its slices behind for ever and the staging table would grow without bound.
+     */
+    it("takes a committed batch's slices with it", async () => {
+      const begun = await admin.rpc("lead_upload_begin");
+      const batch = begun.data as string;
+
+      await admin.rpc("lead_upload_append", {
+        p_batch: batch,
+        p_rows: [{ source_name: CHUNK_B, name: "Slice Reaper" }],
+      });
+
+      const staged = await admin
+        .from("lead_upload_chunks")
+        .select("seq")
+        .eq("batch_id", batch);
+      expect(staged.data ?? []).toHaveLength(1);
+
+      const committed = await admin.rpc("lead_upload_commit", {
+        p_batch: batch,
+        p_masked_sources: [],
+      });
+      expect(committed.error).toBeNull();
+
+      // Read as the SERVICE role, so "gone" cannot be RLS hiding them.
+      const leftoverBatches = await service
+        .from("lead_upload_batches")
+        .select("id")
+        .eq("id", batch);
+      expect(leftoverBatches.data ?? []).toHaveLength(0);
+      const leftoverChunks = await service
+        .from("lead_upload_chunks")
+        .select("seq")
+        .eq("batch_id", batch);
+      expect(
+        leftoverChunks.data ?? [],
+        "the slices outlived their batch",
+      ).toHaveLength(0);
+
+      await admin.rpc("replace_leads", {
+        p_rows: parsedRows,
+        p_masked_sources: [CHUNK_A],
+      });
+    });
+
+    /*
+     * ⚠ AND A CLIENT CANNOT REMOVE A SLICE BETWEEN THE APPEND AND THE COMMIT.
+     * That is what the missing DELETE grant on `lead_upload_chunks` is for: a
+     * caller who could drop one would get a snapshot silently short of what
+     * they uploaded, with a receipt that agreed with itself.
+     */
+    it("will not let even an admin delete a staged slice by hand", async () => {
+      const begun = await admin.rpc("lead_upload_begin");
+      const batch = begun.data as string;
+      await admin.rpc("lead_upload_append", {
+        p_batch: batch,
+        p_rows: [{ source_name: CHUNK_B, name: "Undeletable" }],
+      });
+
+      const attempt = await admin
+        .from("lead_upload_chunks")
+        .delete()
+        .eq("batch_id", batch);
+      expect(attempt.error, "an admin deleted a staged slice").not.toBeNull();
+
+      const survived = await admin
+        .from("lead_upload_chunks")
+        .select("seq")
+        .eq("batch_id", batch);
+      expect(survived.data ?? []).toHaveLength(1);
+
+      await admin.rpc("lead_upload_cancel", { p_batch: batch });
+    });
+
+    /*
+     * ⚠ A RE-SENT SLICE IS A 23505, NOT A SILENT DOUBLING. `seq` is computed by
+     * the RPC rather than taken from the client precisely so a retry cannot
+     * number two slices the same - but the thing that HOLDS is the unique
+     * constraint, so this inserts a duplicate directly to prove the constraint
+     * rather than the arithmetic.
+     */
+    it("refuses a second slice at the same seq", async () => {
+      const begun = await admin.rpc("lead_upload_begin");
+      const batch = begun.data as string;
+      await admin.rpc("lead_upload_append", {
+        p_batch: batch,
+        p_rows: [{ source_name: CHUNK_B, name: "Once" }],
+      });
+
+      const duplicate = await admin.from("lead_upload_chunks").insert({
+        batch_id: batch,
+        seq: 0,
+        rows: [{ source_name: CHUNK_B, name: "Twice" }],
+      });
+      expect(duplicate.error?.code, "a slice could be sent twice").toBe("23505");
+
+      // The RPC keeps counting up, so a genuine next slice is still fine.
+      const next = await admin.rpc("lead_upload_append", {
+        p_batch: batch,
+        p_rows: [{ source_name: CHUNK_B, name: "Properly Second" }],
+      });
+      expect(next.error).toBeNull();
+
+      const seqs = await admin
+        .from("lead_upload_chunks")
+        .select("seq")
+        .eq("batch_id", batch)
+        .order("seq");
+      expect((seqs.data ?? []).map((row) => row.seq)).toEqual([0, 1]);
+
+      await admin.rpc("lead_upload_cancel", { p_batch: batch });
+    });
+
+    /* ---- 6. the counts the admin screen reads --------------------- */
+
+    /*
+     * ⚠ THE OTHER HALF OF "A LARGE FILE WORKS", AND IT IS A READ. `/leads/manage`
+     * used to build its summary by reading EVERY lead row and counting them in
+     * TypeScript, on a premise `getLeadsAdminModel()` stated out loud - "the
+     * volume is one spreadsheet ... a few kilobytes". The chunked upload made
+     * that false, and PostgREST's 1,000-row cap is SILENT: an admin who had
+     * just uploaded 40,000 leads saw the receipt say 40,000 and the card above
+     * it say "1,000 leads in the current list", which reads exactly like a
+     * failed upload. Seen in a browser against a real file.
+     *
+     * So this block asserts the figures come out of ONE grouped answer and that
+     * they agree with the receipt - the comparison an admin makes on screen.
+     */
+    it("counts every source exactly, past PostgREST's 1,000-row cap", async () => {
+      const counts = await admin.rpc("lead_source_counts");
+      expect(counts.error).toBeNull();
+
+      const rows = (counts.data ?? []) as {
+        source_name: string | null;
+        total: number;
+        masked_total: number;
+      }[];
+
+      /*
+       * ⚠ THE FIXTURE IS 2,400 ROWS AND THE CAP IS 1,000, WHICH IS THE WHOLE
+       * POINT OF THAT NUMBER. A grouped answer is five rows however large the
+       * snapshot, so the cap cannot bite - but a regression that went back to
+       * counting rows in the client would read 1,000 here and this total would
+       * be wrong by 1,400.
+       */
+      const total = rows.reduce((sum, row) => sum + Number(row.total), 0);
+      expect(total).toBe(ROW_COUNT);
+
+      const bySource = new Map(rows.map((row) => [row.source_name, row]));
+
+      // One row per source, PLUS the null row - which IS the Unassigned bucket,
+      // out of the same answer rather than asked for separately.
+      expect(bySource.get(null)?.total).toBe(Math.floor((ROW_COUNT + 1) / 3));
+      expect(bySource.get(CHUNK_A)?.total).toBe(Math.ceil(ROW_COUNT / 3));
+      expect(bySource.get(CHUNK_B)?.total).toBe(Math.floor(ROW_COUNT / 3));
+
+      // And masking, which is what the screen's tick state is computed from:
+      // all of A's rows, none of B's, and never an unsourced row.
+      expect(bySource.get(CHUNK_A)?.masked_total).toBe(
+        bySource.get(CHUNK_A)?.total,
+      );
+      expect(bySource.get(CHUNK_B)?.masked_total).toBe(0);
+      expect(bySource.get(null)?.masked_total).toBe(0);
+    });
+
+    /*
+     * ⚠ SECURITY INVOKER IS ITS ONLY ACCESS CONTROL, so this is not a
+     * formality. `leads_select` is a bare `is_admin()` (0078 §4c) and that is
+     * what empties the function for everybody else. A DEFINER rewrite - the
+     * shape `leads_report()` next door deliberately uses, for a reason that
+     * does not apply here - would hand every signed-in user a per-source census
+     * of the leads table.
+     */
+    it("gives a rep and a team lead no counts at all", async () => {
+      for (const [who, client] of [
+        ["rep", repA],
+        ["team lead", lead],
+      ] as const) {
+        const counts = await client.rpc("lead_source_counts");
+        // Not an error: RLS empties it rather than refusing it, which is the
+        // same thing `leads_select` does to a direct select.
+        expect(counts.error, who).toBeNull();
+        expect((counts.data ?? []).length, `${who} read the lead counts`).toBe(0);
+      }
+    });
+
+    /*
+     * ⚠ 0092 ADDED NO SECOND WAY TO WRITE A SNAPSHOT, which is what makes the
+     * column-for-column test above true by construction rather than by luck:
+     * `lead_upload_commit()` CALLS `public.replace_leads()`. An earlier draft
+     * extracted a shared `replace_leads_from()` core instead - and could not
+     * work, because SECURITY INVOKER runs a body as the CALLER and the core was
+     * granted to nobody. This test is what remains of it: a stray core left
+     * behind by that draft, or a new one added later "to share the logic", is a
+     * second copy of the nineteen-column insert waiting to drift.
+     */
+    it("adds no second snapshot-writing RPC beside replace_leads", async () => {
+      const direct = await admin.rpc("replace_leads_from", {
+        p_rows: [{ source_name: CHUNK_B, name: "Through The Back Door" }],
+        p_masked_sources: [],
+      });
+      expect(
+        direct.error,
+        "replace_leads_from exists and is callable - 0092 calls replace_leads() rather than extracting a core",
+      ).not.toBeNull();
+
+      const smuggled = await service
+        .from("leads")
+        .select("id")
+        .eq("name", "Through The Back Door");
+      expect(smuggled.data ?? []).toHaveLength(0);
+    });
+
+    /*
+     * ⚠ A PAYLOAD THAT IS NOT AN ARRAY IS REFUSED BY THE TABLE, NOT BY THE
+     * FUNCTION, and the difference matters: the CHECK is what holds against a
+     * forged call, and it fires at the append rather than inside the commit -
+     * where the same bad data would have raised AFTER the delete, on a path
+     * whose whole promise is that the previous snapshot survives.
+     */
+    it("refuses a staged slice that is not a JSON array", async () => {
+      const begun = await admin.rpc("lead_upload_begin");
+      const batch = begun.data as string;
+
+      const notAnArray = await admin.rpc("lead_upload_append", {
+        p_batch: batch,
+        p_rows: { source_name: CHUNK_B, name: "Not An Array" },
+      });
+      expect(notAnArray.error).not.toBeNull();
+
+      const nothing = await admin
+        .from("lead_upload_chunks")
+        .select("seq")
+        .eq("batch_id", batch);
+      expect(nothing.data ?? []).toHaveLength(0);
+
+      await admin.rpc("lead_upload_cancel", { p_batch: batch });
     });
   });
 

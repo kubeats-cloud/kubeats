@@ -335,7 +335,19 @@ describe("the upload form's mask list searches and selects in bulk", () => {
   /* The file still never leaves the browser, and Replace still says what it
      does — this pass added three controls and must not have touched either. */
   it("leaves the upload's own rules intact", () => {
-    expect(upload).toContain("replaceLeads(stage.parsed.rows, [...masked])");
+    /*
+     * ⚠ THE CALL IS `replaceAll(...)` RATHER THAN `replaceLeads(...)` SINCE THE
+     * CHUNKED UPLOAD (migration 0092), AND WHAT THIS TEST IS ABOUT HAS NOT
+     * MOVED. The arguments are the point: the PARSED ROWS and the mask as a
+     * list of SOURCE NAMES. A single `replaceLeads()` call could not carry a
+     * large file at all — the rows went up as one Server Action body and Next
+     * caps one at 1 MB, which the nineteen-column shape reaches at about 2,200
+     * rows — so the button now hands the same two things to a loop that stages
+     * them in slices and commits once. Pinned by ARGUMENTS, so a future
+     * refactor that reintroduced a per-row masked flag, or that posted the file
+     * instead of the rows, still fails here.
+     */
+    expect(upload).toContain("replaceAll(stage.parsed.rows, [...masked])");
     expect(upload).toContain("Replace all leads with these");
     expect(code(upload)).not.toContain("createClient");
   });

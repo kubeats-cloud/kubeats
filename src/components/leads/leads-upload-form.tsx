@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState, useTransition } from "react";
+import { useRef, useState } from "react";
 import { FileSpreadsheetIcon, UploadIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -8,15 +8,28 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Progress } from "@/components/ui/progress";
 import { FormNotice } from "@/components/form-notice";
 import {
   OptionSearchControls,
   identityText,
   useOptionSearch,
 } from "@/components/leads/option-search-controls";
-import { replaceLeads } from "@/lib/lead-actions";
+import {
+  appendLeadUpload,
+  beginLeadUpload,
+  cancelLeadUpload,
+  commitLeadUpload,
+} from "@/lib/lead-upload-actions";
 import type { AdminState } from "@/lib/admin-form-state";
-import { parseLeadSheet, type LeadRow } from "@/lib/validation/lead";
+import {
+  MAX_UPLOAD_ROWS,
+  TOO_MANY_ROWS_MESSAGE,
+  UPLOAD_CHUNK_ROWS,
+  parseLeadSheet,
+  sliceLeadRows,
+  type LeadRow,
+} from "@/lib/validation/lead";
 import { readSheetGrid, XlsxReadError } from "@/lib/xlsx-read";
 
 /**
@@ -31,10 +44,22 @@ import { readSheetGrid, XlsxReadError } from "@/lib/xlsx-read";
  * about. The client's requirement is a snapshot with no history; keeping the
  * source file would be history.
  *
- * It also sidesteps the limit a server-action upload would hit. Next's default
- * Server Action body limit is 1 MB and this repo does not raise it; a 1–2 MB
- * .xlsx would be refused outright. The parsed rows are eleven short strings
- * each, which for the client's file is a few hundred kilobytes of JSON.
+ * ⚠ IT DOES NOT, HOWEVER, SIDESTEP THE SERVER ACTION BODY LIMIT, which is what
+ * this comment used to claim. Next's default limit for one Server Action body
+ * is 1 MB and this repo does not raise it — and the limit applies to the body
+ * whatever is in it, so posting the PARSED rows in one call hits the same wall
+ * a 1–2 MB .xlsx would, just later: the nineteen-column shape reaches 1 MB at
+ * roughly 2,200 rows. Past that the request answered HTTP 500 with "Body
+ * exceeded 1 MB limit", the button did nothing, and `MAX_UPLOAD_ROWS` — then
+ * 10,000 — never got to say a word.
+ *
+ * SO THE ROWS GO UP IN SLICES, AND THE ADMIN STILL PICKS ONE FILE. The loop in
+ * `replaceAll()` below is the whole of the change on this side: open a batch,
+ * post a slice at a time while a bar fills, then one small commit
+ * that swaps the snapshot in a single transaction inside the database
+ * (migration 0092). No manual splitting, and no raised body limit — which would
+ * only have moved the failure onto the Worker's FIXED 128 MB of memory, where
+ * it comes back as an OOM with no message.
  *
  * ⚠ PARSED ON THE MAIN THREAD, AND THAT IS A CSP REQUIREMENT, NOT A
  * PREFERENCE. `src/proxy.ts` sets neither `worker-src` nor `child-src`, so both
@@ -42,6 +67,15 @@ import { readSheetGrid, XlsxReadError } from "@/lib/xlsx-read";
  * constructed at all. `readSheetGrid()`'s header records which parser packages
  * that ruled out and why. 480 rows parse in well under a frame budget's worth
  * of noticeable time; this is not work that needed a worker.
+ *
+ * ⚠ WHICH IS WHY `handleFile()` YIELDS BEFORE IT PARSES. At 100,000 rows that
+ * main-thread parse is seconds, not a frame — and a `setStage()` immediately
+ * followed by synchronous work in the same task paints nothing, so the admin
+ * got a frozen tab with the old screen still on it and no way to tell a slow
+ * parse from a dead one. One `setTimeout(…, 0)` between the two gives the
+ * browser its chance to paint "Reading the spreadsheet…" first. It is the
+ * cheapest honest fix available under the CSP above: the parse still blocks,
+ * but it blocks with something on screen that says so.
  *
  * THE TWO STEPS ARE SEPARATE ON PURPOSE. Choosing a file only PARSES it and
  * shows what was found; nothing is written until the admin presses Replace.
@@ -66,6 +100,20 @@ type Stage =
   | { status: "ready"; parsed: Parsed }
   | { status: "failed"; message: string };
 
+/**
+ * How far the staged upload has got — rows the browser has SENT, out of the
+ * rows it parsed.
+ *
+ * ⚠ "SENT", NOT "WRITTEN", AND THE DIFFERENCE IS THE WHOLE HONESTY OF THIS
+ * BAR. Nothing is in `public.leads` until the commit; every appended slice is
+ * sitting in staging and would vanish on a cancel. So this counts what has gone
+ * up, the receipt under it counts what landed, and the two are deliberately
+ * different numbers from different sources — the one case where they could
+ * disagree is a commit that writes fewer rows than were sent, which is exactly
+ * the thing a progress bar must not be able to hide.
+ */
+type Progressing = { sent: number; total: number };
+
 export function LeadsUploadForm({
   /** Sources already in the catalogue, so "new" can be shown before the write. */
   knownSources,
@@ -78,7 +126,17 @@ export function LeadsUploadForm({
   const [stage, setStage] = useState<Stage>({ status: "idle" });
   const [masked, setMasked] = useState<Set<string>>(new Set(maskedSources));
   const [result, setResult] = useState<AdminState | null>(null);
-  const [saving, startSaving] = useTransition();
+  /*
+   * ⚠ A PLAIN BOOLEAN RATHER THAN `useTransition`, AND THAT IS FOR THE BAR.
+   * The upload is now a sequence of awaits with a `setProgress()` after each
+   * one; inside a transition those updates are low priority and React is free
+   * to coalesce them, so the bar would jump from 0 to done on a fast connection
+   * and tell the admin nothing on a slow one — which is the only connection on
+   * which it matters. Ordinary state renders each step. Nothing was lost:
+   * `useTransition` was here for a pending flag, and this is that flag.
+   */
+  const [saving, setSaving] = useState(false);
+  const [progress, setProgress] = useState<Progressing | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
 
   const known = new Set(knownSources);
@@ -111,11 +169,37 @@ export function LeadsUploadForm({
 
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
+      /*
+       * The yield the header describes. `readSheetGrid()` and
+       * `parseLeadSheet()` are both synchronous and together are seconds of
+       * main thread on a 100,000-row file, so the "Reading the spreadsheet…"
+       * line has to be given a frame to paint in before they start. `await`ing
+       * the file's bytes above is not enough on its own: React flushes the
+       * state update, but a paint is not guaranteed before more synchronous
+       * work in the same task.
+       */
+      await new Promise((resolve) => setTimeout(resolve, 0));
       const grid = readSheetGrid(bytes);
       const parsed = parseLeadSheet(grid);
 
       if (!parsed.ok) {
         setStage({ status: "failed", message: parsed.error });
+        event.target.value = "";
+        return;
+      }
+
+      /*
+       * ⚠ THE ROW CAP IS ASKED HERE, AND IT HAS TO BE ASKED SOMEWHERE ON THIS
+       * SIDE NOW. `leadUploadSchema` still enforces it on the single-request
+       * path, but no single request on the staged path ever sees the whole
+       * file — so without this an absurd spreadsheet would upload a slice at a
+       * time until it met 0092's 500-slice backstop, which is set to stop abuse
+       * and says so in those terms. Asked BEFORE the mask list renders, because
+       * refusing a file after the admin has ticked twenty sources is a worse
+       * screen than refusing it on the way in.
+       */
+      if (parsed.rows.length > MAX_UPLOAD_ROWS) {
+        setStage({ status: "failed", message: TOO_MANY_ROWS_MESSAGE });
         event.target.value = "";
         return;
       }
@@ -164,8 +248,91 @@ export function LeadsUploadForm({
   function startAgain() {
     setStage({ status: "idle" });
     setResult(null);
+    setProgress(null);
     search.reset();
     if (fileInput.current) fileInput.current.value = "";
+  }
+
+  /**
+   * The irreversible step: stage every row, then swap the snapshot.
+   *
+   * ⚠ EVERY FILE TAKES THIS PATH, a 300-row one included. A size branch — one
+   * call under 2,000 rows, slices above — would mean the route exercised in
+   * development is not the route the client's real files take, which is the
+   * precise asymmetry that leaves a bug living in the half nobody runs. Three
+   * round trips instead of one for a small file is milliseconds.
+   *
+   * ⚠ THE APPENDS ARE SEQUENTIAL, AND THAT IS REQUIRED RATHER THAN CAUTIOUS.
+   * `lead_upload_append()` numbers each slice `max(seq) + 1` under a UNIQUE
+   * (batch_id, seq) constraint, so two in flight at once race for the same
+   * number and one comes back 23505 — the constraint is doing its job, and the
+   * upload would fail for a reason no admin could act on. Posting them in order
+   * is also what makes the bar's count true at every point.
+   *
+   * ⚠ AND ANY FAILURE CANCELS THE BATCH. The previous snapshot is untouched
+   * whatever happens here — nothing has been written to `public.leads` until
+   * the commit — so the only thing a failure leaves behind is staged rows, and
+   * cancelling takes them with it. `cancelLeadUpload()` never reports a problem
+   * of its own, so the message the admin reads is always the one that actually
+   * went wrong.
+   */
+  async function replaceAll(rows: LeadRow[], maskedNow: string[]) {
+    setResult(null);
+    setSaving(true);
+    setProgress({ sent: 0, total: rows.length });
+
+    try {
+      const begun = await beginLeadUpload();
+      if (!begun.ok || !begun.batchId) {
+        setResult(begun);
+        return;
+      }
+      const batchId = begun.batchId;
+
+      /*
+       * ⚠ SLICED BY MEASURED BYTES, NOT BY A ROW COUNT, and that was a real
+       * correction rather than a refinement. A flat 1,500 rows a slice is 928 KB
+       * once every one of the nineteen columns is populated — 7% under the 1 MB
+       * body limit, which is the same bug at a higher threshold: fine on the
+       * client's current sparse export, broken the first time a full file
+       * arrived. `sliceLeadRows()` packs to `UPLOAD_CHUNK_BYTES` with the row
+       * count as a backstop, so the guarantee holds on a file nobody has seen
+       * yet. It is pure and `lead-parse.test.ts` drives pathological rows
+       * through it.
+       */
+      let sent = 0;
+      for (const slice of sliceLeadRows(rows)) {
+        const appended = await appendLeadUpload(batchId, slice);
+        if (!appended.ok) {
+          await cancelLeadUpload(batchId);
+          setResult(appended);
+          return;
+        }
+        sent += slice.length;
+        setProgress({ sent, total: rows.length });
+      }
+
+      const committed = await commitLeadUpload(batchId, maskedNow);
+      if (!committed.ok) await cancelLeadUpload(batchId);
+      setResult(committed);
+    } catch {
+      /*
+       * A thrown action is a dropped connection or a Next-level refusal rather
+       * than anything the RPC said, so there is no message of its own worth
+       * showing — and the thrown value could be a stack-shaped string, which
+       * must never reach a user, so it is not even bound. The batch is left to 0092's sweep: there is no
+       * batch id in scope on every path through this catch, and an abandoned
+       * one costs a few staged rows that the next upload clears.
+       */
+      setResult({
+        error:
+          "That upload did not finish. The previous list is unchanged — try again.",
+        fieldErrors: {},
+      });
+    } finally {
+      setSaving(false);
+      setProgress(null);
+    }
   }
 
   /*
@@ -232,7 +399,9 @@ export function LeadsUploadForm({
         </div>
 
         {stage.status === "reading" && (
-          <p className="text-muted-foreground text-sm">Reading the spreadsheet…</p>
+          <p role="status" className="text-muted-foreground text-sm">
+            Reading the spreadsheet… a large file can take a few seconds.
+          </p>
         )}
         {stage.status === "failed" && <FormNotice message={stage.message} />}
 
@@ -362,22 +531,49 @@ export function LeadsUploadForm({
                 type="button"
                 className="h-11 w-full"
                 disabled={saving || saved}
-                onClick={() =>
-                  startSaving(async () => {
-                    setResult(
-                      await replaceLeads(stage.parsed.rows, [...masked]),
-                    );
-                  })
-                }
+                onClick={() => void replaceAll(stage.parsed.rows, [...masked])}
               >
                 <UploadIcon className="size-4" aria-hidden />
                 {saving
                   ? "Replacing…"
                   : `Replace all leads with these ${stage.parsed.rows.length.toLocaleString("en-IN")}`}
               </Button>
+              {/*
+                ⚠ THE BAR EXISTS BECAUSE A LARGE UPLOAD IS NOW MINUTES OF
+                ROUND TRIPS, NOT ONE REQUEST. With a single call there was
+                nothing to report and "Replacing…" was the whole truth; a
+                100,000-row file is ~67 of them, and a disabled button for two
+                minutes is indistinguishable from the dead button this change
+                exists to fix.
+
+                It counts rows SENT, which is what the browser actually knows —
+                see `Progressing`. The last slice landing is NOT the end: the
+                commit is still to come and is the step that can take longest on
+                a big file, so the line says "Finishing" at 100% rather than
+                leaving a full bar sitting there looking stuck.
+              */}
+              {progress && (
+                <div className="space-y-1.5" aria-live="polite">
+                  <Progress
+                    value={
+                      progress.total > 0
+                        ? Math.round((progress.sent / progress.total) * 100)
+                        : 0
+                    }
+                    className="h-1.5"
+                  />
+                  <p className="text-muted-foreground text-xs">
+                    {progress.sent >= progress.total
+                      ? `Finishing — replacing the list with ${progress.total.toLocaleString("en-IN")} ${progress.total === 1 ? "lead" : "leads"}…`
+                      : `Uploading… ${progress.sent.toLocaleString("en-IN")} / ${progress.total.toLocaleString("en-IN")} rows (${Math.round((progress.sent / progress.total) * 100)}%)`}
+                  </p>
+                </div>
+              )}
               <p className="text-muted-foreground text-xs">
                 Every lead currently in KUbeats is removed and these take their
                 place. Sources and their rep mapping are kept.
+                {stage.parsed.rows.length > UPLOAD_CHUNK_ROWS &&
+                  " A file this size is sent in parts and replaces the list in one step at the end, so nothing changes until it has all arrived."}
               </p>
             </div>
           </div>

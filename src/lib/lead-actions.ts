@@ -6,6 +6,11 @@ import { logError, toFriendlyMessage } from "@/lib/errors";
 import { CHECK_FIELDS } from "@/lib/visit-form-state";
 import type { AdminState } from "@/lib/admin-form-state";
 import {
+  leadUploadMessage,
+  readLeadUploadSummary,
+  type LeadUploadState,
+} from "@/lib/lead-upload-receipt";
+import {
   leadFieldErrors,
   leadUploadSchema,
   type LeadRow,
@@ -29,13 +34,38 @@ import {
  * (`createMember()`, because there is no other way to create an auth user) is
  * the shape to compare against — this is not that shape.
  *
- * ⚠ 480 ROWS GO UP AS JSON, NOT AS A FILE. The .xlsx is parsed in the browser
+ * ⚠ THE ROWS GO UP AS JSON, NOT AS A FILE. The .xlsx is parsed in the browser
  * and never uploaded, never stored, and never reaches a bucket: there is no
- * "raw file" to protect, retain or flush. That also sidesteps the 1 MB default
- * Server Action body limit, which a 1–2 MB spreadsheet would exceed —
- * `leadRowSchema` has already reduced each row to eleven short strings by the
- * time it is posted, which for the client's file is a few hundred kilobytes of
- * JSON.
+ * "raw file" to protect, retain or flush. `leadRowSchema` has already reduced
+ * each row to nineteen short strings by the time it is posted.
+ *
+ * ⚠ AND THAT DOES NOT SIDESTEP THE 1 MB SERVER ACTION BODY LIMIT, WHICH IS
+ * WHAT THIS COMMENT USED TO CLAIM. It said the JSON avoided the limit a 1–2 MB
+ * spreadsheet would hit, and for the client's ~480-row file that was true by
+ * accident of size. The limit applies to the BODY, whatever is in it: the
+ * nineteen-column shape reaches 1 MB at roughly 2,200 rows, past which this
+ * action answers HTTP 500 with "Body exceeded 1 MB limit" and the admin sees a
+ * button that does nothing. `MAX_UPLOAD_ROWS` could not save them — the
+ * transport gave out long before the cap was reached.
+ *
+ * SO THE SCREEN NO LONGER CALLS THIS ONE. `leads-upload-form.tsx` goes through
+ * `lead-upload-actions.ts` for EVERY file, a 300-row one included — one path,
+ * always exercised. A branch at "2,200 rows" would have meant the common case
+ * in development took the short route and the client's real files took the
+ * other, which is the precise asymmetry that lets a bug live in the half nobody
+ * runs.
+ *
+ * ⚠ `replace_leads()` IS STILL THE ONLY THING THAT WRITES A SNAPSHOT, THOUGH —
+ * on both paths. `public.lead_upload_commit()` (migration 0092) reassembles the
+ * staged slices in the database and then CALLS it; there is no second copy of
+ * the nineteen-column insert anywhere, which is what makes "the two paths agree"
+ * true by construction rather than by discipline.
+ *
+ * `replaceLeads()` IS KEPT AND IS NOT DEAD. It is the single-request entry
+ * point to that same RPC — still what the integration suite exercises, still
+ * the shape every pre-0092 caller used, and still the right thing for anything
+ * that genuinely holds all its rows at once. What it must not become again is
+ * the screen's path for a file of unknown size.
  */
 
 /** Admin screens use one state shape; this is theirs. */
@@ -74,7 +104,7 @@ const UUID =
 export async function replaceLeads(
   rows: LeadRow[],
   maskedSources: string[],
-): Promise<AdminState & { summary?: { total: number; unassigned: number; newSources: number } }> {
+): Promise<LeadUploadState> {
   const gate = await requireAdmin();
   if (!gate.ok) return denied(gate.error);
 
@@ -82,8 +112,8 @@ export async function replaceLeads(
   if (!parsed.success) {
     const fieldErrors = leadFieldErrors(parsed.error);
     return {
-      // The array-level messages ("no data rows", "more than 10,000 rows") are
-      // the ones an admin can act on, so one is surfaced rather than the
+      // The array-level messages ("no data rows", "more than 200,000 rows")
+      // are the ones an admin can act on, so one is surfaced rather than the
       // generic sentence when there is one to show.
       error: parsed.error.issues[0]?.message ?? CHECK_FIELDS,
       fieldErrors,
@@ -102,14 +132,7 @@ export async function replaceLeads(
     );
   }
 
-  const summary = (data ?? {}) as {
-    total?: number;
-    unassigned?: number;
-    new_sources?: number;
-  };
-  const total = summary.total ?? 0;
-  const unassigned = summary.unassigned ?? 0;
-  const newSources = summary.new_sources ?? 0;
+  const summary = readLeadUploadSummary(data);
 
   revalidatePath("/leads");
   revalidatePath("/leads/manage");
@@ -118,22 +141,16 @@ export async function replaceLeads(
     error: null,
     fieldErrors: {},
     ok: true,
-    // The three numbers the RPC counted as it went, not the ones the browser
-    // promised beforehand — the same "receipt, not a promise" rule
-    // `DeleteMemberState` states. An admin who has just destroyed the previous
-    // snapshot is owed what actually landed.
-    message: [
-      `${total.toLocaleString("en-IN")} ${total === 1 ? "lead" : "leads"} uploaded.`,
-      unassigned > 0
-        ? `${unassigned.toLocaleString("en-IN")} had no source and went to Unassigned.`
-        : null,
-      newSources > 0
-        ? `${newSources} new ${newSources === 1 ? "source" : "sources"} added to the catalogue — map ${newSources === 1 ? "it" : "them"} to a rep below.`
-        : null,
-    ]
-      .filter(Boolean)
-      .join(" "),
-    summary: { total, unassigned, newSources },
+    /*
+     * ⚠ THE SENTENCE IS BUILT IN `lead-upload-receipt.ts`, SHARED WITH THE
+     * CHUNKED PATH, and it was moved there rather than copied. Both paths end
+     * in this same RPC and come back with the same three numbers, so an admin
+     * must not be able to tell from the wording which route their file took.
+     * Two copies would drift invisibly: each one reads perfectly well on its
+     * own.
+     */
+    message: leadUploadMessage(summary),
+    summary,
   };
 }
 

@@ -102,6 +102,24 @@ const CODE_MESSAGES: Record<string, string> = {
   FO038: "That institute is closed, so it does not take a follow-up.",
   // PostgREST
   PGRST116: "We could not find that.",
+  /*
+   * A FUNCTION THE BUILD EXPECTS AND THE DATABASE HAS NOT GOT — the third
+   * spelling of "the app is newer than its schema", beside 42703 and PGRST204
+   * above.
+   *
+   * PGRST202 is "could not find the function public.x in the schema cache". It
+   * cannot be caused by anything a user typed, and it is the exact answer a
+   * build gives when an RPC-only migration has not been applied — the case
+   * `npm run check:schema` is structurally unable to catch, because such a
+   * migration adds no column for it to look for. Migration 0092's four
+   * `lead_upload_*` RPCs are the current example.
+   *
+   * Left to the generic fallback it reads "we could not start that upload",
+   * which is indistinguishable from a network blip and sends somebody hunting
+   * for a bug in the browser. The function name stays in the server log where
+   * logError puts it.
+   */
+  PGRST202: DATABASE_BEHIND,
   PGRST204: DATABASE_BEHIND,
   PGRST205: "The app is not fully set up yet. Please contact your admin.",
   PGRST301: "Your session has expired. Please sign in again.",

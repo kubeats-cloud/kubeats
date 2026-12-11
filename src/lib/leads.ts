@@ -302,24 +302,40 @@ export type LeadsAdminResult =
  * Everything the admin screen renders: the current snapshot's shape, the
  * persistent source catalogue with its mapping, and the reps to map to.
  *
- * COUNTED IN THE APP RATHER THAN WITH A GROUPED QUERY, for the reason
- * `listStatusRows()` gives for its own three counts: the volume is one
- * spreadsheet, PostgREST has no `group by`, and an admin needs "how many, and
- * is anything unmapped", not an exact census computed server-side. One read of
- * `(source_name, masked)` over ~480 rows is a few kilobytes.
+ * ⚠ COUNTED IN THE DATABASE, AND IT USED TO BE COUNTED HERE. This function read
+ * every lead row and tallied them in TypeScript, on a premise it stated out
+ * loud — "the volume is one spreadsheet ... one read of (source_name, masked)
+ * over ~480 rows is a few kilobytes". The chunked upload (migration 0092) made
+ * a 100,000-row snapshot possible and that premise false, and the way it failed
+ * is the worst available: PostgREST caps a response at 1,000 rows and the cap
+ * is SILENT — no error, no header this client checks, just a thousand rows. So
+ * an admin who had just uploaded 40,000 leads saw the receipt say "40,000 leads
+ * uploaded" and the card above it say "1,000 leads in the current list", which
+ * reads exactly like an upload that failed. Seen in a browser, not reasoned
+ * about.
  *
- * ⚠ THE CONTACT COLUMNS ARE NOT SELECTED. This screen shows counts and
- * mapping; it never shows a lead's phone or email, so it does not ask for them.
- * An admin is entitled to read them — `leads_select` allows it — but a payload
- * that does not contain four hundred and eighty email addresses is a better
- * payload than one that does, and this is the read that would otherwise grow
- * into "while we are here, show the rows too".
+ * `lead_source_counts()` is one grouped query returning one row per source
+ * INCLUDING the NULL group, so the total, the Unassigned count and the
+ * per-source figures all come out of the same answer and cannot disagree with
+ * each other. 0092 §5 records why the three client-side alternatives — PostgREST
+ * aggregates, per-source head counts, paging — were each rejected.
+ *
+ * ⚠ NO LEAD ROW IS READ HERE AT ALL NOW, which is the stronger form of the rule
+ * this function already followed. It never selected the contact columns because
+ * the screen shows counts and mapping and never shows a phone or an email; it
+ * now does not select a lead row of any shape. The payload is one row per
+ * source whatever the snapshot's size.
+ *
+ * `uploaded_at` IS THE ONE THING STILL READ OFF A ROW, through
+ * `last_lead_upload_at()` (migration 0085) — a single scalar, already built for
+ * this question, and already DEFINER so it answers the same for everyone.
  */
 export async function getLeadsAdminModel(): Promise<LeadsAdminResult> {
   const supabase = await createClient();
 
-  const [leads, sources, mapping, reps] = await Promise.all([
-    supabase.from("leads").select("source_name, masked, uploaded_at"),
+  const [leads, uploadedAtRow, sources, mapping, reps] = await Promise.all([
+    supabase.rpc("lead_source_counts"),
+    supabase.rpc("last_lead_upload_at"),
     supabase
       .from("lead_sources")
       .select("name, is_active, first_seen_at")
@@ -332,7 +348,22 @@ export async function getLeadsAdminModel(): Promise<LeadsAdminResult> {
       .order("name"),
   ]);
 
-  const failure = leads.error ?? sources.error ?? mapping.error ?? reps.error;
+  /*
+   * ⚠ `uploadedAtRow.error` IS FATAL HERE, NOT SHRUGGED OFF, and that is a
+   * judgement rather than an oversight. A null RESULT is normal — it means
+   * nothing has been uploaded yet, and the card says so. A null because the
+   * CALL failed means the database is missing `last_lead_upload_at()` (0085) or
+   * refusing it, and shrugging would render "Nothing uploaded yet" over a table
+   * full of leads: a silent lie on the one card an admin checks after an
+   * upload. An error message they can act on is better than a wrong number they
+   * cannot see is wrong.
+   */
+  const failure =
+    leads.error ??
+    uploadedAtRow.error ??
+    sources.error ??
+    mapping.error ??
+    reps.error;
   if (failure) {
     logError("leads:admin", failure);
     return {
@@ -341,31 +372,45 @@ export async function getLeadsAdminModel(): Promise<LeadsAdminResult> {
     };
   }
 
-  const leadRows = leads.data ?? [];
+  /*
+   * One row per source, plus the NULL row for Unassigned. Read defensively
+   * because it crosses a JSON boundary: a count that came back as something
+   * other than a number would otherwise make `total` NaN and render as "NaN
+   * leads in the current list" on the screen this change exists to make honest.
+   */
+  const countRows = (leads.data ?? []) as {
+    source_name: string | null;
+    total: number | null;
+    masked_total: number | null;
+  }[];
 
   const counts = new Map<string, number>();
   const maskedCounts = new Map<string, number>();
   let unassigned = 0;
-  // The newest uploaded_at across the snapshot. Every row of one upload shares
-  // a timestamp, so this is "when was the current snapshot taken" — taken as a
-  // max rather than off the first row, because a partially-swapped table would
-  // otherwise report the wrong one and say nothing about it.
-  let uploadedAt: string | null = null;
+  let total = 0;
 
-  for (const row of leadRows) {
+  for (const row of countRows) {
+    const rowTotal = Number(row.total ?? 0);
+    const rowMasked = Number(row.masked_total ?? 0);
+    total += rowTotal;
     if (row.source_name) {
-      counts.set(row.source_name, (counts.get(row.source_name) ?? 0) + 1);
-      if (row.masked) {
-        maskedCounts.set(
-          row.source_name,
-          (maskedCounts.get(row.source_name) ?? 0) + 1,
-        );
-      }
+      counts.set(row.source_name, rowTotal);
+      maskedCounts.set(row.source_name, rowMasked);
     } else {
-      unassigned += 1;
+      // The NULL group IS the Unassigned bucket — the same row of the same
+      // answer, so the two figures cannot drift apart.
+      unassigned += rowTotal;
     }
-    if (!uploadedAt || row.uploaded_at > uploadedAt) uploadedAt = row.uploaded_at;
   }
+
+  /*
+   * "When was the current snapshot taken", from the scalar built for exactly
+   * that question in 0085. It is a `max(uploaded_at)` over the table, which is
+   * what the old row-by-row tally computed here — deliberately a max rather
+   * than the first row's value, because a partially-swapped table would
+   * otherwise report the wrong one and say nothing about it.
+   */
+  const uploadedAt = (uploadedAtRow.data as string | null) ?? null;
 
   const repsBySource = new Map<string, string[]>();
   for (const row of mapping.data ?? []) {
@@ -377,7 +422,7 @@ export async function getLeadsAdminModel(): Promise<LeadsAdminResult> {
   return {
     ok: true,
     model: {
-      snapshot: { total: leadRows.length, unassigned, uploadedAt },
+      snapshot: { total, unassigned, uploadedAt },
       sources: (sources.data ?? []).map((source) => {
         const leadCount = counts.get(source.name) ?? 0;
         return {

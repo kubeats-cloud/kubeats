@@ -7,13 +7,19 @@ import {
   LEAD_SHEET_HEADINGS,
   MAX_CELL_LENGTH,
   MAX_UPLOAD_ROWS,
+  UPLOAD_CHUNK_BYTES,
+  UPLOAD_CHUNK_ROWS,
   findLeadHeader,
+  leadChunkSchema,
   leadRowSchema,
   leadUploadSchema,
   normaliseHeader,
   parseLeadSheet,
   sheetIsLeadSheet,
+  sliceLeadRows,
   stripLeadingBacktick,
+  type LeadField,
+  type LeadRow,
 } from "@/lib/validation/lead";
 import { columnIndex, readSheetGrid, XlsxReadError } from "@/lib/xlsx-read";
 
@@ -825,7 +831,9 @@ describe("normaliseHeader", () => {
   it("holds exactly the nineteen fields, by twenty headings", () => {
     const fields = new Set(Object.values(LEAD_COLUMNS));
     expect(fields.size).toBe(19);
-    expect(Object.keys(LEAD_COLUMNS)).toHaveLength(20);
+    // Twenty-three headings: nineteen fields, plus the second spelling of
+    // "Registration Date" and the three extra spellings of the source column.
+    expect(Object.keys(LEAD_COLUMNS)).toHaveLength(23);
   });
 });
 
@@ -1250,6 +1258,94 @@ describe("parseLeadSheet", () => {
 
 /* ------------------------------------------------------------------ */
 
+/**
+ * The source column under every name the client's report builder emits.
+ *
+ * ⚠ THIS WAS A BLOCKER, NOT A NICETY, AND THE FAILURE WAS AT THE WRONG LAYER.
+ * "sou" was the only heading mapped to `source_name`, so a file headed "Source"
+ * had no source column at all — which means it failed `identifiesLeadSheet()`
+ * rather than `REQUIRED_COLUMNS`, and the admin was told "couldn't find the
+ * leads sheet in that file" while holding a perfectly good export. The only fix
+ * available to them was renaming a column in Excel, which nothing on screen
+ * suggested.
+ *
+ * So all four spellings are driven through the REAL parser rather than asserted
+ * against `LEAD_COLUMNS`: the map having the right key proves nothing if the
+ * sheet-choosing rule above it still refuses the file.
+ */
+describe("the source heading, in all four spellings", () => {
+  const sourceHeadings = ["SOU", "Source", "Source Name", "Lead Source"];
+
+  it.each(sourceHeadings)("reads %s as the source column", (heading) => {
+    const result = parseLeadSheet([
+      ["Registered Name", heading],
+      ["Asha Rao", "Google Ads"],
+    ]);
+    expect(result.ok, `${heading} was not recognised`).toBe(true);
+    if (!result.ok) return;
+    expect(result.rows[0].source_name).toBe("Google Ads");
+    expect(result.sources).toEqual(["Google Ads"]);
+  });
+
+  /*
+   * The half that actually broke: choosing the sheet. A workbook whose data tab
+   * is headed "Source" has to be IDENTIFIED as the leads sheet, not merely
+   * parsed once somebody has pointed at it.
+   */
+  it.each(sourceHeadings)("identifies a %s-headed sheet as the leads sheet", (heading) => {
+    expect(sheetIsLeadSheet([["Registered Name", heading]])).toBe(true);
+    expect(sheetIsLeadSheet([["Registered Email", heading]])).toBe(true);
+  });
+
+  it("survives the case and whitespace a web export carries", () => {
+    // Lower case, a non-breaking space and a trailing colon — the three things
+    // normaliseHeader() exists for, on the new headings rather than the old.
+    expect(normaliseHeader("lead source:")).toBe("lead source");
+    const result = parseLeadSheet([
+      ["Registered Name", "  LEAD  SOURCE "],
+      ["Asha Rao", "Google Ads"],
+    ]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.rows[0].source_name).toBe("Google Ads");
+  });
+
+  /*
+   * ⚠ FOUR SPELLINGS, ONE COLUMN. `headerColumnsIn()` is first-wins per FIELD,
+   * so a sheet carrying two of them must take the leftmost and IGNORE the
+   * other — not map both onto `source_name`, which would make the rightmost
+   * one's cells overwrite the real source for every row.
+   */
+  it("takes the leftmost when a sheet carries two of them", () => {
+    const result = parseLeadSheet([
+      ["Registered Name", "SOU", "Source"],
+      ["Asha Rao", "Google Ads", "ignore me"],
+    ]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.rows[0].source_name).toBe("Google Ads");
+  });
+
+  /*
+   * And the messages name both, because they are read by somebody comparing
+   * them against a spreadsheet. Told only "SOU", an admin whose file says
+   * "Source" goes off to rename a column this parser reads perfectly well.
+   */
+  it("names both accepted spellings in the messages that ask for it", () => {
+    expect(LEAD_SHEET_HEADINGS).toContain("SOU");
+    expect(LEAD_SHEET_HEADINGS).toContain("Source");
+
+    const missing = parseLeadSheet([
+      ["Registered Name", "City"],
+      ["Asha Rao", "Ahmedabad"],
+    ]);
+    expect(missing.ok).toBe(false);
+    if (missing.ok) return;
+    expect(missing.error).toContain("SOU");
+    expect(missing.error).toContain("Source");
+  });
+});
+
 describe("leadUploadSchema", () => {
   const one = {
     source_name: "Google Ads",
@@ -1281,10 +1377,48 @@ describe("leadUploadSchema", () => {
     ).toBe(false);
   });
 
-  it("bounds how much JSON one action can be made to swallow", () => {
+  /*
+   * ⚠ THE CAP IS NOW A BOUND ON A WHOLE FILE, NOT ON ONE REQUEST, and at 10,000
+   * it was neither: the rows travelled as a single Server Action body, which
+   * Next caps at 1 MB, and the nineteen-column shape reaches that at about
+   * 2,200 rows. The transport gave out at a fifth of the cap, so the message
+   * this schema holds was unreachable and the admin got an HTTP 500 instead.
+   * `UPLOAD_CHUNK_ROWS` is what bounds a request now; this bounds the file.
+   *
+   * ASSERTED AGAINST THE CONSTANT, NEVER AGAINST A LITERAL 200,000, so raising
+   * it again is one edit rather than two that can disagree.
+   */
+  it("bounds a whole file at MAX_UPLOAD_ROWS", () => {
     const rows = Array.from({ length: MAX_UPLOAD_ROWS + 1 }, () => one);
     const parsed = leadUploadSchema.safeParse({ rows, maskedSources: [] });
     expect(parsed.success).toBe(false);
+  });
+
+  it("accepts a file right on the cap", () => {
+    // The boundary in the other direction, which an off-by-one in `.max()`
+    // would otherwise turn into "your 200,000-row file is too big".
+    const rows = Array.from({ length: MAX_UPLOAD_ROWS }, () => one);
+    expect(leadUploadSchema.safeParse({ rows, maskedSources: [] }).success).toBe(
+      true,
+    );
+  });
+
+  /*
+   * ⚠ AND THE SENTENCE MUST NOT SAY "SPLIT IT AND UPLOAD IN PARTS" AGAIN. Every
+   * upload is a snapshot SWAP — each one deletes every lead — so a file taken in
+   * parts leaves only the LAST part. That advice did not merely go stale when
+   * chunking arrived; it destroyed data for anyone who followed it, and this is
+   * the assertion that stops it coming back in a tidy-up.
+   */
+  it("never tells an admin to split the file", () => {
+    const rows = Array.from({ length: MAX_UPLOAD_ROWS + 1 }, () => one);
+    const parsed = leadUploadSchema.safeParse({ rows, maskedSources: [] });
+    expect(parsed.success).toBe(false);
+    if (parsed.success) return;
+    const message = parsed.error.issues[0]?.message ?? "";
+    expect(message).not.toMatch(/split/i);
+    expect(message).not.toMatch(/in parts/i);
+    expect(message).toContain(MAX_UPLOAD_ROWS.toLocaleString("en-IN"));
   });
 
   /*
@@ -1298,5 +1432,194 @@ describe("leadUploadSchema", () => {
       maskedSources: [],
     });
     expect("masked" in parsed.rows[0]).toBe(false);
+  });
+});
+
+/**
+ * One slice, as `appendLeadUpload()` judges it.
+ *
+ * ⚠ THE CAP HERE IS THE ONE THAT ACTUALLY PREVENTS THE ORIGINAL BUG, which is
+ * why it is tested against the same constant the form slices by. A slice is a
+ * whole Server Action body; if the server let through more rows than the browser
+ * sends, a forged caller could reintroduce the 1 MB failure, and if the browser
+ * sent more than the server allowed, every upload past one slice would be
+ * refused. One constant, both sides.
+ */
+describe("leadChunkSchema", () => {
+  const one = {
+    source_name: "Google Ads",
+    name: "Asha Rao",
+    email: null,
+    mobile: null,
+    state: null,
+    city: null,
+    user_id: null,
+    payment_status: null,
+    candidate_id: null,
+    programs: null,
+    admission_status: null,
+    ...NO_FORMAT,
+  };
+
+  it("accepts a full slice and refuses one row more", () => {
+    const full = Array.from({ length: UPLOAD_CHUNK_ROWS }, () => one);
+    expect(leadChunkSchema.safeParse({ rows: full }).success).toBe(true);
+    expect(leadChunkSchema.safeParse({ rows: [...full, one] }).success).toBe(
+      false,
+    );
+  });
+
+  it("refuses an empty slice", () => {
+    expect(leadChunkSchema.safeParse({ rows: [] }).success).toBe(false);
+  });
+
+});
+
+/**
+ * The slicer, and the guarantee the whole chunked upload rests on.
+ *
+ * ⚠ THIS SUITE IS WHY THE SLICER COUNTS BYTES AND NOT ROWS. The first version
+ * of this feature cut slices at a flat 1,500 rows on the reasoning that a
+ * nineteen-column row is "250–300 bytes". It is, on the client's CURRENT export,
+ * where Programs, Admission Status and all eight Format columns arrive empty.
+ * Populate them — a real name, a real email, a programme title, a counsellor —
+ * and the row is about 620 bytes, so 1,500 of them is 928 KB: seven per cent
+ * under the 1 MB Server Action body limit, which is the ORIGINAL BUG with a
+ * higher threshold. It would have passed every test written against the
+ * client's own file and failed the first full one.
+ *
+ * So the bound is measured, and these tests measure it on rows far worse than
+ * any real file: the point is a guarantee that holds on a spreadsheet nobody
+ * has seen yet.
+ */
+describe("sliceLeadRows", () => {
+  /*
+   * The nineteen field names, taken from `LEAD_COLUMNS` rather than written
+   * out, so a twentieth column added to the import is covered by the
+   * pathological case below without anybody remembering to add it here.
+   */
+  const LEAD_FIELDS = [...new Set(Object.values(LEAD_COLUMNS))] as LeadField[];
+
+  const fill = (over: Partial<Record<LeadField, string | null>> = {}): LeadRow =>
+    ({
+    source_name: "Google Ads - Performance Max - Nov",
+    name: "Ashalatha Ramchandra Rao",
+    email: "ashalatha.ramchandra.rao@example.com",
+    mobile: "+91-9876543210",
+    state: "Gujarat",
+    city: "Ahmedabad",
+    user_id: "USR-00481927",
+    payment_status: "Approved",
+    candidate_id: "CAND-2026-00481927",
+    programs: "B.Tech Computer Science and Engineering",
+    admission_status: "Application Submitted",
+    registration_date: "28/11/2026",
+    verification_status: "Verified",
+    form_initiated: "Yes",
+    application_id: "APP-2026-0048192",
+    counsellor_status: "Contacted",
+    counsellor_name: "Priyanka Deshmukh",
+    exam_given: "Yes",
+    interview_given: "No",
+    ...over,
+  });
+
+  const bytesOf = (slice: readonly LeadRow[]) =>
+    new TextEncoder().encode(JSON.stringify(slice)).length;
+
+  it("keeps every slice under the byte budget, on a densely populated file", () => {
+    const rows = Array.from({ length: 20_000 }, () => fill());
+    const slices = sliceLeadRows(rows);
+
+    expect(slices.flat()).toHaveLength(rows.length);
+    for (const slice of slices) {
+      expect(bytesOf(slice)).toBeLessThanOrEqual(UPLOAD_CHUNK_BYTES);
+    }
+  });
+
+  /*
+   * The worst case the schema actually permits: every one of the nineteen cells
+   * at MAX_CELL_LENGTH. No spreadsheet contains this, which is exactly why a
+   * row-count slicer would never have been caught by a realistic fixture — at
+   * 1,000 rows a slice this is 9.5 MB, nine times over the limit.
+   */
+  it("keeps every slice under the budget on pathological rows too", () => {
+    const long = "x".repeat(MAX_CELL_LENGTH);
+    const rows = Array.from({ length: 2_000 }, () =>
+      fill(Object.fromEntries(LEAD_FIELDS.map((field) => [field, long]))),
+    );
+    const slices = sliceLeadRows(rows);
+
+    expect(slices.flat()).toHaveLength(rows.length);
+    for (const slice of slices) {
+      expect(bytesOf(slice)).toBeLessThanOrEqual(UPLOAD_CHUNK_BYTES);
+      // And it still makes progress rather than emitting empty slices.
+      expect(slice.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("caps a slice at UPLOAD_CHUNK_ROWS when the rows are small", () => {
+    // The client's real shape: nearly every column empty, so the byte budget
+    // alone would pack thousands into one request.
+    const sparse = Array.from({ length: UPLOAD_CHUNK_ROWS * 3 }, () =>
+      fill(
+        Object.fromEntries(
+          LEAD_FIELDS.filter((f) => f !== "name" && f !== "source_name").map(
+            (field) => [field, null],
+          ),
+        ),
+      ),
+    );
+    const slices = sliceLeadRows(sparse);
+
+    for (const slice of slices) {
+      expect(slice.length).toBeLessThanOrEqual(UPLOAD_CHUNK_ROWS);
+    }
+    expect(slices.flat()).toHaveLength(sparse.length);
+  });
+
+  /*
+   * ⚠ THE BUDGET IS IN BYTES AND `String.length` IS NOT, which on this app's
+   * own data is a factor of three: one code unit per Devanagari character,
+   * three bytes each on the wire. A slicer measuring `.length` would cut a
+   * 500 KB slice that posts 1.5 MB — straight back over the limit, and only on
+   * the files most likely to carry Hindi or Gujarati names. This is the test
+   * that fails if the measurement ever goes back to counting characters.
+   */
+  it("measures UTF-8 bytes, not characters", () => {
+    const devanagari = "अशलता रामचंद्र राव".repeat(8);
+    const rows = Array.from({ length: 4_000 }, () =>
+      fill({ name: devanagari, city: devanagari, programs: devanagari }),
+    );
+    const slices = sliceLeadRows(rows);
+
+    expect(slices.flat()).toHaveLength(rows.length);
+    for (const slice of slices) {
+      expect(bytesOf(slice)).toBeLessThanOrEqual(UPLOAD_CHUNK_BYTES);
+    }
+    // And it really is the multi-byte text doing the work: these slices must be
+    // far shorter than the same count of ASCII rows would give.
+    const ascii = sliceLeadRows(Array.from({ length: 4_000 }, () => fill()));
+    expect(slices.length).toBeGreaterThan(ascii.length);
+  });
+
+  it("loses nothing and reorders nothing", () => {
+    // Identity, in order: the snapshot's rows are the spreadsheet's rows, and a
+    // slicer that dropped the last partial slice would be invisible in a count
+    // of slices.
+    const rows = Array.from({ length: 2_345 }, (_, index) =>
+      fill({ candidate_id: `C${index}` }),
+    );
+    const flat = sliceLeadRows(rows).flat();
+    expect(flat).toHaveLength(rows.length);
+    expect(flat.map((row) => row.candidate_id)).toEqual(
+      rows.map((row) => row.candidate_id),
+    );
+  });
+
+  it("returns nothing for no rows, rather than one empty slice", () => {
+    // An empty slice would be an append the RPC refuses with a check_violation,
+    // reported to an admin as a failed upload of a file that had no rows in it.
+    expect(sliceLeadRows([])).toEqual([]);
   });
 });

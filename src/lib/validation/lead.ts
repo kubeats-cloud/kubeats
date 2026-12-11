@@ -46,6 +46,18 @@ import { z } from "zod";
  * nothing to the next person to read this code. This table is the one place the
  * translation happens.
  *
+ * ⚠ AND SO IS "SOURCE", WHICH WAS A BLOCKER RATHER THAN A CONVENIENCE. Until
+ * this was added, "sou" was the ONLY heading that mapped to `source_name` — so
+ * a file whose column read "Source" had no source column at all, failed
+ * `identifiesLeadSheet()`, and was reported as "couldn't find the leads sheet
+ * in that file". The admin was holding a perfectly good export and the only fix
+ * was to rename a column in Excel, which nothing on screen told them to do.
+ * Their report builder emits whichever of the two the person who built the
+ * report picked, and we own neither spelling. "Source Name" and "Lead Source"
+ * are the same label with the noun restored and are recognised for the same
+ * reason the misspelled "Registation Date" is: it costs a line, and refusing a
+ * file over a heading we could simply read is the expensive half.
+ *
  * ⚠ TWO SPELLINGS MAP TO `registration_date`, AND THE WRONG ONE IS THE
  * CLIENT'S. Their export's heading reads "Registation Date" — no `r` in the
  * middle — and we do not own that spelling: it is produced by their report
@@ -67,6 +79,13 @@ export const LEAD_COLUMNS = {
   city: "city",
   "user id": "user_id",
   sou: "source_name",
+  // The same column under the names a Meritto report builder actually emits.
+  // Four spellings, one field: `headerColumnsIn()` is first-wins per FIELD, so
+  // a sheet carrying both "SOU" and "Source" takes the leftmost and ignores the
+  // other rather than mapping two columns onto one.
+  source: "source_name",
+  "source name": "source_name",
+  "lead source": "source_name",
   "payment status": "payment_status",
   "candidate id": "candidate_id",
   programs: "programs",
@@ -116,6 +135,14 @@ export const REQUIRED_COLUMNS: readonly LeadField[] = ["name", "source_name"];
  * Date", because this map exists to tell a person which column to look for in
  * THEIR spreadsheet. Printing the corrected spelling here would send them
  * hunting for a heading their export does not contain.
+ *
+ * `source_name` NAMES BOTH ACCEPTED SPELLINGS for the same reason pointed the
+ * other way. One heading per field is the rule here, and the source is the one
+ * field where the client's own exports genuinely carry either — so printing
+ * only "SOU" would send an admin holding a "Source"-headed file off to rename a
+ * column that this parser reads perfectly well. Both messages this map feeds
+ * are read by somebody comparing it against a spreadsheet, and "SOU (or
+ * Source)" is what they need to see.
  */
 const CLIENT_HEADINGS: Record<LeadField, string> = {
   name: "Registered Name",
@@ -124,7 +151,7 @@ const CLIENT_HEADINGS: Record<LeadField, string> = {
   state: "State",
   city: "City",
   user_id: "User Id",
-  source_name: "SOU",
+  source_name: "SOU (or Source)",
   payment_status: "Payment Status",
   candidate_id: "Candidate id",
   programs: "Programs",
@@ -387,12 +414,152 @@ export type LeadRow = {
 /**
  * How many rows one upload may carry.
  *
- * The client's file is ~480. Ten thousand is roughly twenty times that, which
- * leaves room for a year's growth and still bounds the JSON a single action can
- * be made to swallow. Stated as a schema limit rather than a comment because
- * the payload arrives from a browser and nothing else caps it.
+ * ⚠ THIS IS NO LONGER THE SIZE CONTROL, AND WHEN IT WAS 10,000 IT NEVER GOT TO
+ * BE ONE. The rows used to travel as a single Server Action body, and Next's
+ * default limit for one of those is 1 MB — which the nineteen-column shape
+ * reaches at roughly 2,200 rows. So the cap sat at 10,000 while the transport
+ * gave out at a fifth of it, and the admin got an HTTP 500 ("Body exceeded 1 MB
+ * limit") that renders as a dead button rather than a message naming a row
+ * count. `UPLOAD_CHUNK_BYTES` below is what actually bounds a request now: the
+ * rows are staged in slices packed to a measured byte budget, each slice its
+ * own small POST, and the swap happens once in the database (migration 0092).
+ *
+ * WHAT THIS STILL DOES is bound a whole file, because an unbounded one is a
+ * browser tab that parses until it dies and a database asked to hold a snapshot
+ * nobody meant to upload. 200,000 is a little over four hundred times the
+ * client's current ~480-row export and twice the ~100,000 they have asked to be
+ * able to send — generous on purpose, since the thing it protects against is
+ * abuse and accident, not growth.
  */
-export const MAX_UPLOAD_ROWS = 10_000;
+export const MAX_UPLOAD_ROWS = 200_000;
+
+/**
+ * How big one request's worth of rows may be, in bytes of JSON.
+ *
+ * ⚠ BYTES, NOT ROWS, AND THE FIRST ATTEMPT AT THIS WAS ROWS. "1,500 rows, which
+ * is a few hundred KB" was the obvious reading and it is wrong on a full file:
+ * a nineteen-column row with every column populated — a real name, a real
+ * email, a programme title, a counsellor — serialises to about 620 bytes, so
+ * 1,500 of them is 928 KB. That is 7% under the 1 MB Server Action body limit,
+ * which is to say it is the SAME BUG with a higher threshold: it would work on
+ * the client's current sparse export and fail the first time somebody sent a
+ * file whose columns were all filled in. `lead-parse.test.ts` measures exactly
+ * that and is what caught it.
+ *
+ * So the slicer packs to a measured byte budget and the row count below is only
+ * a backstop. 500 KB leaves a 2x margin for everything else in the body — the
+ * action id, the RSC envelope, the batch uuid — and the margin is the point:
+ * the failure this replaces was an HTTP 500 that renders as a dead button, so
+ * being well clear of the limit is worth a few more round trips. At 500 KB a
+ * 100,000-row file is roughly a hundred requests either way, dense or sparse.
+ */
+export const UPLOAD_CHUNK_BYTES = 500_000;
+
+/**
+ * How many rows go up in one request, at most.
+ *
+ * The backstop on `UPLOAD_CHUNK_BYTES` rather than the control: with the
+ * client's current export — where Programs, Admission Status and all eight
+ * Format columns arrive empty — a row is nearer 250 bytes, so the byte budget
+ * alone would put 2,000 of them in a slice and there is no reason to go that
+ * far. It also bounds the number of ROWS one `lead_upload_append()` has to
+ * validate, which is work done per request rather than per byte.
+ *
+ * ⚠ `appendLeadUpload()` CAPS A SLICE AT THIS SAME CONSTANT, so the browser's
+ * slicing and the server's bound are one number. Two would drift: a server
+ * bound below it refuses every upload past the first slice, and one above it
+ * lets a forged caller reintroduce the body-limit failure.
+ */
+export const UPLOAD_CHUNK_ROWS = 1_000;
+
+/**
+ * Cut parsed rows into slices small enough for one Server Action body each.
+ *
+ * ⚠ PURE AND EXPORTED SO THE GUARANTEE CAN BE TESTED RATHER THAN ASSERTED IN A
+ * COMMENT. "No single request exceeds the body limit" is the whole premise of
+ * the chunked upload, and the only honest way to hold it is to measure what is
+ * about to be sent — `lead-parse.test.ts` drives pathological rows through this
+ * and checks every slice it produces, which no amount of arithmetic about
+ * average row sizes could do.
+ *
+ * TWO BOUNDS, WHICHEVER BITES FIRST: the byte budget and the row cap. A slice
+ * always carries at least one row even if that row alone exceeds the budget —
+ * it cannot, since a row is capped at 19 × `MAX_CELL_LENGTH` ≈ 9.5 KB, but a
+ * loop that could emit an empty slice would never terminate, and "cannot
+ * happen" is not a reason to write one that would.
+ *
+ * The measurement is `JSON.stringify` on each row, which is what the action
+ * body will contain. Per row rather than per candidate slice, so the cost is
+ * linear in the file rather than quadratic — on a 100,000-row file the
+ * difference is seconds against minutes.
+ *
+ * ⚠ MEASURED IN UTF-8 BYTES, NOT IN `String.length`, AND THE DIFFERENCE IS A
+ * FACTOR OF THREE ON EXACTLY THE DATA THIS APP CARRIES. `.length` counts UTF-16
+ * code units, so a name in Devanagari — one code unit per character, THREE
+ * bytes each on the wire — would be undercounted by two thirds, and a slice
+ * measured at 500 KB would post 1.5 MB. The body limit is in bytes, so the
+ * budget has to be too: a leads file from an Indian university with names in
+ * Hindi or Gujarati is not an edge case, it is Tuesday. `TextEncoder` is native
+ * and one instance is reused; on a 100,000-row file this is a few hundred
+ * milliseconds, once.
+ */
+const encoder = new TextEncoder();
+
+export function sliceLeadRows(
+  rows: readonly LeadRow[],
+  budget = UPLOAD_CHUNK_BYTES,
+  maxRows = UPLOAD_CHUNK_ROWS,
+): LeadRow[][] {
+  const slices: LeadRow[][] = [];
+  let current: LeadRow[] = [];
+  let bytes = 0;
+
+  for (const row of rows) {
+    // +1 for the comma that joins it to the one before, which is the only part
+    // of the array's own syntax that scales with the row count.
+    const size = encoder.encode(JSON.stringify(row)).length + 1;
+    if (
+      current.length > 0 &&
+      (bytes + size > budget || current.length >= maxRows)
+    ) {
+      slices.push(current);
+      current = [];
+      bytes = 0;
+    }
+    current.push(row);
+    bytes += size;
+  }
+
+  if (current.length > 0) slices.push(current);
+  return slices;
+}
+
+/**
+ * What an over-long file is told, in one place.
+ *
+ * ⚠ EXPORTED BECAUSE THE CAP IS NOW CHECKED IN THE BROWSER AND NOT ONLY IN THE
+ * ACTION, and that follows from chunking. `leadUploadSchema` still enforces it
+ * on the single-request path, but the staged path never hands any one request
+ * the whole file — so if the form did not ask, a 300,000-row spreadsheet would
+ * be accepted a slice at a time and the only thing standing in its way would be
+ * 0092's deliberately-generous 500-slice backstop, which exists to stop abuse
+ * rather than to explain itself to an admin. The sentence lives here so the two
+ * readers cannot come to say different things.
+ */
+export const TOO_MANY_ROWS_MESSAGE =
+  `That spreadsheet has more than ${MAX_UPLOAD_ROWS.toLocaleString("en-IN")} rows, ` +
+  "which is more than one upload can replace. Check you exported the right report.";
+
+/** One slice of a staged upload, as `appendLeadUpload()` validates it. */
+export const leadChunkSchema = z.object({
+  rows: z
+    .array(leadRowSchema)
+    .min(1, "That upload slice had no rows in it.")
+    .max(
+      UPLOAD_CHUNK_ROWS,
+      `An upload slice may carry at most ${UPLOAD_CHUNK_ROWS.toLocaleString("en-IN")} rows.`,
+    ),
+});
 
 export const leadUploadSchema = z.object({
   rows: z
@@ -400,7 +567,16 @@ export const leadUploadSchema = z.object({
     .min(1, "That spreadsheet has no data rows in it.")
     .max(
       MAX_UPLOAD_ROWS,
-      `That spreadsheet has more than ${MAX_UPLOAD_ROWS.toLocaleString("en-IN")} rows. Split it and upload in parts.`,
+      /*
+       * ⚠ "SPLIT IT AND UPLOAD IN PARTS" IS GONE, AND IT WAS NOT MERELY STALE
+       * ADVICE — IT DESTROYED DATA. Every upload is a snapshot SWAP: each one
+       * deletes every lead. So a file taken in parts leaves only the LAST part,
+       * and an admin who followed that sentence on a 100,000-row file would end
+       * up with the final 2,000 rows and a receipt that agreed with itself.
+       * There is nothing to suggest instead, because the splitting is automatic
+       * now; what is left is the one thing they can act on.
+       */
+      TOO_MANY_ROWS_MESSAGE,
     ),
   /**
    * The sources whose contact detail this upload hides.
@@ -523,7 +699,7 @@ export function parseLeadSheet(grid: readonly (readonly string[])[]): SheetParse
     return {
       ok: false,
       error:
-        "That file's column headings could not be recognised. The leads sheet needs a header row with Registered Name and SOU on it.",
+        `That file's column headings could not be recognised. The leads sheet needs a header row with ${CLIENT_HEADINGS.name} and ${CLIENT_HEADINGS.source_name} on it.`,
     };
   }
 
