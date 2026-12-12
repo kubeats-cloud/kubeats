@@ -36,10 +36,17 @@ import type {
  * and nothing else.
  *
  * `filters` reaches the panel UNCHANGED from the page. A Total drill-down is
- * scoped by the report's own campus and team-lead filters, so the panel's row
- * count equals the figure that was clicked; passing anything else here would
- * make the two disagree, which is the one failure the whole feature is built
- * to avoid.
+ * scoped by the report's own campus, team-lead AND rep filters, so the panel's
+ * row count equals the figure that was clicked; passing anything else here
+ * would make the two disagree, which is the one failure the whole feature is
+ * built to avoid.
+ *
+ * ⚠ `repIds` IS THE THIRD OF THE THREE AND IS THE EASIEST TO FORGET. It is a
+ * multi-select, so the grand total is summed over the ticked reps alone; a
+ * panel handed only the campus and the team lead would list every rep in scope
+ * and contradict the number it opened from. Nothing here reads it — it is
+ * carried straight through to `getFieldActivityDetail()`, which hands it to
+ * `p_reps`.
  */
 export function FieldActivityGrid({
   model,
@@ -52,7 +59,11 @@ export function FieldActivityGrid({
   /** The Asia/Kolkata calendar day, resolved on the server. */
   today: string;
   caption: string;
-  filters: { campus?: string | null; teamLead?: string | null };
+  filters: {
+    campus?: string | null;
+    teamLead?: string | null;
+    repIds?: readonly string[];
+  };
   /** Straight through to the table's frame; see `field-activity-box.tsx`. */
   tableClassName?: string;
 }) {

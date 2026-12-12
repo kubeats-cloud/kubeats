@@ -5,6 +5,7 @@ import { listReps } from "@/lib/closing-report";
 import { todayISO } from "@/lib/dates";
 import {
   getFieldActivityModel,
+  parseRepIds,
   resolveFieldRange,
 } from "@/lib/field-activity-report";
 import { listCallStatusCatalogue } from "@/lib/statuses";
@@ -70,7 +71,11 @@ const first = (value: string | string[] | undefined) =>
  *   Daily Field Activity  fa_range / fa_from / fa_to / fa_campus / fa_tl /
  *                         fa_rep (every one `fa_`-prefixed — the bare from/to
  *                         are Institute-Wise's, so an unprefixed range here
- *                         would silently re-filter that report too)
+ *                         would silently re-filter that report too).
+ *                         ⚠ `fa_rep` IS A COMMA-JOINED LIST of rep ids, not
+ *                         one id: the Representative filter is a multi-select,
+ *                         and an absent key means every rep in scope.
+ *                         `parseRepIds()` is the one place it is read.
  *
  * Staff-reachable: an admin sees the whole company and a team lead sees their
  * own team, because every model below reads under RLS. Daily Field Activity
@@ -150,7 +155,20 @@ export default async function ActivityPage(props: PageProps<"/activity">) {
     today,
   );
   const fieldTeamLead = first(searchParams.fa_tl) ?? "";
-  const fieldRep = first(searchParams.fa_rep) ?? "";
+  /*
+   * ⚠ `fa_rep` IS A COMMA LIST NOW, NOT ONE ID. The Representative filter is a
+   * multi-select, so one `first()` would read `a,b,c` as a single id, send it
+   * to a `uuid[]` parameter and get 22P02 back — an error state on the card for
+   * a filter the reader applied correctly. `parseRepIds()` splits it, keeps the
+   * UUID-shaped segments and dedupes; see that function for why junk is dropped
+   * rather than refused.
+   *
+   * EMPTY IS THE DEFAULT, AND IT MEANS EVERY REP. `getFieldActivityModel()`
+   * turns `[]` into null before the call, which is what the RPC's
+   * `cardinality(p_reps) = 0` clause also guards — a selection the reader
+   * cleared must be the whole team, not nobody.
+   */
+  const fieldRepIds = parseRepIds(first(searchParams.fa_rep));
 
   /** Everything on the URL except the keys named, as a fresh object. */
   function without(...keys: string[]): Record<string, string> {
@@ -214,10 +232,20 @@ export default async function ActivityPage(props: PageProps<"/activity">) {
    * team to pick between. There is no `listTeamLeads()`; filtering the roster
    * by role is what `/team/hierarchy` already does.
    *
-   * REPS, NARROWED BY THE CAMPUS FILTER when one is set. With none set this
-   * reuses the list already fetched above rather than asking twice — a team
-   * lead's list is `supervises()`-scoped by RLS either way, so this is a
-   * display filter inside that and never the boundary.
+   * REPS, NARROWED BY BOTH THE CAMPUS AND THE TEAM-LEAD FILTER when either is
+   * set. With neither set this reuses the list already fetched above rather
+   * than asking twice — a team lead's list is `supervises()`-scoped by RLS
+   * either way, so these are display filters inside that and never the
+   * boundary.
+   *
+   * ⚠ BOTH, NOT JUST THE CAMPUS, AND THE REASON IS THE MULTI-SELECT. The
+   * Representative control offers this list for ticking, and
+   * `field_activity_report()` narrows by `p_team_lead` as well — so an admin
+   * who chose a Team Lead and then ticked a rep from another team got a
+   * selection that was honoured and a rep who never appeared in the grid, with
+   * nothing on screen to say why. An option that can only come back empty is
+   * worse than an absent one. `listReps()` applies the same two columns the
+   * RPC does.
    */
   const [fieldTeamLeads, fieldReps] = await Promise.all([
     gate.isAdmin
@@ -227,7 +255,9 @@ export default async function ActivityPage(props: PageProps<"/activity">) {
             .map((member) => ({ id: member.id, name: member.name })),
         )
       : Promise.resolve([] as { id: string; name: string }[]),
-    fieldCampus ? listReps(fieldCampus) : Promise.resolve(reps),
+    fieldCampus || fieldTeamLead
+      ? listReps(fieldCampus ?? undefined, fieldTeamLead || undefined)
+      : Promise.resolve(reps),
   ]);
 
   const { filters: callFilters, notices: callNotices } = parseCallActivityFilters(
@@ -298,7 +328,7 @@ export default async function ActivityPage(props: PageProps<"/activity">) {
       to: fieldRange.to,
       campus: fieldCampus || null,
       teamLead: fieldTeamLead || null,
-      rep: fieldRep || null,
+      repIds: fieldRepIds,
     }),
   ]);
 
@@ -382,7 +412,7 @@ export default async function ActivityPage(props: PageProps<"/activity">) {
             teamLeads={fieldTeamLeads}
             teamLead={fieldTeamLead}
             reps={fieldReps.map((r) => ({ id: r.id, name: r.name }))}
-            rep={fieldRep}
+            repIds={fieldRepIds}
             role={gate.isAdmin ? "admin" : "team_lead"}
             extraParams={{ tab: "field" }}
           />

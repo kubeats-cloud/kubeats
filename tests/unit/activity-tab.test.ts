@@ -388,13 +388,65 @@ describe("Daily Field Activity: the fifth panel, with Student Lead Report last",
 
   it("passes every filter through to the RPC rather than filtering rows after", () => {
     expect(activityPage).toMatch(
-      /getFieldActivityModel\(gate\.supabase,\s*\{[\s\S]*?campus: fieldCampus[\s\S]*?teamLead: fieldTeamLead[\s\S]*?rep: fieldRep/,
+      /getFieldActivityModel\(gate\.supabase,\s*\{[\s\S]*?campus: fieldCampus[\s\S]*?teamLead: fieldTeamLead[\s\S]*?repIds: fieldRepIds/,
     );
     // The RPC's own parameter names, written once in the data layer.
     const lib = read("src/lib/field-activity-report.ts");
     expect(lib).toContain("p_campus");
     expect(lib).toContain("p_team_lead");
-    expect(lib).toContain("p_rep");
+    /*
+     * ⚠ `p_reps`, THE ARRAY, SINCE MIGRATION 0093. The Representative filter
+     * is a multi-select, and the SELECTION is sent to the database rather than
+     * used to drop rows after they arrive — the four summary cards, the Total
+     * column, the Total drill-down and both Excel exports all derive from
+     * whatever the model function is handed, so a filter applied in TypeScript
+     * would have to be applied again, identically, in five places.
+     */
+    expect(lib).toContain("p_reps");
+    expect(lib).not.toMatch(/p_rep:\s*filters\./);
+  });
+
+  /**
+   * ⚠ EMPTY MEANS EVERY REP, AND NULL IS WHAT THE RPC IS SENT FOR IT.
+   * `pr.id = any('{}'::uuid[])` is FALSE in SQL, so an empty array passed
+   * through as-is would ask for no reps at all — a completely blank grid, with
+   * no error and nothing on screen to say why, for the filter's DEFAULT state.
+   * 0093's body guards it too (`cardinality(p_reps) = 0`); this is the half a
+   * reader of the TypeScript can see.
+   */
+  it("sends null, not an empty array, for an empty rep selection", () => {
+    const lib = read("src/lib/field-activity-report.ts");
+    expect(lib).toContain("export function repsParam(");
+    expect(lib).toMatch(
+      /return ids && ids\.length > 0 \? \[\.\.\.ids\] : null;/,
+    );
+    expect(lib).toContain("p_reps: repsParam(");
+  });
+
+  /**
+   * ⚠ `fa_rep` CARRIES A COMMA LIST, AND IT IS PARSED IN ONE PLACE. The page
+   * and both export routes have to cover the same reps — the file downloaded
+   * from a table has to BE that table — so three hand-rolled `split(",")`s
+   * would be three chances to disagree about whether a blank segment or a
+   * hand-edited value means "everyone" or "nobody", and the second of those
+   * blanks the grid.
+   */
+  it("reads fa_rep as a comma list through the one shared parser", () => {
+    const lib = read("src/lib/field-activity-report.ts");
+    expect(lib).toContain("export function parseRepIds(");
+    expect(lib).toContain("export function joinRepIds(");
+    // Every reader of the parameter goes through it.
+    expect(activityPage).toContain("parseRepIds(first(searchParams.fa_rep))");
+    expect(read("src/app/api/export/field-activity/route.ts")).toContain(
+      'parseRepIds(params.get("fa_rep"))',
+    );
+    expect(read("src/app/api/export/field-activity-detail/route.ts")).toContain(
+      'parseRepIds(params.get("reps"))',
+    );
+    // And nobody re-implements it: no bare split of the parameter anywhere.
+    for (const source of [activityPage, fieldFilters, fieldBox]) {
+      expect(source).not.toMatch(/fa_rep[^)]*\.split\(/);
+    }
   });
 
   /**
@@ -422,8 +474,29 @@ describe("Daily Field Activity: the fifth panel, with Student Lead Report last",
     expect(activityPage).toMatch(/gate\.isAdmin\s*\?\s*listTeamMembers\(\)/);
   });
 
-  it("narrows the rep list by the campus filter when one is set", () => {
-    expect(activityPage).toContain("fieldCampus ? listReps(fieldCampus)");
+  /**
+   * ⚠ BOTH FILTERS, NOT JUST THE CAMPUS, AND THE MULTI-SELECT IS WHY. The
+   * Representative control offers this list for TICKING, and
+   * `field_activity_report()` narrows by `p_team_lead` as well — so an admin
+   * who chose a Team Lead and then ticked a rep from another team got a
+   * selection that was honoured and a rep who never appeared in the grid, with
+   * nothing on screen to say why. An option that can only ever come back empty
+   * is worse than an absent one.
+   *
+   * Still not the boundary: a team lead's list is `supervises()`-scoped by RLS
+   * whatever is passed, and the RPC refuses to widen for a hand-edited id.
+   */
+  it("narrows the rep list by BOTH the campus and the team-lead filter", () => {
+    expect(activityPage).toContain(
+      "listReps(fieldCampus ?? undefined, fieldTeamLead || undefined)",
+    );
+    // Only asked for when one of them is actually set; otherwise the list
+    // fetched for the other reports is reused rather than read twice.
+    expect(activityPage).toContain("fieldCampus || fieldTeamLead");
+    // And the two columns it filters on are the two the RPC reads.
+    const closing = read("src/lib/closing-report.ts");
+    expect(closing).toContain('query.eq("campus_id", campus)');
+    expect(closing).toContain('query.eq("team_lead_id", teamLead)');
   });
 
   /** From/To are gated on the DRAFT preset, so Custom takes one Apply. */
@@ -546,10 +619,30 @@ describe("Daily Field Activity: the fifth panel, with Student Lead Report last",
     expect(reportDialog).not.toContain('from "next/link"');
   });
 
+  /**
+   * ⚠ ALL THREE FILTERS, AND `repIds` IS THE ONE THAT IS EASY TO FORGET. The
+   * grand total on screen is summed over the TICKED reps; a Total drill-down
+   * carrying only the campus and the team lead would list every rep in scope,
+   * so the panel would open from a figure of 12 and show 40 records — the one
+   * failure the whole drill-down exists to avoid.
+   */
   it("passes the report's own filters to the panel, so a Total matches", () => {
-    expect(fieldBox).toContain(
-      "filters={{ campus: campus || null, teamLead: teamLead || null }}",
+    expect(fieldBox).toMatch(
+      /filters=\{\{\s*campus: campus \|\| null,\s*teamLead: teamLead \|\| null,\s*repIds,\s*\}\}/,
     );
+    // And the grid hands them straight through to the detail RPC's p_reps.
+    expect(fieldGrid).toContain("repIds?: readonly string[]");
+    expect(fieldPanel).toContain("repIds: filters.repIds");
+  });
+
+  /**
+   * ⚠ THE DOWNLOAD IS THE TABLE ON SCREEN, SO THE WHOLE SELECTION RIDES ON THE
+   * HREF. An export carrying one rep — or none — out of three ticked would be
+   * a file that quietly disagrees with the report it was downloaded from.
+   */
+  it("carries the whole rep selection onto the grid export href", () => {
+    expect(fieldBox).toContain("joinRepIds(state.repIds)");
+    expect(fieldBox).toMatch(/if \(reps\) params\.set\("fa_rep", reps\)/);
   });
 });
 

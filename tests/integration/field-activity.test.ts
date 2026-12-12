@@ -4,7 +4,15 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildFieldActivityModel } from "@/lib/field-activity-report";
 
 /**
- * Migration 0080's behavioural half.
+ * Migrations 0080 and 0093 — their behavioural half.
+ *
+ * ⚠ 0093 MOVED THE REP FILTER FROM ONE ID TO A SET, which is why the grid is
+ * called with `p_reps: [...]` throughout rather than `p_rep:`. The five points
+ * below are 0080's and are unchanged; the `p_reps` describe block adds a sixth,
+ * and it is the one whose failure is silent in both directions — an empty array
+ * that matches nothing blanks the whole report, and a Total drill-down that
+ * ignores the selection contradicts the figure it opened from. Neither raises
+ * anywhere, which is what this suite is for.
  *
  * ⚠ WHAT THIS SUITE IS FOR, AND WHY IT CANNOT BE A UNIT TEST. 0080's own
  * DO-block proves the SHAPE — that both functions are INVOKER and STABLE, that
@@ -111,7 +119,7 @@ interface DetailRow {
   follow_up_date: string | null;
 }
 
-suite("0080 field_activity_report and field_activity_detail", () => {
+suite("0080/0093 field_activity_report and field_activity_detail", () => {
   const users: string[] = [];
   const campuses: string[] = [];
   const institutes: string[] = [];
@@ -310,6 +318,20 @@ suite("0080 field_activity_report and field_activity_detail", () => {
     });
   };
 
+  /**
+   * ⚠ `p_reps`, AN ARRAY, SINCE MIGRATION 0093. The grid took one `p_rep uuid`
+   * and now takes the SET the reader ticked, because the Representative filter
+   * is a multi-select. Every call below that used to pass `{ p_rep: repA }`
+   * passes `{ p_reps: [repA] }`; the single-rep cases are unchanged in meaning
+   * and are deliberately left as one-element arrays rather than being rewritten
+   * into subset cases, so what they prove is still what they proved.
+   *
+   * ⚠ NULL AND `[]` MUST BEHAVE IDENTICALLY — both mean "every rep in scope",
+   * which is the screen's DEFAULT. `pr.id = any('{}')` is false in SQL, so the
+   * RPC's `cardinality(p_reps) = 0` clause is the only thing standing between a
+   * cleared filter and a completely blank grid, and it raises nothing if it is
+   * ever dropped. The `p_reps` describe block below pins both.
+   */
   const grid = async (
     client: SupabaseClient,
     args: Partial<{
@@ -317,7 +339,7 @@ suite("0080 field_activity_report and field_activity_detail", () => {
       p_to: string;
       p_campus: string | null;
       p_team_lead: string | null;
-      p_rep: string | null;
+      p_reps: string[] | null;
     }> = {},
   ) =>
     client.rpc("field_activity_report", {
@@ -325,7 +347,7 @@ suite("0080 field_activity_report and field_activity_detail", () => {
       p_to: D3,
       p_campus: null,
       p_team_lead: null,
-      p_rep: null,
+      p_reps: null,
       ...args,
     });
 
@@ -598,7 +620,7 @@ suite("0080 field_activity_report and field_activity_detail", () => {
      * two must agree or a rep's own screen contradicts their supervisor's.
      */
     it("does not count a swept arrival, matching countHeldVisits", async () => {
-      const { data } = await grid(admin, { p_rep: repA, p_from: D2, p_to: D2 });
+      const { data } = await grid(admin, { p_reps: [repA], p_from: D2, p_to: D2 });
       const rows = (data ?? []) as GridRow[];
       expect(rows).toHaveLength(1);
       expect(rows[0].meetings).toBe(1);
@@ -653,7 +675,7 @@ suite("0080 field_activity_report and field_activity_detail", () => {
     });
 
     it("buckets on daily_plans.date and ignores anything outside the range", async () => {
-      const { data } = await grid(admin, { p_rep: repB });
+      const { data } = await grid(admin, { p_reps: [repB] });
       const rows = (data ?? []) as GridRow[];
       expect(rows.map((r) => r.the_date)).toEqual(DATES);
       // Rep B's arrival on D0 is completed, and must not appear in any cell.
@@ -667,7 +689,7 @@ suite("0080 field_activity_report and field_activity_detail", () => {
 
   describe("first_checkin and last_checkout", () => {
     it("takes the earliest arrival and the latest departure of the day", async () => {
-      const { data } = await grid(admin, { p_rep: repA });
+      const { data } = await grid(admin, { p_reps: [repA] });
       const a = cellsFor((data ?? []) as GridRow[], repA);
 
       // D1: arrived 09:15, left 15:30 — across two separate arrivals.
@@ -681,7 +703,7 @@ suite("0080 field_activity_report and field_activity_detail", () => {
      * open arrival. last_checkout only a finished one has, so it is null.
      */
     it("starts the day on an arrival that was never finished", async () => {
-      const { data } = await grid(admin, { p_rep: repA });
+      const { data } = await grid(admin, { p_reps: [repA] });
       const a = cellsFor((data ?? []) as GridRow[], repA);
 
       expect(a[D3].meetings).toBe(0);
@@ -690,14 +712,14 @@ suite("0080 field_activity_report and field_activity_detail", () => {
     });
 
     it("leaves both null on a day that was only ever planned", async () => {
-      const { data } = await grid(admin, { p_rep: repB });
+      const { data } = await grid(admin, { p_reps: [repB] });
       const b = cellsFor((data ?? []) as GridRow[], repB);
       expect(b[D2].first_checkin).toBeNull();
       expect(b[D2].last_checkout).toBeNull();
     });
 
     it("leaves both null on a day with no plan row at all", async () => {
-      const { data } = await grid(admin, { p_rep: repC });
+      const { data } = await grid(admin, { p_reps: [repC] });
       for (const row of (data ?? []) as GridRow[]) {
         expect(row.first_checkin).toBeNull();
         expect(row.last_checkout).toBeNull();
@@ -818,10 +840,27 @@ suite("0080 field_activity_report and field_activity_detail", () => {
      * ALONGSIDE the three filters, not instead of them, so a team lead naming
      * another lead's rep gets nothing rather than that rep's week.
      */
-    it("does not let a team lead widen their scope through p_rep", async () => {
-      const { data, error } = await grid(lead, { p_rep: repX });
+    it("does not let a team lead widen their scope through p_reps", async () => {
+      const { data, error } = await grid(lead, { p_reps: [repX] });
       expect(error).toBeNull();
       expect(data ?? []).toHaveLength(0);
+    });
+
+    /**
+     * ⚠ AND NOT BY MIXING ONE OF THEIRS IN WITH SOMEBODY ELSE'S, which is the
+     * case an array makes possible and a single uuid never could. `supervises()`
+     * is tested per ROW inside the reps CTE, not once per request, so the
+     * out-of-team id finds no partner and drops while the in-team one is
+     * returned normally. A guard written as "refuse the whole call if any id is
+     * out of scope" would have been the wrong shape — a stale link carrying a
+     * reassigned rep would then error instead of narrowing.
+     */
+    it("drops only the out-of-team ids from a mixed p_reps", async () => {
+      const { data, error } = await grid(lead, { p_reps: [repA, repX] });
+      expect(error).toBeNull();
+      const rows = (data ?? []) as GridRow[];
+      expect(new Set(rows.map((r) => r.rep_id))).toEqual(new Set([repA]));
+      expect(rows).toHaveLength(3);
     });
 
     it("does not let a team lead widen their scope through p_team_lead", async () => {
@@ -855,7 +894,7 @@ suite("0080 field_activity_report and field_activity_detail", () => {
     });
 
     it("narrows to one rep", async () => {
-      const { data } = await grid(admin, { p_rep: repA });
+      const { data } = await grid(admin, { p_reps: [repA] });
       const rows = (data ?? []) as GridRow[];
       expect(rows).toHaveLength(3);
       expect(new Set(rows.map((r) => r.rep_id))).toEqual(new Set([repA]));
@@ -865,7 +904,7 @@ suite("0080 field_activity_report and field_activity_detail", () => {
       // Rep A is on campus A, so asking for rep A on campus B is a legal
       // request with no answer.
       const { data, error } = await grid(admin, {
-        p_rep: repA,
+        p_reps: [repA],
         p_campus: campusB,
       });
       expect(error).toBeNull();
@@ -912,7 +951,7 @@ suite("0080 field_activity_report and field_activity_detail", () => {
       const atTheEdge = await grid(admin, {
         p_from: "2026-01-01",
         p_to: "2027-01-02",
-        p_rep: repC,
+        p_reps: [repC],
       });
       expect(atTheEdge.error).toBeNull();
       expect((atTheEdge.data ?? []).length).toBe(367);
@@ -1063,6 +1102,14 @@ suite("0080 field_activity_report and field_activity_detail", () => {
   /* ------------------------------------------------------------------ */
 
   describe("the Total drill-down (p_rep null)", () => {
+    /**
+     * ⚠ THE DRILL-DOWN KEEPS `p_rep` AND GAINS `p_reps` (0093), because they
+     * answer two different questions. `p_rep` is the CLICKED CELL — one rep,
+     * every other filter ignored, `supervises(p_rep)` enforced. `p_reps` is the
+     * TOTAL under the reader's rep selection, which the grid summed over the
+     * same set. Losing the second would make a Total opened from a figure of 12
+     * list every rep in scope.
+     */
     const detailAll = (
       client: SupabaseClient,
       args: Partial<{
@@ -1071,6 +1118,7 @@ suite("0080 field_activity_report and field_activity_detail", () => {
         p_to: string;
         p_campus: string | null;
         p_team_lead: string | null;
+        p_reps: string[] | null;
       }> = {},
     ) =>
       client.rpc("field_activity_detail", {
@@ -1079,6 +1127,7 @@ suite("0080 field_activity_report and field_activity_detail", () => {
         p_to: D3,
         p_campus: null,
         p_team_lead: null,
+        p_reps: null,
         ...args,
       });
 
@@ -1259,6 +1308,250 @@ suite("0080 field_activity_report and field_activity_detail", () => {
     });
   });
   /* ------------------------------------------------------------------ */
+  /* p_reps — the rep multi-select (0093)                                */
+  /* ------------------------------------------------------------------ */
+
+  /**
+   * ⚠ WHAT THIS BLOCK IS FOR. 0093 replaced the grid's `p_rep uuid` with
+   * `p_reps uuid[]` so the Representative filter could become a multi-select,
+   * and added the same array to the drill-down beside its single `p_rep`. The
+   * two things that can go wrong are both silent:
+   *
+   *   1. AN EMPTY ARRAY MATCHING NOTHING. `pr.id = any('{}'::uuid[])` is FALSE
+   *      in SQL, so without the `cardinality(p_reps) = 0` clause a CLEARED
+   *      filter — the screen's default — returns a completely blank grid. No
+   *      error, no row to inspect: the report simply reads as a team that did
+   *      nothing. This is the single most likely way to break the migration by
+   *      "simplifying" it, and the only way to notice is to ask.
+   *
+   *   2. A TOTAL DRILL-DOWN IGNORING THE SELECTION. The grand total on screen
+   *      is summed over the ticked reps; a panel that listed every rep in scope
+   *      would open from a figure of 12 and show 40 records, and nothing on the
+   *      screen would say which number was right.
+   *
+   * Everything here is filtered to this run's own reps, because an admin's grid
+   * legitimately contains every rep in the database.
+   */
+  describe("p_reps - a subset, and the empty-array escape", () => {
+    /**
+     * Its own detail helper: `detailAll` lives inside the drill-down's own
+     * describe block below and is not in scope here. Same defaults, so a case
+     * passing `{ p_reps: [...] }` is asking the Total question.
+     */
+    const detailRpc = (
+      client: SupabaseClient,
+      args: Partial<{
+        p_rep: string | null;
+        p_from: string;
+        p_to: string;
+        p_campus: string | null;
+        p_team_lead: string | null;
+        p_reps: string[] | null;
+      }> = {},
+    ) =>
+      client.rpc("field_activity_detail", {
+        p_rep: null,
+        p_from: D1,
+        p_to: D3,
+        p_campus: null,
+        p_team_lead: null,
+        p_reps: null,
+        ...args,
+      });
+
+    /** This run's reps that an admin can see, as the grid orders them. */
+    const sumMeetings = (rows: GridRow[]) =>
+      rows.reduce((total, row) => total + row.meetings, 0);
+
+    it("returns exactly the reps in the array, and no others", async () => {
+      const { data, error } = await grid(admin, { p_reps: [repA, repB] });
+      expect(error).toBeNull();
+      const rows = (data ?? []) as GridRow[];
+
+      // No `ours()` filter: a subset request must come back EXACTLY as asked,
+      // so an unexpected rep here is the failure rather than noise.
+      expect(new Set(rows.map((r) => r.rep_id))).toEqual(new Set([repA, repB]));
+      // Still dense — two reps x three days, every cell present.
+      expect(rows).toHaveLength(6);
+      expect(new Set(rows.map((r) => `${r.rep_id}|${r.the_date}`)).size).toBe(6);
+    });
+
+    /**
+     * ⚠ THE SUBSET'S TOTAL IS THE SUM OF ITS MEMBERS' OWN TOTALS. This is the
+     * arithmetic the four summary cards and the Total column are built on, so
+     * if a subset double-counted or dropped a cell the figures on screen would
+     * be wrong while every individual row looked right.
+     */
+    it("sums to exactly what the same reps sum to one at a time", async () => {
+      const pair = await grid(admin, { p_reps: [repA, repB] });
+      const a = await grid(admin, { p_reps: [repA] });
+      const b = await grid(admin, { p_reps: [repB] });
+
+      expect(sumMeetings((pair.data ?? []) as GridRow[])).toBe(
+        sumMeetings((a.data ?? []) as GridRow[]) +
+          sumMeetings((b.data ?? []) as GridRow[]),
+      );
+      // The counting-rule suite above pins these at 3 and 3.
+      expect(sumMeetings((pair.data ?? []) as GridRow[])).toBe(6);
+    });
+
+    /**
+     * ⚠ AN EMPTY ARRAY IS EVERY REP, NOT NONE. See the block header: this is
+     * the clause whose loss raises nothing and blanks the report.
+     */
+    it("treats an empty array exactly as null — every rep in scope", async () => {
+      const empty = await grid(admin, { p_reps: [] });
+      const none = await grid(admin, { p_reps: null });
+      expect(empty.error).toBeNull();
+
+      const emptyRows = ours((empty.data ?? []) as GridRow[]);
+      const noneRows = ours((none.data ?? []) as GridRow[]);
+
+      // Four reps x three days for an admin, and not zero rows.
+      expect(emptyRows).toHaveLength(12);
+      expect(emptyRows.map((r) => `${r.rep_id}|${r.the_date}|${r.meetings}`)).toEqual(
+        noneRows.map((r) => `${r.rep_id}|${r.the_date}|${r.meetings}`),
+      );
+    });
+
+    it("gives a team lead their own team for an empty array, not everybody", async () => {
+      const { data, error } = await grid(lead, { p_reps: [] });
+      expect(error).toBeNull();
+      const rows = ours((data ?? []) as GridRow[]);
+      // Reps A, B and C are this lead's; rep X is the other lead's.
+      expect(new Set(rows.map((r) => r.rep_id))).toEqual(
+        new Set([repA, repB, repC]),
+      );
+      expect(rows.some((r) => r.rep_id === repX)).toBe(false);
+    });
+
+    /**
+     * ⚠ p_reps RIDES ALONGSIDE p_campus AND p_team_lead, never instead of
+     * them. All three are ANDed, so a rep ticked outside the chosen campus
+     * contributes nothing — which is also why `/activity` narrows the picker by
+     * both before offering it.
+     */
+    it("intersects with the campus filter rather than overriding it", async () => {
+      // Rep A is on campus A, rep B on campus B.
+      const { data, error } = await grid(admin, {
+        p_reps: [repA, repB],
+        p_campus: campusB,
+      });
+      expect(error).toBeNull();
+      const rows = (data ?? []) as GridRow[];
+      expect(new Set(rows.map((r) => r.rep_id))).toEqual(new Set([repB]));
+    });
+
+    it("comes back empty when the selection and the campus cannot both hold", async () => {
+      const { data, error } = await grid(admin, {
+        p_reps: [repA],
+        p_campus: campusB,
+      });
+      expect(error).toBeNull();
+      expect(data ?? []).toHaveLength(0);
+    });
+
+    it("ignores an id that is not a rep at all", async () => {
+      const { data, error } = await grid(admin, { p_reps: [repA, leadId] });
+      expect(error).toBeNull();
+      const rows = (data ?? []) as GridRow[];
+      // role = 'rep' is tested alongside p_reps, so the lead simply drops.
+      expect(new Set(rows.map((r) => r.rep_id))).toEqual(new Set([repA]));
+    });
+
+    /**
+     * ⚠ THE COUNT-MATCH INVARIANT, UNDER A SELECTION — the whole reason the
+     * drill-down gained `p_reps`. The rows a Total panel shows must number
+     * exactly the figure that was clicked, and under a two-rep selection that
+     * figure is the two-rep grid's grand total, not the team's.
+     */
+    it("scopes the Total drill-down to the same set the grid summed", async () => {
+      const gridResult = await grid(admin, { p_reps: [repA, repB] });
+      const expected = sumMeetings((gridResult.data ?? []) as GridRow[]);
+      expect(expected).toBe(6);
+
+      const panel = await detailRpc(admin, { p_reps: [repA, repB] });
+      expect(panel.error).toBeNull();
+      const rows = (panel.data ?? []) as DetailRow[];
+      expect(rows.length).toBe(expected);
+      expect(new Set(rows.map((r) => r.rep_id))).toEqual(new Set([repA, repB]));
+    });
+
+    it("narrows a Total to one rep when only one is ticked", async () => {
+      const gridResult = await grid(admin, { p_reps: [repA] });
+      const expected = sumMeetings((gridResult.data ?? []) as GridRow[]);
+
+      const panel = await detailRpc(admin, { p_reps: [repA] });
+      const rows = (panel.data ?? []) as DetailRow[];
+      expect(rows.length).toBe(expected);
+      expect(new Set(rows.map((r) => r.rep_id))).toEqual(new Set([repA]));
+    });
+
+    /** The same escape on the drill-down: empty means every rep in scope. */
+    it("treats an empty array on the drill-down as every rep in scope", async () => {
+      const empty = await detailRpc(admin, { p_reps: [] });
+      const none = await detailRpc(admin, { p_reps: null });
+      expect(empty.error).toBeNull();
+
+      const emptyRows = (empty.data ?? []) as DetailRow[];
+      expect(emptyRows.length).toBeGreaterThan(0);
+      expect(emptyRows.map((r) => r.plan_id).sort()).toEqual(
+        ((none.data ?? []) as DetailRow[]).map((r) => r.plan_id).sort(),
+      );
+    });
+
+    /**
+     * ⚠ p_rep WINS OVER p_reps, AND THAT IS THE CLICKED-CELL RULE. A panel
+     * opened from one cell shows that rep whatever else is on the URL — the
+     * cell already belongs to them, and re-applying a selection could empty a
+     * panel opened from a visible number.
+     */
+    it("lets p_rep override p_reps on the single-cell path", async () => {
+      const { data, error } = await detailRpc(admin, {
+        p_rep: repA,
+        // Deliberately contradicts: rep A is not in this set.
+        p_reps: [repB],
+      });
+      expect(error).toBeNull();
+      const rows = (data ?? []) as DetailRow[];
+      expect(rows.length).toBe(3);
+      expect(new Set(rows.map((r) => r.rep_id))).toEqual(new Set([repA]));
+    });
+
+    /** A team lead's selection still cannot reach another team. */
+    it("does not let a team lead reach another team through a Total's p_reps", async () => {
+      const { data, error } = await detailRpc(lead, { p_reps: [repX] });
+      expect(error).toBeNull();
+      expect(data ?? []).toHaveLength(0);
+    });
+
+    /**
+     * ⚠ AND THE OLD SIGNATURES ARE GONE. PostgREST resolves an RPC by the
+     * argument NAMES in the request body, so a leftover five-argument overload
+     * would be invisible until a call both forms accept arrived and was
+     * answered PGRST203. 0093's proof block asserts this structurally; this is
+     * the same thing from the client's side, which is where it would hurt.
+     */
+    it("no longer answers a p_rep call on the grid", async () => {
+      const attempt = await admin.rpc("field_activity_report", {
+        p_from: D1,
+        p_to: D3,
+        p_rep: repA,
+      });
+      expect(attempt.error).not.toBeNull();
+    });
+
+    /** The pure model is indifferent to how the rows were scoped. */
+    it("pivots a subset into a grid of exactly those reps", async () => {
+      const { data } = await grid(admin, { p_reps: [repA, repB] });
+      const model = buildFieldActivityModel((data ?? []) as GridRow[], D1, D3);
+      expect(model.reps.map((r) => r.repId).sort()).toEqual([repA, repB].sort());
+      expect(model.summary.totalReps).toBe(2);
+      expect(model.grandTotal).toBe(6);
+    });
+  });
+
+  /* ------------------------------------------------------------------ */
   /* working_status — a zero is not an absence                           */
   /* ------------------------------------------------------------------ */
 
@@ -1270,7 +1563,7 @@ suite("0080 field_activity_report and field_activity_detail", () => {
      * that make the zeroes legible.
      */
     it("returns the recorded status for a supervised rep, to a team lead", async () => {
-      const { data, error } = await grid(lead, { p_rep: repC });
+      const { data, error } = await grid(lead, { p_reps: [repC] });
       expect(error).toBeNull();
       const c = cellsFor((data ?? []) as GridRow[], repC);
 
@@ -1282,7 +1575,7 @@ suite("0080 field_activity_report and field_activity_detail", () => {
     });
 
     it("returns the same statuses to an admin", async () => {
-      const { data, error } = await grid(admin, { p_rep: repC });
+      const { data, error } = await grid(admin, { p_reps: [repC] });
       expect(error).toBeNull();
       const c = cellsFor((data ?? []) as GridRow[], repC);
       expect(c[D1].working_status).toBe("in_office");
@@ -1295,12 +1588,12 @@ suite("0080 field_activity_report and field_activity_detail", () => {
      * would turn a gap in the record into a claim about where a rep was.
      */
     it("is null on a day nobody recorded a status for", async () => {
-      const { data } = await grid(admin, { p_rep: repC });
+      const { data } = await grid(admin, { p_reps: [repC] });
       const c = cellsFor((data ?? []) as GridRow[], repC);
       expect(c[D3].working_status).toBeNull();
 
       // And on every day of a rep who has no status rows at all.
-      const { data: bData } = await grid(admin, { p_rep: repB });
+      const { data: bData } = await grid(admin, { p_reps: [repB] });
       for (const row of (bData ?? []) as GridRow[]) {
         expect(row.working_status, row.the_date).toBeNull();
       }
@@ -1312,7 +1605,7 @@ suite("0080 field_activity_report and field_activity_detail", () => {
      * the single cell a supervisor should actually ask about.
      */
     it("returns in_field as itself, on a day that completed nothing", async () => {
-      const { data } = await grid(admin, { p_rep: repA });
+      const { data } = await grid(admin, { p_reps: [repA] });
       const a = cellsFor((data ?? []) as GridRow[], repA);
       expect(a[D3].working_status).toBe("in_field");
       expect(a[D3].meetings).toBe(0);
@@ -1325,7 +1618,7 @@ suite("0080 field_activity_report and field_activity_detail", () => {
       expect(rows.some((r) => r.rep_id === repX)).toBe(false);
 
       // The other lead sees it, which proves the row exists and is readable.
-      const { data: otherData } = await grid(otherLead, { p_rep: repX });
+      const { data: otherData } = await grid(otherLead, { p_reps: [repX] });
       const x = cellsFor((otherData ?? []) as GridRow[], repX);
       expect(x[D2].working_status).toBe("on_leave");
     });

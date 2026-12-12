@@ -24,6 +24,7 @@ import {
   describeDetailRow,
   fieldDetailExportHref,
   getFieldActivityDetail,
+  joinRepIds,
   searchDetailRows,
   type FieldActivityDetailView,
   type FieldDetailScope,
@@ -92,7 +93,12 @@ export function FieldActivityPanel({
 }: {
   /** Null when nothing is open — the Sheet stays closed and nothing fetches. */
   scope: FieldDetailScope | null;
-  filters: { campus?: string | null; teamLead?: string | null };
+  filters: {
+    campus?: string | null;
+    teamLead?: string | null;
+    /** The ticked reps. Read by the RPC only on a Total; see the header. */
+    repIds?: readonly string[];
+  };
   onClose: () => void;
   /**
    * Hands one visit id to whoever owns the report overlay — the grid. NOT a
@@ -113,7 +119,23 @@ export function FieldActivityPanel({
    * matching, and the panel reads as loading with an empty search again —
    * derived, not re-assigned.
    */
-  const key = scope ? `${scope.rep ?? "all"}|${scope.from}|${scope.to}` : null;
+  /*
+   * ⚠ THE FILTERS ARE PART OF THE KEY, NOT ONLY THE CELL. Applying a filter
+   * navigates to THIS SAME ROUTE (`FieldActivityFilters` does it), so the grid
+   * keeps its place in the tree and this panel keeps its `scope` — it can
+   * therefore still be open when the reader's selection changes underneath
+   * it. Keyed on
+   * the cell alone, the effect below would not refetch, and the panel would go
+   * on showing the previous selection's rows under a heading taken from the
+   * new grid. `joinRepIds()` rather than the array itself, so the key is a
+   * string and a re-rendered-but-identical array does not refetch.
+   */
+  const scopeFilters = `${filters.campus ?? ""}|${filters.teamLead ?? ""}|${
+    joinRepIds(filters.repIds) ?? ""
+  }`;
+  const key = scope
+    ? `${scope.rep ?? "all"}|${scope.from}|${scope.to}|${scopeFilters}`
+    : null;
 
   const [loaded, setLoaded] = useState<{ key: string; phase: Phase } | null>(null);
   const [search, setSearch] = useState({ key: "", text: "", page: 1 });
@@ -133,6 +155,14 @@ export function FieldActivityPanel({
         to: scope.to,
         campus: filters.campus,
         teamLead: filters.teamLead,
+        /*
+         * ⚠ THE SELECTION, SO A TOTAL DRILL-DOWN MATCHES ITS OWN FIGURE.
+         * The RPC ignores this when `rep` is set — the clicked cell already
+         * belongs to that rep — and uses it for a Total, which is summed over
+         * the ticked reps on the grid above. Omit it and the panel opens from
+         * 12 and lists 40.
+         */
+        repIds: filters.repIds,
       });
       // The reader may have closed the panel or clicked another cell while
       // this was in flight; writing then would show one cell's rows under

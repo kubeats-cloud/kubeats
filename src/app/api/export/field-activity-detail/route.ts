@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { requireStaff } from "@/lib/admin";
 import { permittedCampuses, resolveCampusFilter } from "@/lib/campuses";
 import { buildFieldActivityDetailExport } from "@/lib/exports/field-activity-export";
+import { parseRepIds } from "@/lib/field-activity-report";
 
 /**
  * One drill-down panel, as an .xlsx download.
@@ -13,12 +14,30 @@ import { buildFieldActivityDetailExport } from "@/lib/exports/field-activity-exp
  *   a rep's Total          rep + the whole range
  *   a rep x date cell      rep + that one date at both ends
  *   the grand total        NO rep + the range + the report's campus/team-lead
- *   a date column total    NO rep + that one date + the same two filters
+ *                          + `reps`, the selection it was summed over
+ *   a date column total    NO rep + that one date + the same three filters
  *
  * `rep` ABSENT IS MEANINGFUL, not a missing filter — it selects the RPC's
  * multi-rep mode, which applies the same reps-in-scope rule the grid used to
  * produce the total. Defaulting it to anything would turn a Total download
  * into a different question.
+ *
+ * ⚠ `reps` IS A COMMA LIST AND IS WHAT KEEPS A TOTAL DOWNLOAD HONEST. The
+ * Representative filter is a multi-select, so the grand total on screen is
+ * summed over the ticked reps; a Total download that carried only the campus
+ * and the team lead would hand back every rep in scope — a file that
+ * contradicts the figure it was downloaded from, which is the one failure this
+ * whole drill-down is built to avoid. `params.get()` alone would read
+ * `a,b,c` as one id and get 22P02 from a `uuid[]` parameter, so it goes
+ * through `parseRepIds()`, the same parser `/activity` and the grid route use.
+ *
+ * ⚠ `reps`, NOT `fa_rep`. The `fa_` prefix exists because five reports share
+ * one URL on `/activity`; this route has a URL of its own and keeps the
+ * unprefixed vocabulary it was built with (`from`, `to`, `rep`, `campus`,
+ * `tl`), where `reps` is simply the plural of the `rep` already there. The
+ * VALUE is the same comma-joined shape, read by the same parser, which is the
+ * part that has to match. `fieldDetailExportHref()` is the one place the URL
+ * is built.
  *
  * ⚠ THE DATES ARE NOT RUN THROUGH `resolveFieldRange()` HERE, unlike the grid
  * route, and the difference is deliberate: a panel is opened from a cell whose
@@ -65,6 +84,9 @@ export async function GET(request: NextRequest) {
     to,
     campus: campus || null,
     teamLead: params.get("tl") || null,
+    // Ignored by the RPC when `rep` is set — the clicked cell already belongs
+    // to that rep — and the scope of a Total when it is not.
+    repIds: parseRepIds(params.get("reps")),
   });
 
   if (!result.ok) {

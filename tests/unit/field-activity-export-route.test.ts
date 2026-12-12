@@ -91,6 +91,30 @@ describe("the grid export honours the same filters as the screen", () => {
     expect(grid).toContain("const today = todayISO();");
   });
 
+  /**
+   * ⚠ `fa_rep` IS A COMMA LIST AND `params.get()` ALONE IS NOT ENOUGH. The
+   * Representative filter is a multi-select since 0093, so the screen's href
+   * carries `fa_rep=a,b,c`; reading that as one value would send the whole
+   * string to a `uuid[]` parameter and get 22P02 back — a 422 on the download
+   * for a filter the reader applied correctly. And a file covering one rep out
+   * of three ticked would quietly disagree with the table it came from, which
+   * is worse than an error.
+   *
+   * THE SAME PARSER THE PAGE USES, for the same reason the range goes through
+   * `resolveFieldRange()` in both places: two implementations are two chances
+   * to disagree about what an empty or malformed selection means, and one of
+   * those answers blanks the grid.
+   */
+  it("parses fa_rep as the whole comma list, through the shared parser", () => {
+    expect(grid).toContain('parseRepIds(params.get("fa_rep"))');
+    expect(grid).toContain("repIds:");
+    // Never the single-value read it replaced.
+    expect(grid).not.toMatch(/rep:\s*params\.get\("fa_rep"\)/);
+    // And the array reaches the RPC as p_reps, not as a filtered-after list.
+    expect(lib).toContain("buildFieldActivityExport(");
+    expect(read("src/lib/field-activity-report.ts")).toContain("p_reps: repsParam(");
+  });
+
   it("resolves the campus against the caller's own permitted list", () => {
     // So a hand-edited campus id belonging to somebody else is dropped rather
     // than passed to the RPC.
@@ -115,6 +139,29 @@ describe("the detail export is the clicked scope, and nothing else", () => {
     expect(detail).toContain('rep: params.get("rep") || null');
     expect(detail).toContain('params.get("tl")');
     expect(detail).toContain('params.get("campus")');
+  });
+
+  /**
+   * ⚠ AND A TOTAL CARRIES THE REP SELECTION IT WAS SUMMED OVER. The grand
+   * total on screen is summed over the TICKED reps; a Total download holding
+   * only the campus and the team lead would hand back every rep in scope — a
+   * file that contradicts the figure it was downloaded from, which is the one
+   * failure this drill-down is built to avoid. Parsed as a comma list, through
+   * the same `parseRepIds()` the page and the grid route use.
+   *
+   * ⚠ THE KEY IS `reps`, NOT `fa_rep`, and that is the namespace rather than a
+   * drift: `fa_` exists because five reports share one URL on `/activity`, and
+   * this route has a URL of its own where `rep`, `campus` and `tl` are already
+   * unprefixed. The VALUE is the same comma-joined shape read by the same
+   * parser, which is the half that has to match.
+   */
+  it("parses the Total's rep selection as a comma list", () => {
+    expect(detail).toContain('parseRepIds(params.get("reps"))');
+    expect(detail).toContain("repIds:");
+    // One builder of this URL, so the key cannot drift from the reader.
+    const lib2 = read("src/lib/field-activity-report.ts");
+    expect(lib2).toMatch(/params\.set\("reps", reps\)/);
+    expect(lib2).toContain("joinRepIds(filters.repIds)");
   });
 
   /**
@@ -167,6 +214,25 @@ describe("the screen points at its own routes and no other report's", () => {
     expect(box).toContain('fa_range: "custom"');
     expect(box).toContain("fa_from: state.from");
     expect(box).toContain("fa_to: state.to");
+  });
+
+  /**
+   * ⚠ AND THE WHOLE REP SELECTION, COMMA-JOINED, OMITTED WHEN EMPTY. An
+   * absent `fa_rep` is "All Representatives"; `fa_rep=` would be a second
+   * spelling of the default for the route to get wrong.
+   */
+  it("the grid href carries every ticked rep, and nothing when none are", () => {
+    expect(box).toContain("joinRepIds(state.repIds)");
+    expect(box).toMatch(/if \(reps\) params\.set\("fa_rep", reps\)/);
+  });
+
+  /**
+   * ⚠ THE PANEL'S DOWNLOAD IS THE CLICKED SCOPE, SELECTION INCLUDED. Opened
+   * from a Total under three ticked reps, the file has to hold those three.
+   */
+  it("the panel's download carries the rep selection too", () => {
+    expect(panel).toContain("fieldDetailExportHref(scope, filters)");
+    expect(panel).toContain("repIds: filters.repIds");
   });
 
   /**

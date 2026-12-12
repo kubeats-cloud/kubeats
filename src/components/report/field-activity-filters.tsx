@@ -14,9 +14,11 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { campusLabel, type Campus } from "@/lib/campus-display";
+import { RepFilterSelect } from "@/components/report/rep-filter-select";
 import {
   FIELD_RANGE_LABELS,
   FIELD_RANGE_PRESETS,
+  joinRepIds,
   type FieldRangePreset,
 } from "@/lib/field-activity-report";
 
@@ -30,6 +32,18 @@ interface Option {
 /**
  * The Daily Field Activity report's own filter bar: a quick range, From/To,
  * Campus, Team Lead and Representative, with Apply and Clear.
+ *
+ * ⚠ REPRESENTATIVE IS A MULTI-SELECT AND RIDES ALONGSIDE THE OTHER FOUR,
+ * never instead of them. A reader narrows to a campus, a team and then three
+ * named people, and the RPC applies all three clauses together — so
+ * `fa_campus`, `fa_tl` and `fa_rep` are independent and a rep ticked outside
+ * the chosen team simply contributes nothing. That is also why the rep list
+ * handed down here is already narrowed by both: an option that can only come
+ * back empty is worse than an absent one.
+ *
+ * ⚠ `fa_rep` IS A COMMA LIST, WRITTEN BY `joinRepIds()` AND READ BY
+ * `parseRepIds()`. One spelling, two ends, so the page and the two export
+ * routes cannot disagree about what an empty selection means.
  *
  * ⚠ EVERY PARAMETER IS `fa_`-PREFIXED, and that is a correctness requirement
  * rather than a naming preference. Five reports share one URL on `/activity`,
@@ -73,7 +87,7 @@ export function FieldActivityFilters({
   teamLeads,
   teamLead,
   reps,
-  rep,
+  repIds,
   showCampus,
   showTeamLead,
   basePath = "/activity",
@@ -88,9 +102,17 @@ export function FieldActivityFilters({
   /** Every team lead, for an admin. Empty for anybody else. */
   teamLeads: Option[];
   teamLead: string;
-  /** The reps in scope — a team lead's own, already narrowed by RLS. */
+  /**
+   * The reps in scope — a team lead's own, already narrowed by RLS, and
+   * narrowed again by the APPLIED Campus and Team Lead filters so the picker
+   * cannot offer a rep the grid would then refuse to return.
+   */
   reps: Option[];
-  rep: string;
+  /**
+   * The ticked rep ids. EMPTY IS THE DEFAULT and means every rep in scope —
+   * "All Representatives" — never an empty report.
+   */
+  repIds: string[];
   /** Hidden for a team lead: one campus is not a choice. */
   showCampus: boolean;
   /** Admin only: a team lead does not pick between teams. */
@@ -113,12 +135,22 @@ export function FieldActivityFilters({
   const [draftTo, setDraftTo] = useState(to);
   const [draftCampus, setDraftCampus] = useState(campus);
   const [draftLead, setDraftLead] = useState(teamLead);
-  const [draftRep, setDraftRep] = useState(rep);
+  /*
+   * ⚠ A DRAFT ARRAY, APPLIED ON THE BUTTON LIKE EVERY OTHER FILTER. Ticking a
+   * rep must not refetch a 95-column table, which is the whole reason this bar
+   * has an Apply at all — and comparing three reps is three ticks, so applying
+   * on change would be three full reloads to ask one question.
+   */
+  const [draftReps, setDraftReps] = useState<string[]>(repIds);
 
   const custom = draftPreset === "custom";
 
   /** Filters the reader has actually applied, for Clear's own label. */
-  const activeCount = [campus, teamLead, rep].filter((v) => v !== "").length;
+  const activeCount =
+    [campus, teamLead].filter((v) => v !== "").length +
+    // One filter however many reps are in it: "Clear 2 filters" counts the
+    // CONTROLS a reader has narrowed by, not the values inside them.
+    (repIds.length > 0 ? 1 : 0);
 
   function navigate(next: {
     preset: FieldRangePreset;
@@ -126,7 +158,7 @@ export function FieldActivityFilters({
     to: string;
     campus: string;
     teamLead: string;
-    rep: string;
+    reps: string[];
   }) {
     const search = new URLSearchParams(params.toString());
     const set = (key: string, value: string) => {
@@ -150,7 +182,15 @@ export function FieldActivityFilters({
     }
     set("fa_campus", next.campus);
     set("fa_tl", next.teamLead);
-    set("fa_rep", next.rep);
+    /*
+     * ⚠ COMMA-JOINED, AND THE KEY IS DELETED WHEN NOTHING IS TICKED.
+     * `joinRepIds()` returns null for an empty selection and `set()` deletes a
+     * blank value, so "All Representatives" leaves `fa_rep` off the URL
+     * entirely rather than writing `fa_rep=` — one spelling of the default, so
+     * the page and both export routes cannot read it two ways.
+     * `parseRepIds()` on the server is the other end of this.
+     */
+    set("fa_rep", joinRepIds(next.reps) ?? "");
 
     for (const [key, value] of Object.entries(extraParams ?? {})) {
       search.set(key, value);
@@ -165,14 +205,14 @@ export function FieldActivityFilters({
     setDraftTo("");
     setDraftCampus("");
     setDraftLead("");
-    setDraftRep("");
+    setDraftReps([]);
     navigate({
       preset: "this_month",
       from: "",
       to: "",
       campus: "",
       teamLead: "",
-      rep: "",
+      reps: [],
     });
   }
 
@@ -187,7 +227,7 @@ export function FieldActivityFilters({
             to: draftTo,
             campus: draftCampus,
             teamLead: draftLead,
-            rep: draftRep,
+            reps: draftReps,
           });
         }}
       >
@@ -286,23 +326,22 @@ export function FieldActivityFilters({
             </Field>
           )}
 
+          {/*
+            ⚠ A MULTI-SELECT, NOT A `<Select>`, AND IT IS ID-KEYED. Two reps
+            can share a name in a five-campus team, so the control is keyed on
+            `profiles.id` throughout — `rep-filter-select.tsx` explains why
+            `FilterMultiSelect` could not be reused and was not widened. It
+            stays open while reps are ticked, has its own search and
+            Select all / Deselect all above eight options, and becomes a bottom
+            sheet below `md`.
+          */}
           <Field label="Representative" htmlFor="fa-rep">
-            <Select
-              value={draftRep || ALL}
-              onValueChange={(v) => setDraftRep(v === ALL ? "" : v)}
-            >
-              <SelectTrigger id="fa-rep" className="h-10 w-full" aria-label="Representative">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={ALL}>All reps</SelectItem>
-                {reps.map((entry) => (
-                  <SelectItem key={entry.id} value={entry.id}>
-                    {entry.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <RepFilterSelect
+              id="fa-rep"
+              options={reps}
+              selected={draftReps}
+              onChange={setDraftReps}
+            />
           </Field>
         </div>
 

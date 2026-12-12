@@ -27,7 +27,19 @@ import {
  * weekly Meetings metric, which counts `meetings_actual = 1` and answers a
  * different question.
  *
- * SCOPING IS THE RPC's, AND NOTHING HERE RE-FILTERS. Both functions are
+ * SCOPING IS THE RPC's, AND NOTHING HERE RE-FILTERS — including the rep
+ * SELECTION. Since migration 0093 the Representative filter is a multi-select,
+ * which reaches `field_activity_report()` as `p_reps uuid[]` and
+ * `field_activity_detail()` as the same array beside the single `p_rep`. The
+ * array is sent to the database rather than used to drop rows after they
+ * arrive, because the four summary cards, the Total column, the Total
+ * drill-down and both Excel exports are all derived from whatever
+ * `buildFieldActivityModel()` is given — so a filter applied here would have
+ * to be applied again, identically, in five places, and the two exports build
+ * from this same function. One clause in the SQL is one place. 0093's header
+ * says the same thing from the other side.
+ *
+ * Both functions are
  * SECURITY INVOKER, so RLS (`supervises(member)`) scopes what comes back, and
  * each body additionally refuses a caller who is neither an admin nor a team
  * lead. So this module does not know or care which role is reading; the
@@ -147,7 +159,93 @@ export interface FieldActivityFilters {
   to: string;
   campus?: string | null;
   teamLead?: string | null;
-  rep?: string | null;
+  /**
+   * The reps the reader ticked. EMPTY (or absent) MEANS EVERY REP IN SCOPE,
+   * which is the screen's default — "All Representatives".
+   *
+   * ⚠ A SET, NOT ONE REP, SINCE 0093. It was `rep?: string | null`, and a
+   * single id could not express "compare these three"; the Representative
+   * filter is a multi-select now. The array is what reaches `p_reps`, and
+   * `getFieldActivityModel()` sends NULL rather than `[]` because
+   * `id = any('{}')` is false in SQL — the RPC guards that too
+   * (`cardinality(p_reps) = 0`), so this is belt and braces rather than the
+   * only thing standing between a cleared filter and a blank grid.
+   *
+   * NOTHING HERE VALIDATES SCOPE. An id the caller does not supervise simply
+   * matches no row: the RPC is SECURITY INVOKER and tests `supervises(pr.id)`
+   * alongside this, so a selection can only ever NARROW what the reader could
+   * already read. Same property, same reason, as `campus` and `teamLead`.
+   */
+  repIds?: readonly string[];
+}
+
+/* ------------------------------------------------------------------------- */
+/* The rep selection, as it travels on a URL                                 */
+/* ------------------------------------------------------------------------- */
+
+/** UUID v-anything, which is the only shape a profile id ever has. */
+const UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * `fa_rep=a,b,c` → `["a", "b", "c"]`.
+ *
+ * ⚠ ONE PARSER FOR THE PAGE AND BOTH EXPORT ROUTES, which is the point. The
+ * grid on screen and the file downloaded from it have to cover the same reps,
+ * and they are produced by three separate entry points — `/activity`, the grid
+ * route and the detail route. Three hand-rolled `split(",")`s would be three
+ * chances to disagree about whether a blank segment, a repeat or a hand-edited
+ * `fa_rep=all` means "everyone" or "nobody", and the second of those answers
+ * blanks the grid.
+ *
+ * ⚠ NON-UUID SEGMENTS ARE DROPPED, NOT REJECTED. A URL is typed, shared and
+ * truncated, and a selection is a filter: the honest answer to `fa_rep=xyz` is
+ * the report without that rep, not an error page. Dropped rather than passed
+ * through because `p_reps` is `uuid[]` — Postgres answers 22P02 for a
+ * malformed literal, which would turn one stale link into an error state for
+ * the whole card. A URL carrying ONLY junk therefore reads as no selection at
+ * all, which is the default and is what the screen says it is showing.
+ *
+ * Deduped, and the input order is kept: it is what the filter bar wrote, which
+ * is the rep list's own order, so two readers who tick the same three people
+ * get the same URL.
+ */
+export function parseRepIds(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(",")) {
+    const id = part.trim();
+    if (!UUID.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+/**
+ * The same list on its way back out, for a link or an export href.
+ *
+ * Empty gives `null` so a caller can `if (joined) params.set(...)` and leave
+ * the key off the URL entirely — an absent `fa_rep` is "All Representatives",
+ * and `fa_rep=` would be a second spelling of the default.
+ */
+export function joinRepIds(ids: readonly string[] | null | undefined): string | null {
+  if (!ids || ids.length === 0) return null;
+  return ids.join(",");
+}
+
+/**
+ * What the RPC's `p_reps` is given.
+ *
+ * ⚠ NULL FOR AN EMPTY SELECTION, NEVER `[]`. `pr.id = any('{}'::uuid[])` is
+ * FALSE for every row, so an empty array sent as-is would be a request for no
+ * reps at all — a completely blank grid, with no error and nothing on screen to
+ * say why. 0093's body tests `cardinality(p_reps) = 0` as well, so both sides
+ * are covered; this is the half a reader of the TypeScript can see.
+ */
+export function repsParam(ids: readonly string[] | null | undefined): string[] | null {
+  return ids && ids.length > 0 ? [...ids] : null;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -717,10 +815,10 @@ export interface FieldActivityDetailArgs {
    * One rep, or null for a TOTAL.
    *
    * ⚠ NULL IS NOT "no filter" — it is a different drill-down. With a rep the
-   * RPC returns that rep's arrivals and ignores `campus`/`teamLead`, because
-   * the cell that was clicked already belongs to them. With null it returns
-   * every rep in scope under those two filters, which is exactly the set the
-   * grid summed to produce the Total that was clicked.
+   * RPC returns that rep's arrivals and ignores `campus`/`teamLead`/`repIds`,
+   * because the cell that was clicked already belongs to them. With null it
+   * returns every rep in the scope those three describe, which is exactly the
+   * set the grid summed to produce the Total that was clicked.
    */
   rep?: string | null;
   from: string;
@@ -728,6 +826,19 @@ export interface FieldActivityDetailArgs {
   /** The report's current filters. Read only when `rep` is null. */
   campus?: string | null;
   teamLead?: string | null;
+  /**
+   * The ticked reps, for a TOTAL opened under a selection.
+   *
+   * ⚠ WITHOUT THIS THE COUNT MATCH BREAKS, and it breaks silently. The grand
+   * total on screen is summed over the ticked reps; a Total drill-down that
+   * ignored the selection would list every rep in scope, so the panel would
+   * open from a figure of 12 and show 40 records. That is the one failure the
+   * whole drill-down is built to avoid — `FieldDetailScope.expected` exists so
+   * the panel can SAY SO if it ever happens, which is a last resort, not a fix.
+   *
+   * Empty (or absent) means every rep in scope, exactly as on the grid.
+   */
+  repIds?: readonly string[];
 }
 
 export type FieldActivityDetailResult =
@@ -826,20 +937,36 @@ export interface FieldDetailScope {
 /**
  * Where a panel's Download Excel points.
  *
- * ⚠ `campus` AND `tl` RIDE ALONG ONLY TO BE IGNORED ON A REP SCOPE, which is
- * the RPC's own rule rather than this function's: with a rep the cell already
- * belongs to them, and re-applying a campus filter could empty a download
- * opened from a visible number. Passed unconditionally so there is one URL
- * shape, and the one place that decides what they mean is the SQL.
+ * ⚠ `campus`, `tl` AND `reps` RIDE ALONG ONLY TO BE IGNORED ON A REP SCOPE,
+ * which is the RPC's own rule rather than this function's: with a rep the cell
+ * already belongs to them, and re-applying a campus filter could empty a
+ * download opened from a visible number. Passed unconditionally so there is
+ * one URL shape, and the one place that decides what they mean is the SQL.
+ *
+ * ⚠ `reps`, NOT `fa_rep`, AND THE DIFFERENCE IS THE NAMESPACE. `fa_*` exists
+ * because five reports share ONE url on `/activity` and a bare `from`/`to`
+ * there would be the Institute-Wise report's range — see
+ * `field-activity-filters.tsx`. This route has a URL of its own, where nothing
+ * else is competing for a name, so it keeps the unprefixed vocabulary it was
+ * built with (`from`, `to`, `rep`, `campus`, `tl`) and `reps` is the plural of
+ * the `rep` already there. The comma-joined VALUE is the same shape `fa_rep`
+ * carries, parsed by the same `parseRepIds()`, which is the part that has to
+ * match.
  */
 export function fieldDetailExportHref(
   scope: Pick<FieldDetailScope, "rep" | "from" | "to">,
-  filters: { campus?: string | null; teamLead?: string | null },
+  filters: {
+    campus?: string | null;
+    teamLead?: string | null;
+    repIds?: readonly string[];
+  },
 ): string {
   const params = new URLSearchParams({ from: scope.from, to: scope.to });
   if (scope.rep) params.set("rep", scope.rep);
   if (filters.campus) params.set("campus", filters.campus);
   if (filters.teamLead) params.set("tl", filters.teamLead);
+  const reps = joinRepIds(filters.repIds);
+  if (reps) params.set("reps", reps);
   return `/api/export/field-activity-detail?${params.toString()}`;
 }
 
@@ -898,7 +1025,8 @@ export async function getFieldActivityModel(
     p_to: filters.to,
     p_campus: filters.campus ?? null,
     p_team_lead: filters.teamLead ?? null,
-    p_rep: filters.rep ?? null,
+    // See `repsParam()`: NULL for an empty selection, never `[]`.
+    p_reps: repsParam(filters.repIds),
   });
 
   if (error) {
@@ -924,14 +1052,22 @@ export async function getFieldActivityModel(
  */
 export async function getFieldActivityDetail(
   supabase: SupabaseClient,
-  { rep, from, to, campus, teamLead }: FieldActivityDetailArgs,
+  { rep, from, to, campus, teamLead, repIds }: FieldActivityDetailArgs,
 ): Promise<FieldActivityDetailResult> {
   const { data, error } = await supabase.rpc("field_activity_detail", {
+    /*
+     * ⚠ BOTH, ALWAYS, AND THE RPC DECIDES WHICH WINS. `p_rep` not null is the
+     * clicked cell and makes the function ignore every other filter — this
+     * module does not branch on that, because deciding it here as well would
+     * be two copies of one rule that could disagree about a scope the reader
+     * can see on screen. See 0093 §3b.
+     */
     p_rep: rep ?? null,
     p_from: from,
     p_to: to,
     p_campus: campus ?? null,
     p_team_lead: teamLead ?? null,
+    p_reps: repsParam(repIds),
   });
 
   if (error) {

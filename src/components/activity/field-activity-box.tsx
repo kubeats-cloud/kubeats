@@ -10,6 +10,7 @@ import { formatDate } from "@/lib/dates";
 import type { Campus } from "@/lib/campus-display";
 import {
   FIELD_RANGE_LABELS,
+  joinRepIds,
   type FieldActivityResult,
   type FieldRangePreset,
 } from "@/lib/field-activity-report";
@@ -153,7 +154,7 @@ function gridExportHref(state: {
   to: string;
   campus: string;
   teamLead: string;
-  rep: string;
+  repIds: readonly string[];
 }): string {
   const params = new URLSearchParams({
     fa_range: "custom",
@@ -162,7 +163,16 @@ function gridExportHref(state: {
   });
   if (state.campus) params.set("fa_campus", state.campus);
   if (state.teamLead) params.set("fa_tl", state.teamLead);
-  if (state.rep) params.set("fa_rep", state.rep);
+  /*
+   * ⚠ THE WHOLE SELECTION, COMMA-JOINED, AND OMITTED WHEN IT IS EMPTY. The
+   * file has to be the table on screen, so every ticked rep has to reach the
+   * route — `joinRepIds()` is the same spelling `FieldActivityFilters` writes
+   * onto the URL and `parseRepIds()` reads back there. An absent key is "All
+   * Representatives", which is what an empty selection means; `fa_rep=` would
+   * be a second spelling of the default for the route to get wrong.
+   */
+  const reps = joinRepIds(state.repIds);
+  if (reps) params.set("fa_rep", reps);
   return `/api/export/field-activity?${params.toString()}`;
 }
 
@@ -201,7 +211,7 @@ export function FieldActivityBox({
   teamLeads,
   teamLead,
   reps,
-  rep,
+  repIds,
   role,
   extraParams,
 }: {
@@ -217,7 +227,8 @@ export function FieldActivityBox({
   teamLeads: { id: string; name: string }[];
   teamLead: string;
   reps: { id: string; name: string }[];
-  rep: string;
+  /** The ticked rep ids. Empty is the default and means every rep in scope. */
+  repIds: string[];
   /**
    * Which controls to offer. An admin picks a campus and a team; a team lead's
    * reps are one team on one campus, so neither narrows anything they can see.
@@ -240,7 +251,7 @@ export function FieldActivityBox({
           teamLeads={teamLeads}
           teamLead={teamLead}
           reps={reps}
-          rep={rep}
+          repIds={repIds}
           showCampus={isAdmin}
           showTeamLead={isAdmin}
           /*
@@ -262,7 +273,7 @@ export function FieldActivityBox({
         {result.ok && (
           <div className="mt-3 flex justify-end">
             <DownloadButton
-              href={gridExportHref({ from, to, campus, teamLead, rep })}
+              href={gridExportHref({ from, to, campus, teamLead, repIds })}
               variant="outline"
               className="h-10"
             >
@@ -334,8 +345,17 @@ export function FieldActivityBox({
                * drill-down is scoped exactly as the grid that produced it
                * was. Anything else here and the panel's record count stops
                * matching the number that was clicked.
+               *
+               * ⚠ `repIds` IS PART OF THAT, NOT AN EXTRA. The grand total on
+               * screen is summed over the TICKED reps; a Total drill-down
+               * carrying only the campus and the team lead would list every
+               * rep in scope and open from a figure of 12 showing 40 rows.
                */
-              filters={{ campus: campus || null, teamLead: teamLead || null }}
+              filters={{
+                campus: campus || null,
+                teamLead: teamLead || null,
+                repIds,
+              }}
             />
           </CollapsibleSection>
 

@@ -3,7 +3,7 @@ import { requireStaff } from "@/lib/admin";
 import { permittedCampuses, resolveCampusFilter } from "@/lib/campuses";
 import { todayISO } from "@/lib/dates";
 import { buildFieldActivityExport } from "@/lib/exports/field-activity-export";
-import { resolveFieldRange } from "@/lib/field-activity-report";
+import { parseRepIds, resolveFieldRange } from "@/lib/field-activity-report";
 
 /**
  * The Daily Field Activity grid, as an .xlsx download.
@@ -28,6 +28,14 @@ import { resolveFieldRange } from "@/lib/field-activity-report";
  * resolves identically here and a mistyped two-digit year falls back to this
  * month in both places rather than producing an empty file. `today` is
  * resolved server-side for the same reason it is on the page.
+ *
+ * ⚠ `fa_rep` IS A COMMA LIST, AND `params.get()` ALONE IS NOT ENOUGH. The
+ * Representative filter is a multi-select, so the screen's href carries
+ * `fa_rep=a,b,c`; reading that as one value would send the whole string to a
+ * `uuid[]` parameter and get 22P02 back — a 422 on the download for a filter
+ * the reader applied correctly. `parseRepIds()` is the same parser
+ * `/activity` uses, which is what makes the file the table on screen rather
+ * than something close to it.
  *
  * A GET RATHER THAN A SERVER ACTION, because a download wants a URL: the
  * browser navigates to it, the file lands in Downloads, and nothing has to
@@ -71,7 +79,9 @@ export async function GET(request: NextRequest) {
       to: range.to,
       campus: campus || null,
       teamLead: params.get("fa_tl") || null,
-      rep: params.get("fa_rep") || null,
+      // The whole selection. Empty means every rep in scope, exactly as on the
+      // screen; `getFieldActivityModel()` turns that into a null `p_reps`.
+      repIds: parseRepIds(params.get("fa_rep")),
     },
     today,
   );

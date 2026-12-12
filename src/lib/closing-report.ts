@@ -292,7 +292,10 @@ export async function getVisitReport(visitId: string): Promise<VisitReport | nul
  * to land. Filtering here is what keeps the picker and the report agreeing on
  * who exists.
  */
-export async function listReps(campus?: string): Promise<{ id: string; name: string }[]> {
+export async function listReps(
+  campus?: string,
+  teamLead?: string,
+): Promise<{ id: string; name: string }[]> {
   const supabase = await createClient();
   let query = supabase
     .from("profiles")
@@ -306,6 +309,24 @@ export async function listReps(campus?: string): Promise<{ id: string; name: str
    * `supervises()`-scoped by RLS; this is a display filter inside that.
    */
   if (campus) query = query.eq("campus_id", campus);
+  /*
+   * ⚠ THE SAME TWO FILTERS `field_activity_report()` ITSELF APPLIES, and that
+   * is why this exists. Daily Field Activity's Representative control is a
+   * multi-select over this list; narrowing it by campus alone meant an admin
+   * who picked a Team Lead was still offered every rep in the company, and
+   * ticking one outside that team produced a row the grid could not return —
+   * the RPC tests `p_team_lead` as well, so the selection was honoured and the
+   * rep simply never appeared. An option that can only ever come back empty is
+   * worse than an absent one: nothing on screen explains it.
+   *
+   * `profiles.team_lead_id` (0041) is the same column the RPC reads, so the
+   * picker and the report cannot disagree about who is on a team.
+   *
+   * STILL NOT A BOUNDARY, exactly as `campus` above. A team lead's list is
+   * `supervises()`-scoped by RLS whatever is passed here, and the RPC refuses
+   * to widen for a hand-edited id.
+   */
+  if (teamLead) query = query.eq("team_lead_id", teamLead);
   const { data, error } = await query;
 
   if (error) {
