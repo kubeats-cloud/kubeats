@@ -3,6 +3,8 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { formatDate, formatDayMonth, formatTime12 } from "@/lib/dates";
 import { logError } from "@/lib/errors";
 import { monthEndOf, monthStartOf } from "@/lib/periods";
+import { areaReader, areasForWith } from "@/lib/place-cache-read";
+import { TYPE_LABELS, type InstituteType } from "@/lib/validation/institute";
 import { mondayOf, weekCountEnd } from "@/lib/weeks";
 import {
   DAILY_STATUS_LABELS,
@@ -808,6 +810,55 @@ export interface FieldActivityDetailRow {
   status_set_to: string | null;
   remarks: string | null;
   follow_up_date: string | null;
+
+  /* ---- Migration 0094: the institute behind the arrival ------------------ */
+
+  /**
+   * ⚠ EVERY FIELD BELOW IS OPTIONAL IN THE TYPE, AND THAT IS NOT LAZINESS.
+   * Migration 0094 appends these eleven columns and the app and its schema
+   * ship separately, so a build can legitimately run against a database still
+   * at 0093 — PostgREST returns the row it has and supabase-js does not
+   * validate a shape, so each of these reads as `undefined` rather than
+   * throwing. Typed as `| undefined` so every reader has to handle that
+   * instead of discovering it on a live screen, which is what `?? null` below
+   * is for.
+   */
+
+  /**
+   * `daily_plans.institute_id`, NOT `institutes.id` — so it is present even on
+   * an arrival whose institute the caller cannot read. The status history
+   * behind it is readable by everyone, so the id is still worth having.
+   */
+  institute_id?: string | null;
+  /** school / coaching / consultant. Null when the institute is unreadable. */
+  institute_type?: string | null;
+
+  checkin_lat?: number | null;
+  checkin_lng?: number | null;
+  checkin_accuracy?: number | null;
+  /**
+   * The rep checked in with no fix at all and typed a reason (FO012). An
+   * override nobody can see is a bypass, so both halves travel together and
+   * the panel prints the reason beside the missing coordinates.
+   */
+  checkin_location_manual?: boolean | null;
+  checkin_manual_reason?: string | null;
+
+  checkout_lat?: number | null;
+  checkout_lng?: number | null;
+  checkout_accuracy?: number | null;
+
+  /**
+   * COMPLETED arrivals at this institute over ALL TIME, scoped by RLS.
+   *
+   * ⚠ NOT THE SAME NUMBER FOR EVERY READER, deliberately. The RPC is SECURITY
+   * INVOKER and this is a plain subquery inside it, so an admin gets the
+   * institute's true lifetime total and a team lead gets what their own reps
+   * have done there. Both are correct answers to the question each of them
+   * asked, and nothing in this file may "fix" the difference — see 0094's
+   * header for why a grand-total path would show a lead rows they may not read.
+   */
+  institute_visit_count?: number | null;
 }
 
 export interface FieldActivityDetailArgs {
@@ -860,6 +911,29 @@ export type FieldActivityDetailResult =
  */
 export const NOT_IN_CAMPUS = "Not in your campus";
 
+/**
+ * Where the rep stood at one end of a visit.
+ *
+ * ⚠ RAW NUMBERS PLUS A CACHED LABEL, NOT A FORMATTED STRING. `location-display.ts`
+ * is the one place that turns a position into words and the only place that may
+ * be — the panel renders these through `formatCoordinates()`, `formatArea()`
+ * and `describeAccuracy()`, exactly as `PresencePanel` on the member hub does,
+ * so the two surfaces cannot word the same fact differently.
+ */
+export interface FieldActivityPresence {
+  latitude: number | null;
+  longitude: number | null;
+  accuracy: number | null;
+  /** From `place_cache`, never geocoded here. Null when nobody looked it up. */
+  area: string | null;
+  /**
+   * The rep's own reason for arriving with no fix (FO012). Non-null ONLY on a
+   * manual check-in, and always rendered when it is: a logged escape, never a
+   * silent one. Always null for a check-out, which has no manual path.
+   */
+  manualReason: string | null;
+}
+
 /** One panel row, every field already a string the UI and Excel both print. */
 export interface FieldActivityDetailView {
   planId: string;
@@ -876,6 +950,25 @@ export interface FieldActivityDetailView {
   remarks: string;
   /** "" when there is none — the panel omits the field entirely. */
   followUp: string;
+
+  /* ---- Migration 0094 ---------------------------------------------------- */
+
+  /**
+   * Null on a database still at 0093, and the panel then renders nothing that
+   * depends on it rather than an empty section. Same for the two below.
+   */
+  instituteId: string | null;
+  /** "School" / "Coaching" / "Consultant", already labelled. */
+  instituteTypeLabel: string | null;
+  /**
+   * Lifetime COMPLETED arrivals at this institute, as the CALLER may read them
+   * — see `FieldActivityDetailRow.institute_visit_count`. Null when the column
+   * is absent.
+   */
+  totalVisits: number | null;
+
+  checkinLocation: FieldActivityPresence;
+  checkoutLocation: FieldActivityPresence;
 }
 
 /**
@@ -891,9 +984,21 @@ export interface FieldActivityDetailView {
  * visit LEFT the institute, which is the answer a supervisor wants; it is null
  * when no report was filed against the arrival, and then `visit_status`
  * ("Completed") is the honest remaining fact rather than a blank.
+ *
+ * ⚠ THE AREA NAMES ARE A SECOND, OPTIONAL ARGUMENT, because they cannot be
+ * derived here. An area is a `place_cache` lookup — a database read — and this
+ * function is pure so that the panel, the Excel sheet and a unit test all get
+ * the same row out of it. `getFieldActivityDetailView()` below does the batched
+ * read for the whole page and hands each row its pair; the Excel sheet passes
+ * nothing, because the download has no location column and a query per
+ * download to fill one would be work for nobody.
+ *
+ * Omitting them is therefore "nobody looked up that square", which is exactly
+ * what a cache miss means anyway — so there is one rendering path, not two.
  */
 export function describeDetailRow(
   row: FieldActivityDetailRow,
+  areas?: { checkin?: string | null; checkout?: string | null },
 ): FieldActivityDetailView {
   return {
     planId: row.plan_id,
@@ -908,7 +1013,60 @@ export function describeDetailRow(
     status: row.status_set_to?.trim() || row.visit_status?.trim() || "—",
     remarks: row.remarks?.trim() || "",
     followUp: row.follow_up_date ? formatDate(row.follow_up_date) : "",
+
+    instituteId: row.institute_id ?? null,
+    instituteTypeLabel: typeLabelOf(row.institute_type),
+    /*
+     * `?? null`, NOT `?? 0`. A zero would be a claim — "nobody has ever been
+     * here" — about a row the reader is looking at BECAUSE somebody went
+     * there, so it can only ever be wrong. Null means the column is absent
+     * (a database still at 0093) and the panel then omits the stat.
+     */
+    totalVisits: row.institute_visit_count ?? null,
+
+    checkinLocation: {
+      latitude: row.checkin_lat ?? null,
+      longitude: row.checkin_lng ?? null,
+      accuracy: row.checkin_accuracy ?? null,
+      area: areas?.checkin ?? null,
+      /*
+       * ⚠ THE REASON ONLY COUNTS WHEN THE FLAG IS SET. The column keeps
+       * whatever a rep once typed; `checkin_location_manual` is what says this
+       * arrival actually took the escape. Reading the text alone would print a
+       * stale sentence under a perfectly located check-in.
+       *
+       * And "No reason given" rather than null when the flag IS set with no
+       * text: the override must be visible, and an empty string would make it
+       * disappear. Same wording as the member hub's own presence panel.
+       */
+      manualReason: row.checkin_location_manual
+        ? (row.checkin_manual_reason?.trim() || "No reason given")
+        : null,
+    },
+    checkoutLocation: {
+      latitude: row.checkout_lat ?? null,
+      longitude: row.checkout_lng ?? null,
+      accuracy: row.checkout_accuracy ?? null,
+      area: areas?.checkout ?? null,
+      // There is no manual check-OUT path: FO012 gates the arrival only.
+      manualReason: null,
+    },
   };
+}
+
+/**
+ * "School" / "Coaching" / "Consultant", or null.
+ *
+ * Falls back to the raw value rather than to null for anything the app does not
+ * recognise: `institutes_type_valid` (0001) is a CHECK over three literals, so
+ * a fourth could only arrive from a migration this build predates — and a
+ * badge reading "tuition" is a better answer than a badge that silently is not
+ * there.
+ */
+function typeLabelOf(type: string | null | undefined): string | null {
+  const trimmed = type?.trim();
+  if (!trimmed) return null;
+  return TYPE_LABELS[trimmed as InstituteType] ?? trimmed;
 }
 
 /**
@@ -1076,4 +1234,60 @@ export async function getFieldActivityDetail(
   }
 
   return { ok: true, rows: (data ?? []) as FieldActivityDetailRow[] };
+}
+
+export type FieldActivityDetailViewResult =
+  | { ok: true; rows: FieldActivityDetailView[] }
+  | { ok: false; error: string };
+
+/**
+ * The drill-down as the PANEL reads it: the RPC's rows, shaped, with their
+ * area names already looked up.
+ *
+ * ⚠ ONE CACHE READ FOR THE WHOLE PANEL, NOT ONE PER ROW. `areasForWith()` takes
+ * every check-in and check-out position in the result and asks `place_cache`
+ * once; a per-row lookup would be fifty round trips to show a decoration.
+ * Exactly the precedent `activity-report.ts` sets for the member hub's own
+ * visit list.
+ *
+ * ⚠ AND IT NEVER GEOCODES. `/api/place` is the only thing that may ask
+ * OpenStreetMap, and only when a rep is attaching a photo. A supervisor opening
+ * a drill-down must not spend somebody else's rate limit, so a cell nobody has
+ * ever looked up simply has no name and the panel says so beside coordinates
+ * that were always the actual record.
+ *
+ * ⚠ A FAILED CACHE READ IS NOT A FAILED PANEL. `areasForWith()` logs and
+ * returns an empty map, so every row renders with its coordinates and
+ * "Area unavailable" rather than the drill-down going down over a label.
+ *
+ * ⚠ THE CLIENT IS A PARAMETER for the same reason `getFieldActivityDetail()`'s
+ * is, and here it is load-bearing twice over: the panel calls this from the
+ * BROWSER with the anon client, so neither the RPC nor the cache read may
+ * assume a server client. See `place-cache-read.ts`.
+ */
+export async function getFieldActivityDetailView(
+  supabase: SupabaseClient,
+  args: FieldActivityDetailArgs,
+): Promise<FieldActivityDetailViewResult> {
+  const result = await getFieldActivityDetail(supabase, args);
+  if (!result.ok) return result;
+
+  const areas = await areasForWith(
+    supabase,
+    result.rows.flatMap((row) => [
+      { latitude: row.checkin_lat, longitude: row.checkin_lng },
+      { latitude: row.checkout_lat, longitude: row.checkout_lng },
+    ]),
+  );
+  const areaAt = areaReader(areas);
+
+  return {
+    ok: true,
+    rows: result.rows.map((row) =>
+      describeDetailRow(row, {
+        checkin: areaAt(row.checkin_lat, row.checkin_lng),
+        checkout: areaAt(row.checkout_lat, row.checkout_lng),
+      }),
+    ),
+  };
 }

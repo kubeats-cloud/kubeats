@@ -156,9 +156,37 @@ describe("getVisitReport fetches the plan's times", () => {
     expect(data).toContain("daily_plan_id,");
   });
 
-  it("reads the three columns off daily_plans", () => {
+  /**
+   * ⚠ THE THREE TIMES STILL LEAD THE SELECT, and that is what this asserts
+   * rather than the whole string. The plan read gained the check-in and
+   * check-out LOCATION columns, so pinning the literal would have to be
+   * rewritten every time the report learns another plan fact — and what the
+   * three rows on screen actually depend on is these three columns being
+   * asked for at all.
+   */
+  it("reads the three times off daily_plans", () => {
     expect(data).toContain('.from("daily_plans")');
-    expect(data).toContain('.select("checkin_at, checkout_at, checkout_missing")');
+    expect(data).toContain('"checkin_at, checkout_at, checkout_missing');
+  });
+
+  /**
+   * The positions at each end, which are NOT the photo's position — see
+   * closing-report.ts for why all three are kept. The manual-location escape
+   * travels with the check-in: an override nobody can see is a bypass.
+   */
+  it("reads the arrival and departure positions off the same plan row", () => {
+    for (const column of [
+      "checkin_lat",
+      "checkin_lng",
+      "checkin_accuracy",
+      "checkin_location_manual",
+      "checkin_manual_reason",
+      "checkout_lat",
+      "checkout_lng",
+      "checkout_accuracy",
+    ]) {
+      expect(data, column).toContain(column);
+    }
   });
 
   it("guards the query on daily_plan_id rather than querying for null", () => {

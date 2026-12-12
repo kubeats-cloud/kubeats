@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   FileTextIcon,
   FileSpreadsheetIcon,
+  MapPinOffIcon,
   SearchIcon,
   TriangleAlertIcon,
 } from "lucide-react";
@@ -18,15 +19,23 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { InstituteStatusHistory } from "@/components/institutes/institute-status-history";
 import { auditWindow } from "@/lib/audit-pagination";
 import { createClient } from "@/lib/supabase/client";
 import {
-  describeDetailRow,
+  ACCURACY_UNAVAILABLE,
+  LOCATION_UNAVAILABLE,
+  formatArea,
+  formatCoordinates,
+} from "@/lib/location-display";
+import { describeAccuracy } from "@/lib/validation/location";
+import {
   fieldDetailExportHref,
-  getFieldActivityDetail,
+  getFieldActivityDetailView,
   joinRepIds,
   searchDetailRows,
   type FieldActivityDetailView,
+  type FieldActivityPresence,
   type FieldDetailScope,
 } from "@/lib/field-activity-report";
 
@@ -149,7 +158,14 @@ export function FieldActivityPanel({
     let live = true;
 
     void (async () => {
-      const result = await getFieldActivityDetail(createClient(), {
+      /*
+       * ⚠ `…DetailView`, NOT `…Detail`: the same RPC call, plus ONE batched
+       * `place_cache` read for every position in the result, and the rows come
+       * back already shaped. A per-row area lookup would be fifty round trips
+       * to print a decoration, and it never geocodes — see
+       * `getFieldActivityDetailView()`.
+       */
+      const result = await getFieldActivityDetailView(createClient(), {
         rep: scope.rep,
         from: scope.from,
         to: scope.to,
@@ -172,7 +188,7 @@ export function FieldActivityPanel({
       setLoaded({
         key,
         phase: result.ok
-          ? { phase: "ready", rows: result.rows.map(describeDetailRow) }
+          ? { phase: "ready", rows: result.rows }
           : { phase: "error", message: result.error },
       });
     })();
@@ -212,10 +228,17 @@ export function FieldActivityPanel({
          * beside it. Matching the variant is what actually overrides it.
          *
          * Full width below `sm` (the mobile sheet the spec asks for), then
-         * capped at `2xl` — wider than the primitive's `sm:max-w-sm`, because
-         * a row carries ten fields and that default is too narrow to read one.
+         * capped on desktop — wider than the primitive's `sm:max-w-sm`,
+         * because a row carries ten fields and that default is too narrow to
+         * read one.
+         *
+         * ⚠ `4xl`, NOT `2xl`, SINCE 0094. A record now also carries a
+         * check-in and a check-out location side by side, each with its own
+         * coordinates, accuracy and area name — and at 672px those two columns
+         * wrapped every coordinate pair onto three lines. The mobile half is
+         * unchanged: a phone gets the full viewport either way.
          */
-        className="gap-0 p-0 data-[side=right]:w-full sm:data-[side=right]:max-w-2xl"
+        className="gap-0 p-0 data-[side=right]:w-full sm:data-[side=right]:max-w-4xl"
       >
         <SheetHeader className="border-b">
           <SheetTitle className="pr-10">{scope?.title ?? "Visits"}</SheetTitle>
@@ -296,8 +319,16 @@ export function FieldActivityPanel({
                 <li key={row.planId} className="p-4">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <p className="text-sm font-medium break-words">
+                      <p className="flex flex-wrap items-center gap-2 text-sm font-medium break-words">
                         {row.instituteName}
+                        {/* What KIND of school this is. Absent rather than
+                            guessed when the institute is unreadable or the
+                            database is still at 0093 — the same `secondary`
+                            badge the institute page itself uses, so the two
+                            cannot read as different facts. */}
+                        {row.instituteTypeLabel && (
+                          <Badge variant="secondary">{row.instituteTypeLabel}</Badge>
+                        )}
                       </p>
                       <p className="text-muted-foreground mt-0.5 text-xs">
                         {/* Only when the panel can span people — on a single
@@ -306,9 +337,26 @@ export function FieldActivityPanel({
                         {row.date} · {row.purpose}
                       </p>
                     </div>
-                    <Badge variant="neutral" className="shrink-0">
-                      {row.status}
-                    </Badge>
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {/*
+                        ⚠ LIFETIME, AND SCOPED TO THIS READER. An admin sees the
+                        institute's true total; a team lead sees what their own
+                        reps have done there. Both are correct answers to the
+                        question each asked — see migration 0094. Omitted
+                        entirely when the column is absent, because a 0 here
+                        would be a claim about a row the reader is looking at
+                        BECAUSE somebody went there.
+                      */}
+                      {row.totalVisits !== null && (
+                        <span className="text-muted-foreground text-xs">
+                          Total visits:{" "}
+                          <span className="text-foreground font-medium tabular-nums">
+                            {row.totalVisits}
+                          </span>
+                        </span>
+                      )}
+                      <Badge variant="neutral">{row.status}</Badge>
+                    </div>
                   </div>
 
                   <dl className="mt-2 grid grid-cols-3 gap-2 text-xs">
@@ -316,6 +364,22 @@ export function FieldActivityPanel({
                     <Fact label="Check-out" value={row.checkout} />
                     <Fact label="Duration" value={row.duration} />
                   </dl>
+
+                  {/* WHERE the rep stood, at each end of the visit. A
+                      one-pixel gap filled by the border colour, so the two
+                      halves are divided on a wide sheet and stack cleanly on a
+                      phone — the same shape the member hub's presence panels
+                      use. */}
+                  <div className="bg-border mt-2 grid gap-px overflow-hidden rounded-md sm:grid-cols-2">
+                    <PresenceFact
+                      label="Check-in location"
+                      presence={row.checkinLocation}
+                    />
+                    <PresenceFact
+                      label="Check-out location"
+                      presence={row.checkoutLocation}
+                    />
+                  </div>
 
                   {row.remarks && (
                     <p className="text-muted-foreground mt-2 text-xs break-words">
@@ -341,6 +405,24 @@ export function FieldActivityPanel({
                     <ViewReportButton
                       visitId={row.visitId}
                       onViewReport={onViewReport}
+                    />
+                  )}
+
+                  {/*
+                    ⚠ FOLDED, AND IT FETCHES ONLY WHEN OPENED. 25 records are on
+                    screen; a history mounted in each of them would be 25 server
+                    round trips to fill sections nobody asked for. The component
+                    owns that — see its header for why it is not
+                    `CollapsibleSection`.
+
+                    Guarded on the id, which is null only on a database still
+                    at 0093: a disclosure that cannot answer is worse than an
+                    absent one.
+                  */}
+                  {row.instituteId !== null && (
+                    <InstituteStatusHistory
+                      instituteId={row.instituteId}
+                      className="mt-3"
                     />
                   )}
                 </li>
@@ -410,6 +492,71 @@ function Fact({ label, value }: { label: string; value: string }) {
     <div className="min-w-0">
       <dt className="text-muted-foreground text-[11px]">{label}</dt>
       <dd className="truncate tabular-nums">{value}</dd>
+    </div>
+  );
+}
+
+/**
+ * Where the rep stood at one end of the visit.
+ *
+ * ⚠ THE AREA READS FIRST AND THE COORDINATES SECOND, which is the pairing
+ * `location-display.ts` insists on and the opposite of what a reader wants
+ * reversed: the area name is the line a person can act on, the coordinates are
+ * the record. Both are always printed when there is a position at all, because
+ * a reader seeing only one cannot tell which of them is missing.
+ *
+ * ⚠ AND NEITHER IS EVER THE INSTITUTE. No fallback to the school's registered
+ * address — that is a building on a form, not the ground the phone was standing
+ * on, and printing it here would make a guess look like a measurement. The
+ * helpers in `location-display.ts` will not accept one.
+ *
+ * "Area unavailable" only once there IS a position for it to describe: under no
+ * coordinates at all it would suggest a lookup that failed, when in fact
+ * nothing was ever located.
+ */
+function PresenceFact({
+  label,
+  presence,
+}: {
+  label: string;
+  presence: FieldActivityPresence;
+}) {
+  const coords = formatCoordinates(presence.latitude, presence.longitude);
+
+  return (
+    <div className="bg-card min-w-0 px-3 py-2">
+      <p className="text-muted-foreground text-[11px]">{label}</p>
+      <p className="mt-0.5 text-xs break-words">
+        {coords ? formatArea(presence.area) : LOCATION_UNAVAILABLE}
+      </p>
+      <p className="text-muted-foreground mt-0.5 text-[11px]">
+        {coords ? (
+          <>
+            <span className="tabular-nums">{coords}</span>
+            {" · "}
+            {presence.accuracy !== null
+              ? describeAccuracy(presence.accuracy)
+              : ACCURACY_UNAVAILABLE}
+          </>
+        ) : (
+          ACCURACY_UNAVAILABLE
+        )}
+      </p>
+
+      {/* An override nobody can see is a bypass. Below the facts rather than in
+          place of one, so this reads as what it is: the rep's own account of
+          why the lines above say what they say. */}
+      {presence.manualReason && (
+        <p className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+          <Badge variant="warning">
+            <MapPinOffIcon className="size-3" aria-hidden />
+            No location
+          </Badge>
+          <span className="text-muted-foreground">
+            &ldquo;{presence.manualReason}&rdquo;
+          </span>
+        </p>
+      )}
     </div>
   );
 }

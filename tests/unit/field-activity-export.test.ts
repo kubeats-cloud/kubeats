@@ -64,6 +64,20 @@ function detailRow(
     status_set_to: "Session done",
     remarks: "Principal was positive",
     follow_up_date: null,
+    // 0094's eleven. Present in the fixture because the RPC returns them; the
+    // "absent column" case has a test of its own below, which is the state a
+    // build running against a 0093 database is actually in.
+    institute_id: "inst-1",
+    institute_type: "school",
+    checkin_lat: 23.0225,
+    checkin_lng: 72.5714,
+    checkin_accuracy: 12,
+    checkin_location_manual: false,
+    checkin_manual_reason: null,
+    checkout_lat: 23.0231,
+    checkout_lng: 72.572,
+    checkout_accuracy: 40,
+    institute_visit_count: 7,
     ...over,
   };
 }
@@ -304,7 +318,137 @@ describe("describeDetailRow — one shaping for the panel and the file", () => {
       status: "Session done",
       remarks: "Principal was positive",
       followUp: "",
+      instituteId: "inst-1",
+      instituteTypeLabel: "School",
+      totalVisits: 7,
+      checkinLocation: {
+        latitude: 23.0225,
+        longitude: 72.5714,
+        accuracy: 12,
+        // Nothing passed, so nobody looked that square up — which is also what
+        // a cache miss means. One rendering path, not two.
+        area: null,
+        manualReason: null,
+      },
+      checkoutLocation: {
+        latitude: 23.0231,
+        longitude: 72.572,
+        accuracy: 40,
+        area: null,
+        manualReason: null,
+      },
     });
+  });
+
+  /* ---- 0094: the institute behind the arrival ---------------------------- */
+
+  /**
+   * ⚠ THE AREA NAMES ARE AN ARGUMENT, not something this function can derive.
+   * An area is a `place_cache` read; `describeDetailRow` is pure so the panel,
+   * the Excel sheet and this test all get the same row out of it.
+   * `getFieldActivityDetailView()` does one batched read for the whole page and
+   * hands each row its pair.
+   */
+  it("takes the two area names from its caller", () => {
+    const view = describeDetailRow(detailRow({ plan_id: "p1" }), {
+      checkin: "Bopal, Ahmedabad",
+      checkout: "Shela, Ahmedabad",
+    });
+    expect(view.checkinLocation.area).toBe("Bopal, Ahmedabad");
+    expect(view.checkoutLocation.area).toBe("Shela, Ahmedabad");
+  });
+
+  /**
+   * ⚠ NULL, NOT ZERO. A zero would be a claim — "nobody has ever been here" —
+   * about a row the reader is looking at BECAUSE somebody went there, so it can
+   * only ever be wrong. Null is "the column is absent", which is a real state:
+   * the app and its schema ship separately, so a build can run against a
+   * database still at 0093.
+   */
+  it("reads an absent 0094 column as null rather than as zero or a badge", () => {
+    const view = describeDetailRow(
+      detailRow({
+        plan_id: "p1",
+        institute_id: undefined,
+        institute_type: undefined,
+        institute_visit_count: undefined,
+        checkin_lat: undefined,
+        checkin_lng: undefined,
+        checkout_lat: undefined,
+        checkout_lng: undefined,
+      }),
+    );
+    expect(view.totalVisits).toBeNull();
+    expect(view.instituteId).toBeNull();
+    expect(view.instituteTypeLabel).toBeNull();
+    expect(view.checkinLocation.latitude).toBeNull();
+    expect(view.checkoutLocation.longitude).toBeNull();
+  });
+
+  it("labels the three institute types and keeps an unknown one readable", () => {
+    const labelFor = (type: string) =>
+      describeDetailRow(detailRow({ plan_id: "p1", institute_type: type }))
+        .instituteTypeLabel;
+    expect(labelFor("school")).toBe("School");
+    expect(labelFor("coaching")).toBe("Coaching");
+    expect(labelFor("consultant")).toBe("Consultant");
+    // A fourth type could only arrive from a migration this build predates; a
+    // badge reading "tuition" beats a badge that silently is not there.
+    expect(labelFor("tuition")).toBe("tuition");
+    expect(labelFor("   ")).toBeNull();
+  });
+
+  /**
+   * ⚠ THE REASON ONLY COUNTS WHEN THE FLAG IS SET, and it is never allowed to
+   * disappear when it is. The column keeps whatever a rep once typed;
+   * `checkin_location_manual` is what says THIS arrival took the escape (FO012).
+   * Reading the text alone would print a stale sentence under a perfectly
+   * located check-in, and an empty string under a set flag would hide the
+   * override — which is the thing CLAUDE.md calls a bypass.
+   */
+  it("shows the manual-location reason only when the flag says so", () => {
+    expect(
+      describeDetailRow(
+        detailRow({
+          plan_id: "p1",
+          checkin_location_manual: false,
+          checkin_manual_reason: "stale text from another arrival",
+        }),
+      ).checkinLocation.manualReason,
+    ).toBeNull();
+
+    expect(
+      describeDetailRow(
+        detailRow({
+          plan_id: "p1",
+          checkin_location_manual: true,
+          checkin_manual_reason: "No signal in the staff room",
+        }),
+      ).checkinLocation.manualReason,
+    ).toBe("No signal in the staff room");
+
+    expect(
+      describeDetailRow(
+        detailRow({
+          plan_id: "p1",
+          checkin_location_manual: true,
+          checkin_manual_reason: "   ",
+        }),
+      ).checkinLocation.manualReason,
+    ).toBe("No reason given");
+  });
+
+  /** There is no manual check-OUT path: FO012 gates the arrival only. */
+  it("never puts a manual reason on a check-out", () => {
+    expect(
+      describeDetailRow(
+        detailRow({
+          plan_id: "p1",
+          checkin_location_manual: true,
+          checkin_manual_reason: "No signal",
+        }),
+      ).checkoutLocation.manualReason,
+    ).toBeNull();
   });
 
   /**
@@ -359,7 +503,7 @@ describe("searchDetailRows — view-only, and it never changes the count", () =>
       rep_name: "Diya Patel",
       remarks: "Awaiting approval",
     }),
-  ].map(describeDetailRow);
+  ].map((row) => describeDetailRow(row));
 
   it("returns everything for an empty or blank query", () => {
     expect(searchDetailRows(rows, "")).toHaveLength(2);

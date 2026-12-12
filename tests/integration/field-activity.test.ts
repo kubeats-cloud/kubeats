@@ -117,6 +117,18 @@ interface DetailRow {
   status_set_to: string | null;
   remarks: string | null;
   follow_up_date: string | null;
+  /* ---- Migration 0094: the institute behind the arrival ------------------ */
+  institute_id: string | null;
+  institute_type: string | null;
+  checkin_lat: number | null;
+  checkin_lng: number | null;
+  checkin_accuracy: number | null;
+  checkin_location_manual: boolean | null;
+  checkin_manual_reason: string | null;
+  checkout_lat: number | null;
+  checkout_lng: number | null;
+  checkout_accuracy: number | null;
+  institute_visit_count: number | null;
 }
 
 suite("0080/0093 field_activity_report and field_activity_detail", () => {
@@ -408,6 +420,56 @@ suite("0080/0093 field_activity_report and field_activity_detail", () => {
     inst["X:1"] = await makeInstitute(repX, campusA, "X school 1");
 
     /*
+     * ⚠ ONE SCHOOL, TWO REPS, ACROSS A REASSIGNMENT. This is the fixture 0094's
+     * `institute_visit_count` exists to be asked about, and it is the only way
+     * to see that the count is RLS-SCOPED rather than a grand total: an
+     * institute with arrivals by a rep `lead` supervises AND by one they do
+     * not, so an admin's lifetime count for it is strictly higher than that
+     * lead's. Without a shared institute the two numbers would agree by
+     * accident and the test would prove nothing.
+     *
+     * ⚠ AND IT HAS TO GO THROUGH A REASSIGNMENT, because an institute belongs
+     * to exactly one rep at a time: `guard_plan_assignment` (FO023, 0028)
+     * refuses an arrival whose institute's `registered_by` is somebody else,
+     * and the service role is not exempt. Two reps can only ever have arrivals
+     * at the same school if the school CHANGED HANDS between them - which is an
+     * ordinary, supported operation ("Reassign it to this rep first") and is
+     * exactly the history that makes an admin's count and a lead's differ in
+     * production.
+     *
+     * ⚠ BOTH ARRIVALS ON D0, OUTSIDE THE REPORT'S RANGE, and deliberately so.
+     * Neither may move a single number any other assertion in this file reads -
+     * every one of them is D1..D3 - while both still count towards a LIFETIME
+     * figure, which has no date bound. So the pair proves the scoping and the
+     * absence of a range at once.
+     *
+     * ⚠ AND BEFORE REP A's AND REP B's OWN ARRIVALS, because
+     * `enforce_one_open_visit` (FO013) refuses a check-in while that member
+     * holds any other open one. Rep B's open row does not exist yet here;
+     * inserting this after their section would be refused.
+     */
+    inst["SHARED"] = await makeInstitute(repX, campusA, "shared school");
+    await arrival({
+      member: repX,
+      instituteId: inst["SHARED"],
+      date: D0,
+      checkin: ist(D0, "08:00"),
+      checkout: ist(D0, "09:00"),
+    });
+    const handover = await service
+      .from("institutes")
+      .update({ registered_by: repB })
+      .eq("id", inst["SHARED"]);
+    if (handover.error) throw new Error(`handover: ${handover.error.message}`);
+    await arrival({
+      member: repB,
+      instituteId: inst["SHARED"],
+      date: D0,
+      checkin: ist(D0, "10:00"),
+      checkout: ist(D0, "11:00"),
+    });
+
+    /*
      * ⚠ THE ORDER OF THESE INSERTS MATTERS, in one specific way.
      * `enforce_one_open_visit` (FO013) refuses a check-in while the same
      * member holds ANY other open arrival, so each rep's single open row goes
@@ -512,6 +574,7 @@ suite("0080/0093 field_activity_report and field_activity_detail", () => {
       checkin: ist(D1, "09:00"),
       checkout: ist(D1, "10:00"),
     });
+
 
     /*
      * ⚠ TWO VISITS ON ONE ARRIVAL. This is the fixture the LATERAL exists for:
@@ -1687,6 +1750,178 @@ suite("0080/0093 field_activity_report and field_activity_detail", () => {
       expect(a.cells[D3].meetings).toBe(0);
       expect(a.cells[D3].firstCheckin).not.toBeNull();
       expect(a.cells[D3].lastCheckout).toBeNull();
+    });
+  });
+
+
+  /* ------------------------------------------------------------------ */
+  /* Migration 0094 — the institute behind the arrival                   */
+  /* ------------------------------------------------------------------ */
+
+  /**
+   * ⚠ WHAT THIS BLOCK IS FOR, AND WHY IT CANNOT BE A UNIT TEST. 0094's own
+   * DO-block proves the SHAPE — twenty-five OUT columns in order, INVOKER,
+   * STABLE, the subquery keyed on `dp.institute_id`. None of that proves the
+   * one thing the feature rests on:
+   *
+   *   `institute_visit_count` IS SCOPED BY RLS, so an admin and a team lead
+   *   get DIFFERENT, both-correct totals for the SAME institute.
+   *
+   * That needs two authenticated sessions and a school both teams have been
+   * to, which is what the D0 repX arrival at `A:1` in beforeAll is for. Get it
+   * wrong — a DEFINER rewrite, a service-role read, a grand-total path — and
+   * nothing raises anywhere: a team lead is simply shown a number built from
+   * reps whose work is deliberately not theirs to see.
+   */
+  describe("the institute facts (0094)", () => {
+    const detail = (
+      client: SupabaseClient,
+      args: Partial<{
+        p_rep: string | null;
+        p_from: string;
+        p_to: string;
+        p_reps: string[] | null;
+      }> = {},
+    ) =>
+      client.rpc("field_activity_detail", {
+        p_rep: repA,
+        p_from: D1,
+        p_to: D3,
+        ...args,
+      });
+
+    const rowsAt = async (client: SupabaseClient, instituteId: string) => {
+      const { data, error } = await detail(client);
+      expect(error).toBeNull();
+      return ((data ?? []) as DetailRow[]).filter(
+        (r) => r.institute_id === instituteId,
+      );
+    };
+
+    it("carries the institute's id and type on every row", async () => {
+      const rows = await rowsAt(admin, inst["A:1"]);
+      expect(rows.length).toBeGreaterThan(0);
+      for (const row of rows) {
+        expect(row.institute_id).toBe(inst["A:1"]);
+        // makeInstitute() registers every fixture as a school.
+        expect(row.institute_type).toBe("school");
+      }
+    });
+
+    /**
+     * The id comes from `daily_plans.institute_id`, which is NOT NULL (0001) —
+     * so it is present on every row, including one whose institute the caller
+     * cannot read. That is the whole reason it is not `i.id`: there, the
+     * LEFT-join miss would be a null id AND a zero count.
+     */
+    it("never returns a null institute_id", async () => {
+      const { data } = await detail(admin, { p_rep: null });
+      const rows = (data ?? []) as DetailRow[];
+      expect(rows.length).toBeGreaterThan(0);
+      for (const row of rows) expect(row.institute_id).not.toBeNull();
+    });
+
+    it("carries the check-in position the arrival was seeded with", async () => {
+      const rows = await rowsAt(admin, inst["A:1"]);
+      for (const row of rows) {
+        // `arrival()` stamps these whenever there is a check-in, because
+        // enforce_checkin_located (FO012) has no service-role exception.
+        expect(row.checkin_lat).toBeCloseTo(23.0225, 4);
+        expect(row.checkin_lng).toBeCloseTo(72.5714, 4);
+        /*
+         * ⚠ NOT NULL, FALSE. The column is `not null default false` (0018) and
+         * the RPC coalesces it, so "was this a manual check-in?" is never a
+         * question with no answer — a three-state boolean on the client would
+         * make the override's absence indistinguishable from an unknown.
+         */
+        expect(row.checkin_location_manual).toBe(false);
+        expect(row.checkin_manual_reason).toBeNull();
+      }
+    });
+
+    /**
+     * ⚠ NO DATE BOUND — the whole point of "lifetime". `A:1` has rep A's D1
+     * arrival and their D2 one inside the range, and over all time that is all
+     * it has: the D3 arrival there is OPEN and the one at `A:2` is cancelled,
+     * so neither counts, which is the same two halves of the counting rule the
+     * report itself uses.
+     *
+     * `B:2` is the one that proves the range is really absent: one completed
+     * arrival inside it (D3) and one outside (D0), so the count is two where
+     * the panel shows one row.
+     */
+    it("counts lifetime completed arrivals, not the ones in the range", async () => {
+      const atA1 = await rowsAt(admin, inst["A:1"]);
+      expect(atA1.length).toBe(2);
+      for (const row of atA1) expect(row.institute_visit_count).toBe(2);
+
+      const { data } = await detail(admin, { p_rep: repB });
+      const atB2 = ((data ?? []) as DetailRow[]).filter(
+        (r) => r.institute_id === inst["B:2"],
+      );
+      expect(atB2.length).toBe(1);
+      expect(atB2[0].institute_visit_count).toBe(2);
+    });
+
+    /**
+     * ⚠ THE ADMIN'S COUNT IS THE INSTITUTE'S TRUE LIFETIME TOTAL, AND THE
+     * LEAD'S IS THEIR OWN REPS'. This is the assertion the whole of 0094's
+     * scoping rests on.
+     *
+     * `SHARED` changed hands: rep X completed an arrival there before the
+     * handover, rep B completed one after it (see beforeAll for why a shared
+     * institute can only exist that way). `lead` supervises rep B and not rep
+     * X, so `daily_plans_select` hides rep X's row from THEIR count and from
+     * nothing else — one, where the admin sees two.
+     *
+     * ⚠ THIS IS WHAT FAILS IF THE FUNCTION IS EVER MADE SECURITY DEFINER,
+     * given a service-role read, or given a grand-total path. All three would
+     * make the lead's number two as well, and nothing on screen or in the logs
+     * would say a lead had just been told about another team's work.
+     *
+     * Read over D0 alone, so this call touches no figure any other assertion
+     * in this file reads.
+     */
+    it("scopes the count by RLS: an admin's total exceeds a lead's", async () => {
+      const countFor = async (client: SupabaseClient) => {
+        const { data, error } = await detail(client, {
+          p_rep: repB,
+          p_from: D0,
+          p_to: D0,
+        });
+        expect(error).toBeNull();
+        const rows = ((data ?? []) as DetailRow[]).filter(
+          (r) => r.institute_id === inst["SHARED"],
+        );
+        // Rep B's own arrival at the shared school is in range and is theirs,
+        // so both readers see the ROW. Only the COUNT differs.
+        expect(rows).toHaveLength(1);
+        return rows[0].institute_visit_count;
+      };
+
+      expect(await countFor(admin)).toBe(2);
+      expect(await countFor(lead)).toBe(1);
+      expect(await countFor(lead)).toBeLessThan((await countFor(admin))!);
+    });
+
+    /**
+     * ⚠ THE COUNT DOES NOT BREAK THE COUNT MATCH, which is the one invariant
+     * 0094 could plausibly have damaged: a correlated subquery that joined
+     * instead of counting would multiply rows per arrival. Asserted here as
+     * well as in the 0080/0093 blocks above, because this is the migration
+     * that added the subquery.
+     */
+    it("leaves the row count exactly as the grid counted it", async () => {
+      const { data: gridData } = await grid(admin);
+      const gridRows = ours((gridData ?? []) as GridRow[]);
+
+      for (const repId of [repA, repB, repC, repX]) {
+        const counted = gridRows
+          .filter((r) => r.rep_id === repId)
+          .reduce((sum, r) => sum + r.meetings, 0);
+        const { data } = await detail(admin, { p_rep: repId });
+        expect((data ?? []).length, `detail rows for ${repId}`).toBe(counted);
+      }
     });
   });
 });

@@ -225,6 +225,6 @@ export async function buildFieldActivityDetailExport(
   return {
     ok: true,
     filename: `field-activity-detail_${scope}_${args.from}_${args.to}.xlsx`,
-    bytes: buildWorkbook(buildFieldDetailSheet(result.rows.map(describeDetailRow))),
+    bytes: buildWorkbook(buildFieldDetailSheet(result.rows.map((row) => describeDetailRow(row)))),
   };
 }

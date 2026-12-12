@@ -1,9 +1,18 @@
+import { MapPinOffIcon } from "lucide-react";
+
 import { Badge } from "@/components/ui/badge";
-import { formatArea, formatCoordinates } from "@/lib/location-display";
+import {
+  ACCURACY_UNAVAILABLE,
+  formatArea,
+  formatCoordinates,
+} from "@/lib/location-display";
+import { describeAccuracy } from "@/lib/validation/location";
 import { formatDate } from "@/lib/dates";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { InstituteStatusHistory } from "@/components/institutes/institute-status-history";
 import { VisitPhotoThumb } from "@/components/visits/visit-photo";
 import { activityLabelFor } from "@/lib/validation/visit";
+import { TYPE_LABELS, type InstituteType } from "@/lib/validation/institute";
 import { hasCampusVisit, hasSession } from "@/lib/validation/closing-report";
 import { checkTimesOf, discussionOf, metPersonOf } from "@/lib/report-display";
 import type { VisitReport } from "@/lib/closing-report";
@@ -35,6 +44,62 @@ export function ReportView({ report }: { report: VisitReport }) {
         <dd className="text-right text-sm break-words">{value}</dd>
       </div>
     );
+
+  /**
+   * One end of the visit: where the rep arrived, or where they left.
+   *
+   * ⚠ NOT THE SAME POSITION AS THE "GPS location" ROW ABOVE IT, which is where
+   * the PHOTO was taken. On a short visit all three are one square; on a long
+   * one they are not, and `closing-report.ts` explains why all three are kept
+   * rather than collapsed.
+   *
+   * The area reads first and the coordinates second — the pairing
+   * `location-display.ts` insists on: the area is the line a person can act
+   * on, the coordinates are the record. Neither ever falls back to the
+   * institute's registered address, which is a building on a form and not the
+   * ground the phone was standing on.
+   */
+  const presence = (
+    latitude: number | null,
+    longitude: number | null,
+    accuracy: number | null,
+    area: string | null,
+    manualReason: string | null,
+  ) => {
+    const point = formatCoordinates(latitude, longitude);
+    // Nothing at all to say — and nothing to print either, unless the rep
+    // explained why. `row()` drops a null, so the line simply is not there.
+    if (!point && !manualReason) return null;
+
+    return (
+      <span className="block text-right">
+        {point ? (
+          <>
+            <span className="block">{formatArea(area)}</span>
+            <span className="text-muted-foreground block text-xs tabular-nums">
+              {point}
+            </span>
+            <span className="text-muted-foreground block text-xs">
+              {accuracy !== null ? describeAccuracy(accuracy) : ACCURACY_UNAVAILABLE}
+            </span>
+          </>
+        ) : (
+          /* An override nobody can see is a bypass (FO012), so the reason is
+             printed in place of the coordinates it stands for rather than
+             leaving the row off. */
+          <Badge variant="warning">
+            <MapPinOffIcon className="size-3" aria-hidden />
+            No location
+          </Badge>
+        )}
+        {manualReason && (
+          <span className="text-muted-foreground block text-xs">
+            &ldquo;{manualReason}&rdquo;
+          </span>
+        )}
+      </span>
+    );
+  };
 
   const chips = (values: string[] | null) =>
     values && values.length > 0 ? (
@@ -138,7 +203,36 @@ export function ReportView({ report }: { report: VisitReport }) {
             {row("Activity", activityLabelFor(report.activity))}
             {row("Date", formatDate(report.date))}
             {row("Rep", report.memberName)}
-            {row("Institute", report.institute?.name)}
+            {row(
+              "Institute",
+              report.institute?.name ? (
+                <span className="flex flex-wrap items-center justify-end gap-2">
+                  {report.institute.name}
+                  {/* What KIND of school this is — school, coaching centre or
+                      consultant. The same `secondary` badge the institute page
+                      uses, so the two cannot read as different facts. */}
+                  <Badge variant="secondary">
+                    {TYPE_LABELS[report.institute.type as InstituteType] ??
+                      report.institute.type}
+                  </Badge>
+                </span>
+              ) : null,
+            )}
+            {/*
+              ⚠ LIFETIME, AND SCOPED TO THIS READER. An admin sees the
+              institute's true total; a team lead sees their own reps'; the rep
+              reading their own visit sees their own. All three are correct
+              answers to the question each asked — see closing-report.ts.
+              Absent rather than zero when the count could not be read: a 0
+              would be a claim about an institute this very report proves was
+              visited.
+            */}
+            {row(
+              "Total visits",
+              report.instituteVisitCount !== null ? (
+                <span className="tabular-nums">{report.instituteVisitCount}</span>
+              ) : null,
+            )}
             {/* The school's registered address, from the institute record. It
                 sits with the other institute facts and is labelled for what it
                 is: it is NOT evidence of where anybody stood, and it used to be
@@ -174,6 +268,33 @@ export function ReportView({ report }: { report: VisitReport }) {
             {row("Check-in time", times.checkIn)}
             {row("Check-out time", times.checkOut)}
             {row("Visit duration", times.duration)}
+            {/* And WHERE each of those happened. Beneath the times they belong
+                to, and separate from the photo's own position above: the
+                arrival and the departure are the plan row's, stamped by the
+                check-in and by close_visit(). */}
+            {row(
+              "Check-in location",
+              presence(
+                report.checkin_lat,
+                report.checkin_lng,
+                report.checkin_accuracy,
+                report.checkin_area,
+                report.checkin_location_manual
+                  ? (report.checkin_manual_reason?.trim() || "No reason given")
+                  : null,
+              ),
+            )}
+            {row(
+              "Check-out location",
+              presence(
+                report.checkout_lat,
+                report.checkout_lng,
+                report.checkout_accuracy,
+                report.checkout_area,
+                // There is no manual check-OUT path: FO012 gates the arrival.
+                null,
+              ),
+            )}
             {row(
               "Photo",
               report.photo ? (
@@ -335,6 +456,32 @@ export function ReportView({ report }: { report: VisitReport }) {
           )}
         </CardContent>
       </Card>
+
+      {/*
+        THE SCHOOL'S JOURNEY, not this visit's.
+
+        ⚠ LAST, AND FOLDED. It is context for the report above rather than part
+        of it — "they have been Awaiting approval since March" explains a visit,
+        it is not something the visit recorded — so it neither interrupts the
+        report nor loads with it. The component fetches on first expand; see its
+        header.
+
+        Guarded on the institute, which is null only when the row was deleted or
+        RLS hides it. A disclosure that cannot answer is worse than an absent one.
+      */}
+      {report.institute?.id && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Status history</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <InstituteStatusHistory
+              instituteId={report.institute.id}
+              label="Status history"
+            />
+          </CardContent>
+        </Card>
+      )}
     </div>
   );
 }

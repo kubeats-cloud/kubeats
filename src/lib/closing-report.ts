@@ -1,5 +1,5 @@
 import "server-only";
-import { areaFor } from "@/lib/place-cache";
+import { areaReader, areasFor } from "@/lib/place-cache";
 
 import { createClient } from "@/lib/supabase/server";
 import { logError } from "@/lib/errors";
@@ -67,6 +67,63 @@ export interface VisitReport {
   checkout_at: string | null;
   /** Closed without a check-out: completed, departure time unknown. */
   checkout_missing: boolean | null;
+
+  /**
+   * WHERE THE REP STOOD AT EACH END, also off the plan row.
+   *
+   * ⚠ THESE ARE NOT `latitude` / `longitude` ABOVE, and the difference is the
+   * whole reason all three exist. The pair on the visit is where the PHOTO was
+   * taken — read at the moment of attaching, because browsers strip EXIF
+   * geotags — and it is the evidence. These two are where the rep ARRIVED and
+   * where they LEFT, stamped by the check-in and by `close_visit()`. On a short
+   * visit all three are the same square; on a long one they are not, and that
+   * is a fact worth being able to see.
+   *
+   * ⚠ AND THERE ARE NOW TWO AREA NAMES WHERE THERE WAS ONE. `area` above
+   * describes the photo's position; these describe the arrival's and the
+   * departure's. Each is its own `place_cache` lookup and each is decoration —
+   * a miss is ordinary and renders as "Area unavailable" beside coordinates
+   * that were always the actual record.
+   *
+   * Null throughout whenever the plan row cannot be read, exactly as the three
+   * timestamps above: a visit may have no plan row at all.
+   */
+  checkin_lat: number | null;
+  checkin_lng: number | null;
+  checkin_accuracy: number | null;
+  /**
+   * The rep arrived with no fix and typed a reason (FO012). A logged escape,
+   * never a silent one — so it is carried and always shown when set.
+   */
+  checkin_location_manual: boolean | null;
+  checkin_manual_reason: string | null;
+  checkin_area: string | null;
+  checkout_lat: number | null;
+  checkout_lng: number | null;
+  checkout_accuracy: number | null;
+  checkout_area: string | null;
+
+  /**
+   * COMPLETED arrivals at this institute over ALL TIME, as the CALLER may read
+   * them.
+   *
+   * ⚠ SCOPED BY RLS AND BY NOTHING ELSE, which is the same rule migration 0094
+   * states for the drill-down's own copy of this number: `daily_plans_select`
+   * is `member = auth.uid() or is_admin() or supervises(member)`, so an admin
+   * gets the institute's true total, a team lead gets their own reps', and the
+   * rep reading their own visit gets their own. Three different, three correct
+   * answers to the question each of them asked — and no service-role read, no
+   * DEFINER helper and no role branch anywhere near it.
+   *
+   * THE COUNTING RULE IS THE REPORT'S: `cancelled_at is null and checkout_at
+   * is not null`, one row per arrival, with NO date bound. The same predicate
+   * `countHeldVisits()` and `field_activity_report()` use, so "total visits"
+   * means the same thing on every screen that says it.
+   *
+   * Null when the count could not be read at all, which the view omits rather
+   * than printing as zero.
+   */
+  instituteVisitCount: number | null;
 
   institute: {
     id: string;
@@ -178,7 +235,14 @@ export async function getVisitReport(visitId: string): Promise<VisitReport | nul
     daily_plan_id: string | null;
   };
 
-  const [instituteResult, memberResult, peopleResult, photos, planResult] = await Promise.all([
+  const [
+    instituteResult,
+    memberResult,
+    peopleResult,
+    photos,
+    planResult,
+    visitCountResult,
+  ] = await Promise.all([
     supabase
       .from("institutes")
       // ONE LITERAL, not a concatenation: supabase-js infers the row type from
@@ -211,20 +275,72 @@ export async function getVisitReport(visitId: string): Promise<VisitReport | nul
     row.daily_plan_id
       ? supabase
           .from("daily_plans")
-          .select("checkin_at, checkout_at, checkout_missing")
+          .select(
+            "checkin_at, checkout_at, checkout_missing, checkin_lat, checkin_lng, checkin_accuracy, checkin_location_manual, checkin_manual_reason, checkout_lat, checkout_lng, checkout_accuracy",
+          )
           .eq("id", row.daily_plan_id)
           .maybeSingle()
       : Promise.resolve(null),
+    /*
+     * HOW MANY TIMES anybody the caller can see has completed a visit here,
+     * ever.
+     *
+     * ⚠ A COUNT, NOT A LIST. `head: true` with `count: "exact"` sends no rows
+     * at all — the number comes back in the Content-Range header — so this
+     * costs one request and no payload however long the institute's history
+     * is.
+     *
+     * ⚠ AND IT IS THE CALLER'S OWN READ, deliberately. RLS on `daily_plans`
+     * is what makes an admin's total, a lead's total and a rep's total three
+     * different and three correct numbers; see the interface above for why
+     * widening it would be the wrong kind of helpful.
+     *
+     * THE COUNTING RULE, BOTH HALVES. `.is("cancelled_at", null)` and
+     * `.not("checkout_at", "is", null)` are the report's own predicate, so this
+     * counts the same thing every other screen counts.
+     */
+    supabase
+      .from("daily_plans")
+      .select("id", { count: "exact", head: true })
+      .eq("institute_id", row.institute_id)
+      .is("cancelled_at", null)
+      .not("checkout_at", "is", null),
   ]);
 
   if (peopleResult.error) logError("closing:people", peopleResult.error);
   if (planResult?.error) logError("closing:plan", planResult.error);
   const plan = planResult?.data ?? null;
 
+  /*
+   * A count that failed is null, not zero. Zero is a claim — "nobody has ever
+   * completed a visit here" — about an institute the reader is looking at
+   * BECAUSE somebody did, so it can only ever be wrong; the view omits the
+   * stat instead.
+   */
+  if (visitCountResult.error) logError("closing:visit-count", visitCountResult.error);
+  const instituteVisitCount = visitCountResult.error
+    ? null
+    : (visitCountResult.count ?? null);
+
   const value = <T>(key: string): T => row[key] as T;
 
-  // Cache read only. Never a fresh geocode from a page load.
-  const area = await areaFor(
+  /*
+   * THREE AREA NAMES, ONE CACHE READ. Cache read only — never a fresh geocode
+   * from a page load, which is the rule `/api/place` exists to keep.
+   *
+   * `areasFor()` rather than three `areaFor()` calls: one query for the page,
+   * and the three positions often fall in the SAME cell, which a batched read
+   * collapses for free. `areaReader()` is the lookup, so this file does not
+   * keep its own copy of how a cell is spelled.
+   */
+  const areas = await areasFor([
+    { latitude: value<number | null>("latitude"), longitude: value<number | null>("longitude") },
+    { latitude: plan?.checkin_lat ?? null, longitude: plan?.checkin_lng ?? null },
+    { latitude: plan?.checkout_lat ?? null, longitude: plan?.checkout_lng ?? null },
+  ]);
+  const areaAt = areaReader(areas);
+
+  const area = areaAt(
     value<number | null>("latitude"),
     value<number | null>("longitude"),
   );
@@ -246,6 +362,17 @@ export async function getVisitReport(visitId: string): Promise<VisitReport | nul
     checkin_at: plan?.checkin_at ?? null,
     checkout_at: plan?.checkout_at ?? null,
     checkout_missing: plan?.checkout_missing ?? null,
+    checkin_lat: plan?.checkin_lat ?? null,
+    checkin_lng: plan?.checkin_lng ?? null,
+    checkin_accuracy: plan?.checkin_accuracy ?? null,
+    checkin_location_manual: plan?.checkin_location_manual ?? null,
+    checkin_manual_reason: plan?.checkin_manual_reason ?? null,
+    checkin_area: areaAt(plan?.checkin_lat ?? null, plan?.checkin_lng ?? null),
+    checkout_lat: plan?.checkout_lat ?? null,
+    checkout_lng: plan?.checkout_lng ?? null,
+    checkout_accuracy: plan?.checkout_accuracy ?? null,
+    checkout_area: areaAt(plan?.checkout_lat ?? null, plan?.checkout_lng ?? null),
+    instituteVisitCount,
     institute: instituteResult.data ?? null,
     people: peopleResult.data ?? [],
     activities_conducted: value("activities_conducted"),
