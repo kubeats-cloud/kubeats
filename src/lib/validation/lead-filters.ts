@@ -106,6 +106,23 @@ export const LEAD_FILTER_FIELDS = [
 /** A filter's URL parameter, and its property on `LeadFilters`. */
 export type LeadFilterKey = (typeof LEAD_FILTER_FIELDS)[number]["key"];
 
+/**
+ * The Source filter's key, named once so "every source regardless of the
+ * picker" is not a string literal sitting in a page.
+ *
+ * ⚠ SOURCE IS THE ONE FILTER WITH A SECOND DOWNLOAD BEHIND IT. `/leads`'s
+ * "All sources (PDF)" link is the ordinary printout with this key — and only
+ * this key — emptied, so the sheet spans every source mapped to the rep while
+ * still honouring their date range, their Application Status and their search.
+ * See `leadAllSourcesParams()`, which is where that is actually done.
+ *
+ * It is NOT a privilege escalation and cannot become one: `my_leads()` already
+ * returns only the sources mapped to the caller, so "all sources" means all of
+ * THEIRS. The source filter narrows a set the database already scoped, and
+ * dropping a narrowing can only ever widen back to that same set.
+ */
+export const LEAD_SOURCE_FILTER_KEY = "source" satisfies LeadFilterKey;
+
 /** A `MyLead` property one of the twelve filters reads. */
 export type LeadFilterField = (typeof LEAD_FILTER_FIELDS)[number]["field"];
 
@@ -823,6 +840,19 @@ export const LEAD_HIDEABLE_COLUMNS = LEAD_COLUMNS.filter(
 /**
  * Which columns carry nothing at all for this rep.
  *
+ * ⚠ NOTHING CALLS THIS ANY MORE, AND THAT IS NOT AN OVERSIGHT. `/leads` used it
+ * as its `defaultHidden`, which folded away every column blank across the rep's
+ * snapshot; on live Meritto data that was the eight Format columns plus Program
+ * and Admission, so the screen opened on roughly half of what `/leads/print`
+ * prints — and the client reads one against the other. The screen now opens on
+ * all sixteen and the picker is the only thing that folds a column.
+ *
+ * It is kept, exported and tested because it is a CORRECT answer to a question
+ * that is still worth asking — "which of this rep's columns are empty" is what
+ * a coverage note or an upload summary would want — and because the reasoning
+ * below took three attempts to get right. It is not a page default, and
+ * restoring it as one would reopen the screen-versus-PDF gap.
+ *
  * ⚠ COMPUTED OVER THE REP'S FULL SET, NEVER THE FILTERED PAGE, and the caller
  * is what has to get that right. Over one page of fifteen rows a column would
  * appear and disappear as the reader paged or filtered — a table whose shape
@@ -835,12 +865,14 @@ export const LEAD_HIDEABLE_COLUMNS = LEAD_COLUMNS.filter(
  * fourteen rows — because the alternative is data on the rep's own screen that
  * they cannot see and were not told about.
  *
- * ⚠ AND IT IS A DEFAULT, NOT A PERMISSION. It is handed to `useTableView()` as
- * `defaultHidden`, so the column stays in the picker and is one tick away, and
- * the moment an upload carries a value it stops being hidden for everybody at
- * once with nothing to switch on. `table-view.ts`'s header makes the same point
- * from the storage side and is worth reading before changing either: hiding a
- * column changes what is DRAWN and nothing else.
+ * ⚠ AND IT WOULD BE A DEFAULT, NOT A PERMISSION. Were it handed to
+ * `useTableView()` as `defaultHidden` again, the column would stay in the
+ * picker and one tick away, and the moment an upload carried a value it would
+ * stop being hidden for everybody at once with nothing to switch on.
+ * `table-view.ts`'s header makes the same point from the storage side and is
+ * worth reading before changing either: hiding a column changes what is DRAWN
+ * and nothing else. That it was only ever cosmetic is why it could be dropped
+ * without a migration or a backfill.
  *
  * The three non-hideable columns are never returned, however blank they look —
  * see `LEAD_COLUMNS` for why the contact pair in particular must not be folded
@@ -1034,6 +1066,36 @@ export function leadViewParams(
     params.push(["dir", sort.dir]);
   }
   return params;
+}
+
+/**
+ * The same view with the SOURCE narrowing dropped and everything else kept.
+ *
+ * What `/leads`'s second download link is built from. A rep working one source
+ * at a time still wants one sheet covering all of them, and before this they
+ * had to clear the Source picker, download, then tick it back — losing their
+ * place for a printout they could describe in a sentence.
+ *
+ * ⚠ ONE KEY EMPTIED, NOTHING ELSE TOUCHED, and it is spread from the caller's
+ * own filters rather than built from `emptyLeadFilters()` so that stays true by
+ * construction. A date range, an Application Status, a search and the sort all
+ * survive — "all sources" answers the Source question and no other, which is
+ * the only reading that makes the second link worth having rather than a
+ * duplicate of Clear all.
+ *
+ * ⚠ IT IS DELIBERATELY NOT HIDDEN WHEN NO SOURCE IS PICKED. With an empty
+ * picker this returns exactly what `leadViewParams()` does, so the two links
+ * point at the same sheet — and a link that vanished and reappeared as a rep
+ * ticked a source would be a control they could not learn. It means the same
+ * thing every time it is read: every source of mine, whatever the picker says.
+ *
+ * See `LEAD_SOURCE_FILTER_KEY` for why "all sources" is all of THEIRS.
+ */
+export function leadAllSourcesParams(
+  filters: LeadFilters,
+  sort: LeadSort = DEFAULT_LEAD_SORT,
+): [string, string][] {
+  return leadViewParams({ ...filters, [LEAD_SOURCE_FILTER_KEY]: [] }, sort);
 }
 
 /** `/leads` with these filters and this order. */

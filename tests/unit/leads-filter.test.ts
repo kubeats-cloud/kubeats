@@ -4,9 +4,11 @@ import {
   LEAD_RANGE_FIELD,
   LEAD_SCALAR_FILTER_KEYS,
   LEAD_SEARCH_FIELDS,
+  LEAD_SOURCE_FILTER_KEY,
   describeLeadFilters,
   emptyLeadFilters,
   filterLeads,
+  leadAllSourcesParams,
   leadFieldOptions,
   leadFilterOptions,
   leadFilterParams,
@@ -15,6 +17,7 @@ import {
   leadProgramOptions,
   leadRangeActive,
   leadSourceOptions,
+  leadViewParams,
   parseLeadRangeDate,
   readLeadFilters,
   type LeadFilterKey,
@@ -990,6 +993,92 @@ describe("leadFilterParams", () => {
       leadFilterParams(filters({ source: ["Google Ads"], program: ["B.Tech"] })),
     ).toString();
     expect(query).toBe("source=Google+Ads&program=B.Tech");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* leadAllSourcesParams                                                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The second download: the same sheet with the SOURCE narrowing dropped.
+ *
+ * ⚠ ONE FILTER IGNORED, NOT ALL OF THEM, WHICH IS THE WHOLE TEST. A rep who has
+ * narrowed to November and to one source wants November across every source of
+ * theirs — not their entire snapshot. If this ever degenerated into
+ * `leadViewParams(emptyLeadFilters())` the link would quietly become Clear all
+ * with a printer icon, and the rep would get a year of leads where they asked
+ * for a month. Every case below is a different filter surviving the strip.
+ *
+ * It widens nothing a rep may not already see: `my_leads()` scopes to the
+ * sources mapped to the caller and masks before any of this runs, so "all
+ * sources" is all of THEIRS. See `LEAD_SOURCE_FILTER_KEY`.
+ */
+describe("leadAllSourcesParams", () => {
+  it("drops the source selections", () => {
+    const query = new URLSearchParams(
+      leadAllSourcesParams(filters({ source: ["Google Ads", "Website"] })),
+    ).toString();
+    expect(query).toBe("");
+  });
+
+  /* The one that matters: every other narrowing rides along. */
+  it("keeps the range, the other multi-selects and the search", () => {
+    const chosen = filters({
+      q: "asha",
+      from: "2026-11-01",
+      to: "2026-11-30",
+      source: ["Google Ads", "Website"],
+      payment: ["Approved"],
+      city: ["Surat", "Rajkot"],
+    });
+    const query = new URLSearchParams(leadAllSourcesParams(chosen)).toString();
+    expect(query).toBe(
+      "q=asha&from=2026-11-01&to=2026-11-30&payment=Approved&city=Surat&city=Rajkot",
+    );
+    expect(query).not.toContain("source=");
+  });
+
+  /* Carried like `leadViewParams()` does, because it IS `leadViewParams()`. */
+  it("keeps a non-default sort", () => {
+    const query = new URLSearchParams(
+      leadAllSourcesParams(filters({ source: ["Google Ads"] }), {
+        key: "location",
+        dir: "desc",
+      }),
+    ).toString();
+    expect(query).toBe("sort=location&dir=desc");
+  });
+
+  /*
+   * ⚠ WITH NO SOURCE PICKED THE TWO LINKS POINT AT THE SAME SHEET, and that is
+   * the intended behaviour rather than a redundancy to hide. A control that
+   * vanished and reappeared as a rep ticked a source is one they could not
+   * learn; this one means the same thing every time they read it.
+   */
+  it("matches the ordinary link when no source is picked", () => {
+    const chosen = filters({ q: "asha", city: ["Surat"] });
+    expect(leadAllSourcesParams(chosen)).toEqual(leadViewParams(chosen));
+  });
+
+  /* It reads the caller's filters rather than rebuilding them from nothing. */
+  it("does not reset to the zero state", () => {
+    const stripped = leadAllSourcesParams(
+      filters({ source: ["Google Ads"], from: "2026-11-01" }),
+    );
+    expect(stripped).not.toEqual(leadViewParams(emptyLeadFilters()));
+    expect(stripped).toEqual([["from", "2026-11-01"]]);
+  });
+
+  /*
+   * ⚠ THE KEY IS NAMED, NOT SPELLED OUT AT THE CALL SITE. `LEAD_SOURCE_FILTER_KEY`
+   * has to go on being the Source row's key: were the row renamed and the
+   * constant left behind, the strip would silently stop stripping anything and
+   * the second link would become a copy of the first.
+   */
+  it("strips the key the field table calls Source", () => {
+    const source = LEAD_FILTER_FIELDS.find((def) => def.label === "Source");
+    expect(source?.key).toBe(LEAD_SOURCE_FILTER_KEY);
   });
 });
 

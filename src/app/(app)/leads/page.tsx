@@ -10,8 +10,8 @@ import { getCurrentUser, isStaff } from "@/lib/auth";
 import { auditWindow } from "@/lib/audit-pagination";
 import { formatDateTime } from "@/lib/dates";
 import {
-  blankLeadColumns,
   filterLeads,
+  leadAllSourcesParams,
   leadFilterOptions,
   leadViewParams,
   myLeads,
@@ -176,19 +176,29 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
   const options = leadFilterOptions(leads);
 
   /*
-   * ⚠ WHICH COLUMNS ARE BLANK FOR THIS REP, COMPUTED OVER THE FULL SET AND NOT
-   * THE PAGE. That distinction is this line's whole job. Over the fifteen rows
-   * about to be rendered, a column would appear and vanish as the reader paged
-   * or filtered — a table whose shape moves under them — and a column that is
-   * blank on page one is routinely full on page four. Over `leads` it is a
-   * stable fact about their snapshot.
+   * ⚠ NO BLANK-COLUMN DEFAULT ANY MORE: THE SCREEN OPENS ON ALL SIXTEEN, LIKE
+   * THE PDF. This used to compute `blankLeadColumns` over `leads` and hand the
+   * answer to the table as `defaultHidden`, which folded away every column
+   * blank across the rep's whole snapshot. The reasoning was sound and the
+   * effect was not: on live Meritto data the eight Format columns and
+   * Program/Admission are routinely blank for everybody, so a rep opened on
+   * seven or eight columns
+   * while `/leads/print` rendered all sixteen unconditionally — and the only
+   * thing standing between the two was a default nobody knew was there. The
+   * client reads the screen against the printout, so they have to agree.
    *
-   * It is handed to the table as `defaultHidden`, so these columns are folded
-   * away but still in the picker and one tick away; the moment an upload
-   * carries a value the column stops being hidden for everybody at once, with
-   * nothing to switch on. See `blankLeadColumns()`.
+   * ⚠ THE PROP IS GONE RATHER THAN PASSED EMPTY, and that is the point: an
+   * always-`[]` argument is a default waiting to be filled in again. The table
+   * now omits `useTableView()`'s third argument exactly as
+   * `student-leads-table.tsx` does, so every column starts visible and the
+   * hidden set holds only what a reader folded on purpose.
+   *
+   * `blankLeadColumns` stays exported and tested — it is a correct answer to
+   * "which columns are empty for this rep" and a future summary may want it.
+   * What it is no longer is a page default. Sixteen columns do not fit a phone,
+   * so the table scrolls sideways with the name column frozen; that is the
+   * accepted cost of matching the PDF, not an oversight.
    */
-  const defaultHidden = blankLeadColumns(leads);
 
   /*
    * ⚠ The SHARED filter, not a local copy — `/leads/print` applies the same
@@ -240,6 +250,29 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
   const printQuery = new URLSearchParams(params).toString();
   const printHref = printQuery ? `/leads/print?${printQuery}` : "/leads/print";
 
+  /*
+   * THE SECOND PRINTOUT: the same sheet with the SOURCE narrowing dropped.
+   *
+   * ⚠ BUILT FROM `leadAllSourcesParams()`, NOT FROM NO FILTERS AT ALL. A rep
+   * who has narrowed to November and to one source wants November across all
+   * their sources, not their entire snapshot — so the range, the statuses, the
+   * search and the order all ride along and only the Source picker is ignored.
+   * The pure module owns that distinction so the two screens cannot disagree
+   * about what "all sources" drops.
+   *
+   * ⚠ `/leads/print` IS UNCHANGED AND NEEDS NO CHANGE. With no `?source=` in the
+   * query it filters on everything else and `my_leads()` returns every source
+   * mapped to the caller — which is what it did before this link existed, for a
+   * rep who had simply not ticked a source. Nothing widens: the mask and the
+   * source scoping are both inside `my_leads()`, upstream of every filter.
+   */
+  const allSourcesQuery = new URLSearchParams(
+    leadAllSourcesParams(filters, sort),
+  ).toString();
+  const allSourcesHref = allSourcesQuery
+    ? `/leads/print?${allSourcesQuery}`
+    : "/leads/print";
+
   return (
     <div className={WIDE}>
       <PageHeader
@@ -257,13 +290,41 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
               It is disabled by absence rather than greyed out: with no leads at
               all there is nothing to print, and the empty state below already
               explains why.
+
+              TWO of them, and they differ in exactly one respect: the first
+              prints what is on the screen, the second prints it across every
+              source assigned to the rep whatever the Source picker says. They
+              wrap rather than shrink — `PageHeader`'s action slot is `shrink-0`
+              inside a `flex-wrap` row, so on a phone the pair drops below the
+              title and stays at full tap size rather than squeezing to two
+              narrow buttons.
             */
-            <Button asChild variant="outline" className="h-10">
-              <Link href={printHref} prefetch={false}>
-                <PrinterIcon className="size-4" aria-hidden />
-                Download PDF
-              </Link>
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button asChild variant="outline" className="h-10">
+                <Link href={printHref} prefetch={false}>
+                  <PrinterIcon className="size-4" aria-hidden />
+                  Download PDF
+                </Link>
+              </Button>
+              {/*
+                The visible words are the short ones and the accessible name is
+                the whole sentence, which WCAG 2.5.3 allows because the label is
+                contained in the name. "All sources (PDF)" has to read correctly
+                beside the button above it on a 390px phone; a screen reader and
+                a hover get the part that says what it actually ignores.
+              */}
+              <Button asChild variant="outline" className="h-10">
+                <Link
+                  href={allSourcesHref}
+                  prefetch={false}
+                  aria-label="Download all sources (PDF), ignoring the Source filter"
+                  title="Every source assigned to you, whatever the Source filter says. Your other filters still apply."
+                >
+                  <PrinterIcon className="size-4" aria-hidden />
+                  All sources (PDF)
+                </Link>
+              </Button>
+            </div>
           ) : undefined
         }
       />
@@ -313,12 +374,7 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
               description="No lead of yours matches those filters. Clear all above, or untick a value to widen the list."
             />
           ) : (
-            <LeadsTable
-              leads={page}
-              filters={filters}
-              sort={sort}
-              defaultHidden={defaultHidden}
-            />
+            <LeadsTable leads={page} filters={filters} sort={sort} />
           )}
 
           {uploadedAt && (

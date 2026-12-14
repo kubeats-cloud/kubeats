@@ -880,17 +880,37 @@ describe("the column picker", () => {
   });
 
   /*
-   * ⚠ THE BLANK-COLUMN DEFAULT COMES FROM THE PAGE, OVER THE FULL SET. Computed
-   * in the component it could only see the fifteen rows it was handed, so a
-   * column would appear and vanish as the reader paged — and one blank on page
-   * one is routinely full on page four.
+   * ⚠ EVERY COLUMN SHOWS UNTIL THE READER FOLDS ONE — THE SCREEN OPENS ON THE
+   * SAME SIXTEEN THE PDF PRINTS.
+   *
+   * This asserted the opposite until the client compared the two. The page
+   * computed `blankLeadColumns(leads)` and handed it over as `defaultHidden`,
+   * which folded away every column blank across the rep's whole snapshot; on
+   * live Meritto data that is the eight Format columns plus Program and
+   * Admission, so `/leads` opened on seven or eight columns while
+   * `/leads/print` rendered all sixteen unconditionally. The default was the
+   * entire gap, and nothing on screen said it was there.
+   *
+   * The prop is GONE rather than passed `[]`, which is what this checks: an
+   * always-empty argument is a default waiting to be filled in again, so the
+   * table omits `useTableView()`'s third parameter altogether. The picker is
+   * now the only thing that hides a lead column.
+   *
+   * ⚠ AND THESE LOOK FOR THE CALL, NOT THE WORD. Both files carry a comment
+   * explaining why the default is gone — naming `blankLeadColumns` and
+   * `defaultHidden` to say so — and a test that forbade the identifier anywhere
+   * in the source would forbid the explanation with it. So each assertion looks
+   * for the syntax of a USE: a call's open bracket, a JSX prop's `=`, a third
+   * argument before the closing bracket.
    */
-  it("takes its default from the page, computed over every lead", () => {
-    expect(page).toContain("blankLeadColumns(leads)");
-    expect(page).toContain("defaultHidden={defaultHidden}");
-    // Over `leads` (the whole set), not `filtered`, `ordered` or `page`.
-    expect(page).not.toContain("blankLeadColumns(filtered)");
-    expect(page).not.toContain("blankLeadColumns(ordered)");
-    expect(page).not.toContain("blankLeadColumns(page)");
+  it("opens on every column, with no blank-column default", () => {
+    // The page neither computes a default nor passes one.
+    expect(page).not.toContain("blankLeadColumns(");
+    expect(page).not.toContain("defaultHidden=");
+    expect(page).not.toMatch(/import\s*\{[^}]*\bblankLeadColumns\b/);
+    // Nor does the table take or forward one: two arguments, not three.
+    expect(table).toContain('useTableView("rep-leads", [...LEAD_COLUMN_KEYS])');
+    expect(table).not.toMatch(/LEAD_COLUMN_KEYS\]\s*,\s*defaultHidden/);
+    expect(table).not.toMatch(/^\s*defaultHidden[,:]/m);
   });
 });

@@ -82,20 +82,12 @@ export function LeadsTable({
   leads,
   filters,
   sort,
-  defaultHidden,
 }: {
   /** One page of rows, already filtered, sorted and sliced by the server. */
   leads: readonly LeadTableRow[];
   /** Carried so a sort link keeps the filters. */
   filters: LeadFilters;
   sort: LeadSort;
-  /**
-   * The columns that are blank for EVERY one of this rep's leads — computed by
-   * the page over the full set, not this page of fifteen. See
-   * `blankLeadColumns()` for why it is a default rather than a rule, and why
-   * the page is the one that has to compute it over everything.
-   */
-  defaultHidden: readonly LeadColumnKey[];
 }) {
   /*
    * ⚠ "rep-leads" NAMES THE TABLE, NOT THE SCREEN, which is `useTableView()`'s
@@ -105,8 +97,21 @@ export function LeadsTable({
    * `LEAD_COLUMN_KEYS` is all sixteen rather than the thirteen the picker
    * offers: the hook uses it only to COUNT what is hidden, and the three that
    * cannot be folded are never in the hidden set anyway.
+   *
+   * ⚠ NO `defaultHidden`, DELIBERATELY — ALL SIXTEEN COLUMNS SHOW UNTIL A
+   * READER FOLDS ONE. The page used to hand over the columns that were blank
+   * across every one of the rep's leads and those were folded away wholesale;
+   * on live data that is the eight Format columns plus Program and Admission,
+   * so the screen opened on half of what `/leads/print` prints. The screen and
+   * the PDF are read against each other, so they now start from the same
+   * sixteen.
+   *
+   * The storage key is UNCHANGED on purpose. A rep who explicitly folded a
+   * column keeps it folded — that record is theirs. What they lose is only the
+   * default, and `table-view.ts`'s `shown` records (which existed solely to
+   * un-fold a default-hidden column) become inert rather than wrong.
    */
-  const view = useTableView("rep-leads", [...LEAD_COLUMN_KEYS], defaultHidden);
+  const view = useTableView("rep-leads", [...LEAD_COLUMN_KEYS]);
 
   /** One header's sort target, or null for a column that does not sort. */
   const hrefFor = (key: string) => leadSortHref(key, filters, sort);

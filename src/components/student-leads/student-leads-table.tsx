@@ -75,12 +75,15 @@ export function StudentLeadsTable({
    * `useTableView()`'s own instruction. It is the storage key, so changing it
    * silently resets every rep's folded columns.
    *
-   * No `defaultHidden`: `/leads` computes a blank-column default over its
-   * whole snapshot, which this screen deliberately cannot do — it holds one
-   * page of fifteen, and "blank on this page" is not "blank for this rep".
-   * Every column starts visible and the reader folds what they do not want,
-   * which `table-view.ts` records as the hidden set precisely so a column
-   * added later is shown by default rather than invisible for ever.
+   * No `defaultHidden`, which is now what `/leads` does too. It used to hand
+   * its table a blank-column default computed over the rep's whole snapshot —
+   * something this screen could never do anyway, holding one page of fifteen
+   * where "blank on this page" is not "blank for this rep" — and that default
+   * has since been dropped there as well, because it opened the screen on
+   * fewer columns than the PDF printed. Every column starts visible on both
+   * and the reader folds what they do not want, which `table-view.ts` records
+   * as the hidden set precisely so a column added later is shown by default
+   * rather than invisible for ever.
    */
   const view = useTableView("student-leads", [...STUDENT_LEAD_COLUMN_KEYS]);
 
