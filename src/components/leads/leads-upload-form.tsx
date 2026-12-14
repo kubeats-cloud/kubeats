@@ -463,9 +463,21 @@ export function LeadsUploadForm({
                   disabled={saving}
                 />
               )}
+              {/*
+                ⚠ FIXED HEIGHT, SCROLLED INTERNALLY — roughly ten of the 44px
+                rows. Uncapped, a Meritto export's two dozen sources pushed the
+                irreversible "Replace all leads" button off the bottom of the
+                page, so the admin had to scroll past everything they were
+                deciding to reach the thing that acts on it. The cap is purely
+                visual: `masked` is keyed on the source NAME and `search.visible`
+                is computed from the parsed list, so nothing here measures the
+                DOM and a tick survives both scrolling and searching. The
+                `max-h-*` + `overflow-y-auto` pair is the rep picker's own idiom
+                (`rep-multi-select.tsx`).
+              */}
               <ul
                 id="leads-mask-list"
-                className="border-border divide-border divide-y rounded-md border"
+                className="border-border divide-border max-h-[28rem] divide-y overflow-y-auto rounded-md border"
               >
                 {search.visible.map((source) => (
                   <li key={source}>

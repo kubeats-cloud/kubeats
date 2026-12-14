@@ -352,3 +352,63 @@ describe("the upload form's mask list searches and selects in bulk", () => {
     expect(code(upload)).not.toContain("createClient");
   });
 });
+
+/* ------------------------------------------------------------------ */
+/* The source-mapping table's row filter                               */
+/* ------------------------------------------------------------------ */
+
+describe("the source-mapping table filters its rows by name", () => {
+  const panel = read("src/components/leads/source-mapping-panel.tsx");
+
+  /*
+   * ⚠ THE SAME HOOK, DELIBERATELY WITHOUT THE STRIP AROUND IT. The panel needs
+   * the query state and the one substring test — so the admin's two lead
+   * screens normalise a term identically — but Select all / Deselect all mean
+   * nothing over table rows, so `OptionSearchControls` itself is not used here.
+   * Both halves are asserted: a future tidy-up that "completed" the reuse would
+   * put two inert bulk buttons over a table.
+   */
+  it("borrows the hook and not the bulk-select strip", () => {
+    expect(panel).toContain('from "@/components/leads/option-search-controls"');
+    expect(panel).toContain("useOptionSearch(ordered, sourceName)");
+    expect(code(panel)).not.toContain("<OptionSearchControls");
+    expect(code(panel)).not.toMatch(/toLowerCase\(\)\.includes\(/);
+  });
+
+  /*
+   * ⚠ `toText` MUST BE MODULE-LEVEL. It is in the memo's dependency list, so an
+   * inline arrow is a fresh closure every render and the filter recomputes on
+   * each one — and `ordered` has to be memoised for the same reason, since a
+   * fresh array every render defeats the memo from the other side.
+   */
+  it("passes a stable selector over a memoised list", () => {
+    expect(panel).toContain("const sourceName = (source: LeadSourceRow) => source.name;");
+    expect(panel).toContain("const ordered = useMemo(");
+    expect(panel).toContain("[sources],");
+  });
+
+  /* The trap this pass could have shipped: a search field that types and does
+     nothing because the body still maps the full list. */
+  it("renders the sources the search left visible", () => {
+    expect(panel).toContain("sourceSearch.visible.map((source) => (");
+    expect(code(panel)).not.toContain("ordered.map((source) => (");
+    expect(panel).toContain("No source matches that.");
+  });
+
+  /*
+   * ⚠ THE "no rep mapped" BANNER IS COUNTED OFF THE FULL LIST. It warns about
+   * leads nobody can see; computed off the filtered rows it would fall to zero
+   * as the admin searched for something else, reading as the problem having
+   * been fixed.
+   */
+  it("counts the unmapped banner off every source, not the filtered ones", () => {
+    expect(panel).toContain("const unmapped = ordered.filter(");
+    expect(code(panel)).not.toContain("sourceSearch.visible.filter(");
+  });
+
+  /* Same reason as the other two lists: this field sits in a card full of Save
+     reps and Retire buttons. */
+  it("never lets Enter in the field submit the row actions around it", () => {
+    expect(panel).toContain('if (event.key === "Enter") event.preventDefault();');
+  });
+});

@@ -1,13 +1,20 @@
 "use client";
 
-import { useState, useTransition } from "react";
-import { RotateCcwIcon, SaveIcon, TriangleAlertIcon } from "lucide-react";
+import { useMemo, useState, useTransition } from "react";
+import {
+  RotateCcwIcon,
+  SaveIcon,
+  SearchIcon,
+  TriangleAlertIcon,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { TableFrame } from "@/components/ui/table-frame";
 import { EmptyState } from "@/components/states";
 import { FormNotice } from "@/components/form-notice";
+import { useOptionSearch } from "@/components/leads/option-search-controls";
 import { RepMultiSelect, type RepOption } from "@/components/leads/rep-multi-select";
 import { setSourceActive, setSourceReps } from "@/lib/lead-actions";
 import type { AdminState } from "@/lib/admin-form-state";
@@ -35,6 +42,17 @@ import type { LeadSourceRow } from "@/lib/leads";
  * imply the current rows could be re-masked, which would need an UPDATE path
  * on `leads` that the "no history, replace whole" rule does not want.
  */
+
+/**
+ * Which text a source row is searched by.
+ *
+ * ⚠ MODULE-LEVEL ON PURPOSE. `useOptionSearch` has `toText` in its memo's
+ * dependency list — it decides the result — so an inline arrow would be a fresh
+ * closure every render and the filter would recompute on each one. The shared
+ * hook's own header states the contract; both the other callers keep theirs
+ * beside their component too.
+ */
+const sourceName = (source: LeadSourceRow) => source.name;
 
 function SourceRepsEditor({
   source,
@@ -101,14 +119,35 @@ export function SourceMappingPanel({
 
   // Unmapped first, then retired last, then by name. Three keys rather than one
   // because the two exceptional states are the reasons to look at this table.
-  const ordered = [...sources].sort((a, b) => {
-    const aFlagged = a.isActive && a.repIds.length === 0;
-    const bFlagged = b.isActive && b.repIds.length === 0;
-    if (aFlagged !== bFlagged) return aFlagged ? -1 : 1;
-    if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
-    return a.name.localeCompare(b.name);
-  });
+  // Memoised because the search hook below filters off this array's IDENTITY:
+  // a fresh sort every render would re-filter twenty-three sources on every
+  // keystroke and on every row's save.
+  const ordered = useMemo(
+    () =>
+      [...sources].sort((a, b) => {
+        const aFlagged = a.isActive && a.repIds.length === 0;
+        const bFlagged = b.isActive && b.repIds.length === 0;
+        if (aFlagged !== bFlagged) return aFlagged ? -1 : 1;
+        if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      }),
+    [sources],
+  );
 
+  /*
+   * ⚠ THE SEARCH NARROWS THE ROWS AND NOTHING ELSE. It borrows the shared
+   * hook's query state and its one substring test — so the admin's two lead
+   * screens normalise a term the same way — but NOT `OptionSearchControls`,
+   * whose Select all / Deselect all pair means nothing over table rows.
+   */
+  const sourceSearch = useOptionSearch(ordered, sourceName);
+
+  /*
+   * ⚠ COUNTED OFF THE FULL LIST, NOT THE FILTERED ONE. This is a warning about
+   * leads nobody can see, so it must say the same number whatever is typed
+   * above it — a count that fell to zero as the admin searched for something
+   * else would read as the problem having been fixed.
+   */
   const unmapped = ordered.filter(
     (source) => source.isActive && source.repIds.length === 0,
   );
@@ -149,10 +188,35 @@ export function SourceMappingPanel({
         </p>
       )}
 
+      {/*
+        The shared strip's INPUT, hand-rolled rather than borrowed, for the
+        reason above: the two bulk buttons that come with it have no meaning
+        here. Enter is swallowed for the same reason it is there — this sits in
+        a card full of Save reps and Retire buttons.
+      */}
+      <div className="relative">
+        <SearchIcon
+          className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2"
+          aria-hidden
+        />
+        <Input
+          aria-controls="lead-source-table"
+          aria-label="Search sources"
+          className="h-11 pl-8"
+          placeholder="Search…"
+          type="search"
+          value={sourceSearch.query}
+          onChange={(event) => sourceSearch.setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") event.preventDefault();
+          }}
+        />
+      </div>
+
       <Card>
         <CardContent className="p-0">
           <TableFrame tone="secondary" framed={false}>
-            <table className="w-full text-sm">
+            <table id="lead-source-table" className="w-full text-sm">
               <thead className="text-muted-foreground">
                 <tr>
                   <th scope="col" className="px-4 py-2.5 text-left font-medium">
@@ -173,7 +237,7 @@ export function SourceMappingPanel({
                 </tr>
               </thead>
               <tbody>
-                {ordered.map((source) => (
+                {sourceSearch.visible.map((source) => (
                   <tr key={source.name} className="border-border border-t align-top">
                     <td className="px-4 py-3">
                       <p className="font-medium">{source.name}</p>
@@ -251,6 +315,16 @@ export function SourceMappingPanel({
                     </td>
                   </tr>
                 ))}
+                {sourceSearch.visible.length === 0 && (
+                  <tr className="border-border border-t">
+                    <td
+                      colSpan={5}
+                      className="text-muted-foreground px-4 py-6 text-center"
+                    >
+                      No source matches that.
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </TableFrame>
