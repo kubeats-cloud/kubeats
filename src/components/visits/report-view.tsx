@@ -9,7 +9,7 @@ import {
 import { describeAccuracy } from "@/lib/validation/location";
 import { formatDate } from "@/lib/dates";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { InstituteStatusHistory } from "@/components/institutes/institute-status-history";
+import { VisitHistory } from "@/components/institutes/visit-history";
 import { VisitPhotoThumb } from "@/components/visits/visit-photo";
 import { activityLabelFor } from "@/lib/validation/visit";
 import { TYPE_LABELS, type InstituteType } from "@/lib/validation/institute";
@@ -458,26 +458,46 @@ export function ReportView({ report }: { report: VisitReport }) {
       </Card>
 
       {/*
-        THE SCHOOL'S JOURNEY, not this visit's.
+        EVERY VISIT AT THIS SCHOOL, not just this one.
+
+        ⚠ IT IS THE LIST BEHIND THE "Total visits" ROW ABOVE, one entry per
+        counted arrival, and the two are read under the same RLS so they cannot
+        disagree — see `visit-history.ts`.
+
+        ⚠ IT REPLACED THE STATUS JOURNEY. That section answered a question
+        nobody on this screen had asked ("when did the school go cold?") and
+        could not answer the one they had ("what happened on the other four
+        visits?"): a visit that set the same status twice left no line at all,
+        so the journey was always shorter than the count printed above it. It
+        also read `institute_status_history`, whose select policy is
+        owner-scoped through `institutes.registered_by` (0042) — so a team lead
+        reading a supervised rep's visit to a school somebody else registered
+        got an EMPTY journey beside a non-zero count.
 
         ⚠ LAST, AND FOLDED. It is context for the report above rather than part
-        of it — "they have been Awaiting approval since March" explains a visit,
-        it is not something the visit recorded — so it neither interrupts the
-        report nor loads with it. The component fetches on first expand; see its
-        header.
+        of it, so it neither interrupts the report nor loads with it. The
+        component fetches on first expand; see its header.
 
-        Guarded on the institute, which is null only when the row was deleted or
-        RLS hides it. A disclosure that cannot answer is worse than an absent one.
+        ⚠ GUARDED ON `instituteId`, NOT ON `institute?.id`. The registry read is
+        campus-scoped (0065) and comes back null for a reader outside the
+        institute's campus; `instituteId` is the report row's own NOT NULL
+        column, so the section still answers for exactly the readers the count
+        above it answers for. Keying it on the embed would have hidden the list
+        from the one reader whose count was still printed.
       */}
-      {report.institute?.id && (
+      {report.instituteId && (
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">Status history</CardTitle>
+            <CardTitle className="text-base">Visit history</CardTitle>
           </CardHeader>
           <CardContent>
-            <InstituteStatusHistory
-              instituteId={report.institute.id}
-              label="Status history"
+            <VisitHistory
+              instituteId={report.instituteId}
+              label="Visit history"
+              /* Back from another visit's report returns HERE, to the report
+                 the reader was actually on. Only the staff branch takes it —
+                 `/pending/[id]` has no such link. */
+              returnTo={`/review/${report.id}`}
             />
           </CardContent>
         </Card>

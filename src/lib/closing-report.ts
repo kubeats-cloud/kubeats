@@ -125,6 +125,24 @@ export interface VisitReport {
    */
   instituteVisitCount: number | null;
 
+  /**
+   * THE INSTITUTE THIS VISIT WAS AT, as an id and nothing else.
+   *
+   * ⚠ NOT `institute.id`, AND THE DIFFERENCE IS THE ONLY REASON IT EXISTS.
+   * `institute` below is a READ of the registry row, which `institutes_select`
+   * campus-scopes (0065) — so it comes back null for a reader outside the
+   * institute's campus, and keying anything on `institute?.id` silently drops
+   * that reader. This comes off `visits.institute_id`, which is NOT NULL
+   * (0001) and is on the report row itself.
+   *
+   * It is what the Visit History section keys on, so that section and
+   * `instituteVisitCount` above it are asking about the same institute by the
+   * same id — the one-to-one those two have to keep. The same choice migration
+   * 0094 makes for the drill-down, in the same words: "dp.institute_id, not
+   * i.id … the row that most needs an id the client can still ask about".
+   */
+  instituteId: string;
+
   institute: {
     id: string;
     name: string;
@@ -373,6 +391,9 @@ export async function getVisitReport(visitId: string): Promise<VisitReport | nul
     checkout_accuracy: plan?.checkout_accuracy ?? null,
     checkout_area: areaAt(plan?.checkout_lat ?? null, plan?.checkout_lng ?? null),
     instituteVisitCount,
+    // The report row's own column, so it survives a campus-scoped miss on the
+    // registry read beside it — see the interface.
+    instituteId: row.institute_id as string,
     institute: instituteResult.data ?? null,
     people: peopleResult.data ?? [],
     activities_conducted: value("activities_conducted"),

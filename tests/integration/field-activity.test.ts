@@ -2,6 +2,7 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { buildFieldActivityModel } from "@/lib/field-activity-report";
+import { readVisitHistoryRows, shapeVisitHistory } from "@/lib/visit-history";
 
 /**
  * Migrations 0080 and 0093 — their behavioural half.
@@ -1922,6 +1923,220 @@ suite("0080/0093 field_activity_report and field_activity_detail", () => {
         const { data } = await detail(admin, { p_rep: repId });
         expect((data ?? []).length, `detail rows for ${repId}`).toBe(counted);
       }
+    });
+  });
+
+  /**
+   * The Visit History list — THE ONE-TO-ONE WITH "Total visits".
+   *
+   * ⚠ THIS IS THE ASSERTION THE WHOLE SECTION RESTS ON, and it cannot be a
+   * unit test: "the list has exactly as many rows as the count beside it" is a
+   * statement about RLS, and the only way to prove it is three authenticated
+   * sessions in three roles asking the same question of the same institute and
+   * each getting a list that matches their own number.
+   *
+   * ⚠ IT CALLS THE APP'S OWN FUNCTION, not a re-typed copy of its query.
+   * `readVisitHistoryRows()` is what `fetchInstituteVisitHistory()` runs; the
+   * action adds a session gate and the status catalogues and nothing else that
+   * could change a row count. A test that restated the filters here would pass
+   * while the app drifted.
+   *
+   * ⚠ AND IT TAKES THE CALLER'S OWN CLIENT, which is the point. Hand it a
+   * service-role client and every number below collapses to the admin's — the
+   * failure nothing on screen or in the logs would report.
+   *
+   * ⚠ TWO COUNTS, NOT ONE, because the app prints two. The drill-down's is
+   * `institute_visit_count` from `field_activity_detail()` (0094), which only a
+   * supervisor may call; the Complete Visit Report's is `getVisitReport()`'s
+   * own `head: true` count on `daily_plans`, which is what a REP sees on
+   * `/pending/[id]`. The list has to match both, so both are asked here.
+   */
+  describe("the Visit History list matches Total visits", () => {
+    const detailFor = (
+      client: SupabaseClient,
+      args: Partial<{ p_rep: string | null; p_from: string; p_to: string }> = {},
+    ) =>
+      client.rpc("field_activity_detail", {
+        p_rep: repA,
+        p_from: D1,
+        p_to: D3,
+        ...args,
+      });
+
+    /** `institute_visit_count` as a supervisor sees it, off a row they can read. */
+    const panelCount = async (
+      client: SupabaseClient,
+      repId: string,
+      instituteId: string,
+      range: { p_from?: string; p_to?: string } = {},
+    ) => {
+      const { data, error } = await detailFor(client, { p_rep: repId, ...range });
+      expect(error).toBeNull();
+      const rows = ((data ?? []) as DetailRow[]).filter(
+        (r) => r.institute_id === instituteId,
+      );
+      expect(rows.length).toBeGreaterThan(0);
+      return rows[0].institute_visit_count;
+    };
+
+    /**
+     * `getVisitReport()`'s count, which is the ONE query this block restates —
+     * a `head: true` count sends no rows, so there is no function to call for
+     * it. Both halves of the counting rule, no date bound, caller's own RLS.
+     */
+    const reportCount = async (client: SupabaseClient, instituteId: string) => {
+      const { count, error } = await client
+        .from("daily_plans")
+        .select("id", { count: "exact", head: true })
+        .eq("institute_id", instituteId)
+        .is("cancelled_at", null)
+        .not("checkout_at", "is", null);
+      expect(error).toBeNull();
+      return count;
+    };
+
+    const listAt = async (client: SupabaseClient, instituteId: string) => {
+      const result = await readVisitHistoryRows(client, instituteId);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error("unreachable");
+      return result.rows;
+    };
+
+    /**
+     * ⚠ THE SHARED SCHOOL IS THE WHOLE TEST. `SHARED` changed hands: rep X
+     * completed an arrival there before the handover, rep B one after it.
+     * `lead` supervises rep B and not rep X, so `daily_plans_select` hides rep
+     * X's row from the lead's COUNT — and must hide the same row from the
+     * lead's LIST, or the two disagree on the one institute where they could.
+     */
+    it("agrees with the panel count for an admin and a team lead, on a shared institute", async () => {
+      const range = { p_from: D0, p_to: D0 };
+      const adminCount = await panelCount(admin, repB, inst["SHARED"], range);
+      const leadCount = await panelCount(lead, repB, inst["SHARED"], range);
+      expect(adminCount).toBe(2);
+      expect(leadCount).toBe(1);
+
+      const adminList = await listAt(admin, inst["SHARED"]);
+      const leadList = await listAt(lead, inst["SHARED"]);
+      expect(adminList).toHaveLength(adminCount!);
+      expect(leadList).toHaveLength(leadCount!);
+      // The same two numbers the Complete Visit Report prints for them.
+      expect(await reportCount(admin, inst["SHARED"])).toBe(adminList.length);
+      expect(await reportCount(lead, inst["SHARED"])).toBe(leadList.length);
+
+      // And the narrowing is the same narrowing: the lead's row is rep B's.
+      expect(leadList.map((r) => r.repName)).toEqual([`${tag} rep B`]);
+      expect(adminList.map((r) => r.repName).toSorted()).toEqual(
+        [`${tag} rep B`, `${tag} rep X other team`].toSorted(),
+      );
+    });
+
+    /**
+     * ⚠ A REP'S OWN COUNT, AND A REP'S OWN LIST. `/pending/[id]` is a rep
+     * screen, which is why `fetchInstituteVisitHistory()` gates on "signed in"
+     * rather than on staff — so a rep's list has to match a rep's number too.
+     * `field_activity_detail()` refuses a rep outright, so the number compared
+     * here is the report's count and not the panel's.
+     *
+     * `A:1` also carries the TWO-VISIT ARRIVAL, which makes this the row-count
+     * assertion as well: three plan rows there (D1 completed, D2 completed with
+     * two reports filed against it, D3 still open), so the answer is 2 — and 3
+     * would mean the newest-per-plan pick had been lost and the list had
+     * re-inflated past the count, the exact bug it replaced.
+     */
+    it("agrees with the report count for the rep reading their own institute", async () => {
+      const count = await reportCount(repAClient, inst["A:1"]);
+      expect(count).toBe(2);
+
+      const rows = await listAt(repAClient, inst["A:1"]);
+      expect(rows).toHaveLength(count!);
+      // One row per ARRIVAL, however many reports were filed against it.
+      expect(new Set(rows.map((r) => r.planId)).size).toBe(rows.length);
+      // The newest of the two reports on the D2 arrival, not the first.
+      const d2 = rows.find((r) => r.date === D2)!;
+      expect(d2.remarks).toBe(`${tag} corrected report`);
+      // And the supervisor above them sees the same institute the same way.
+      expect(await panelCount(admin, repA, inst["A:1"])).toBe(rows.length);
+      expect(await listAt(admin, inst["A:1"])).toHaveLength(rows.length);
+    });
+
+    /**
+     * The open D3 arrival and the cancelled one are the two halves of the
+     * counting rule, and the list has to drop both — otherwise it is a list of
+     * visits that includes one nobody has finished.
+     */
+    it("leaves out the open and the cancelled arrivals, exactly as the count does", async () => {
+      const rows = await listAt(admin, inst["A:1"]);
+      expect(rows.map((r) => r.date).toSorted()).toEqual([D1, D2]);
+      for (const row of rows) expect(row.checkoutAt).not.toBeNull();
+
+      /*
+       * `A:2` is the sharper half: its D2 arrival was SWEPT
+       * (`checkout_missing`), which `plan_visit_status()` calls "Completed" and
+       * the counting rule does not. One row there, not two.
+       */
+      const atA2 = await listAt(admin, inst["A:2"]);
+      expect(atA2.map((r) => r.date)).toEqual([D1]);
+      expect(await reportCount(admin, inst["A:2"])).toBe(1);
+    });
+
+    /**
+     * ⚠ LIFETIME, NOT THE REPORT'S RANGE. `B:2` has one completed arrival
+     * inside D1..D3 and one outside it, so the panel shows one row and the
+     * count — and therefore the list — says two. A date bound creeping into the
+     * read is the easiest way to break this, and it would break it silently.
+     */
+    it("has no date bound, so it reaches arrivals the panel never showed", async () => {
+      expect(await panelCount(admin, repB, inst["B:2"])).toBe(2);
+      const rows = await listAt(admin, inst["B:2"]);
+      expect(rows).toHaveLength(2);
+      expect(rows.map((r) => r.date).toSorted()).toEqual([D0, D3]);
+    });
+
+    /**
+     * Numbering is over the reader's own visible set, ascending, and the
+     * shaping renders it newest-first. On the shared school the lead sees one
+     * visit and it is "Visit 1" — not "Visit 2", which would be numbering
+     * against a row they cannot see and a number they cannot reconcile with the
+     * count beside it.
+     */
+    it("numbers over the rows the reader can see, newest first", async () => {
+      const adminShaped = shapeVisitHistory(await listAt(admin, inst["SHARED"]));
+      expect(adminShaped.map((r) => r.number)).toEqual([2, 1]);
+      // Newest at the top: rep B arrived at 10:00, rep X at 08:00.
+      expect(adminShaped[0].repName).toBe(`${tag} rep B`);
+
+      const leadShaped = shapeVisitHistory(await listAt(lead, inst["SHARED"]));
+      expect(leadShaped.map((r) => r.number)).toEqual([1]);
+    });
+
+    /**
+     * ⚠ AN UNREADABLE INSTITUTE IS NOT AN UNREADABLE LIST, and that is why the
+     * read is keyed on `daily_plans.institute_id` rather than on a join to
+     * `institutes`. An `institutes!inner` embed would return nothing for a
+     * caller the registry row is hidden from and leave a non-zero count with an
+     * empty list under it — the one failure this section exists to prevent.
+     *
+     * Asserted against the two counts rather than against an assumed null on
+     * the registry read: the point is that the LIST does not depend on it.
+     */
+    it("lists the arrivals from daily_plans alone, never through institutes", async () => {
+      const rows = await listAt(lead, inst["B:1"]);
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows).toHaveLength((await reportCount(lead, inst["B:1"]))!);
+      expect(rows).toHaveLength((await panelCount(lead, repB, inst["B:1"]))!);
+    });
+
+    /**
+     * A stranger gets an empty list and no error — RLS answering, not the app
+     * refusing. Asserted because "empty" must come from the policy rather than
+     * from a thrown query the action would have turned into a sentence, and
+     * because it is the same zero their count would show.
+     */
+    it("is empty for a signed-out caller", async () => {
+      const stranger = createClient(url!, anon!, { auth: { persistSession: false } });
+      expect(await listAt(stranger, inst["A:1"])).toEqual([]);
+      expect(await reportCount(stranger, inst["A:1"])).toBe(0);
     });
   });
 });

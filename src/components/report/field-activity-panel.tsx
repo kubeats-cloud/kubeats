@@ -19,7 +19,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
-import { InstituteStatusHistory } from "@/components/institutes/institute-status-history";
+import { VisitHistory } from "@/components/institutes/visit-history";
 import { auditWindow } from "@/lib/audit-pagination";
 import { createClient } from "@/lib/supabase/client";
 import {
@@ -409,19 +409,37 @@ export function FieldActivityPanel({
                   )}
 
                   {/*
+                    EVERY VISIT AT THIS SCHOOL — the list behind the "Total
+                    visits" figure printed above, one row per counted arrival.
+
+                    ⚠ IT REPLACED THE STATUS JOURNEY, which could not keep that
+                    promise: a visit that set the same status twice left no
+                    line, so the journey was always shorter than the count and
+                    nothing on screen explained the gap — and the history
+                    table's select policy is owner-scoped (0042), so a team lead
+                    could be shown an EMPTY journey beside a non-zero count.
+                    The new list runs the count's own query; see
+                    `visit-history.ts`.
+
                     ⚠ FOLDED, AND IT FETCHES ONLY WHEN OPENED. 25 records are on
-                    screen; a history mounted in each of them would be 25 server
+                    screen; a list mounted in each of them would be 25 server
                     round trips to fill sections nobody asked for. The component
                     owns that — see its header for why it is not
                     `CollapsibleSection`.
+
+                    ⚠ AND IT IS HANDED `onViewReport`, NOT LEFT TO LINK. A row's
+                    way into the full report must raise the visit id exactly as
+                    the button above it does; an anchor would navigate and take
+                    this whole drill-down with it.
 
                     Guarded on the id, which is null only on a database still
                     at 0093: a disclosure that cannot answer is worse than an
                     absent one.
                   */}
                   {row.instituteId !== null && (
-                    <InstituteStatusHistory
+                    <VisitHistory
                       instituteId={row.instituteId}
+                      onViewReport={onViewReport}
                       className="mt-3"
                     />
                   )}
