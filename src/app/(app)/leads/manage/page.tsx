@@ -57,9 +57,6 @@ export default async function ManageLeadsPage() {
   }
 
   const { snapshot, sources, reps } = result.model;
-  const masked = sources
-    .filter((source) => source.masked)
-    .map((source) => source.name);
 
   return (
     <>
@@ -164,10 +161,19 @@ export default async function ManageLeadsPage() {
 
         <TabsContent value="upload" className="mt-4">
           <SectionTitle>Upload a Meritto export</SectionTitle>
-          <LeadsUploadForm
-            knownSources={sources.map((source) => source.name)}
-            maskedSources={masked}
-          />
+          {/*
+            ⚠ NO MASK LIST IS HANDED DOWN, AND THAT IS THE RULE RATHER THAN A
+            TIDY-UP. The form used to be told which sources the LIVE snapshot
+            had masked and mounted those ticks, so masking survived from one
+            upload to the next and an admin who ticked nothing still hid
+            contact detail. Masking is per upload: the form starts with nothing
+            ticked and sends only what is ticked on this screen, this time.
+
+            `source.masked` is still read below — the Sources tab's badge says
+            what the CURRENT snapshot ended up with, which is a reading of the
+            live data and not an input to the next write.
+          */}
+          <LeadsUploadForm knownSources={sources.map((source) => source.name)} />
         </TabsContent>
 
         <TabsContent value="sources" className="mt-4">

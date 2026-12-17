@@ -117,14 +117,24 @@ type Progressing = { sent: number; total: number };
 export function LeadsUploadForm({
   /** Sources already in the catalogue, so "new" can be shown before the write. */
   knownSources,
-  /** Which sources are masked in the CURRENT snapshot — the ticks mount from it. */
-  maskedSources,
 }: {
   knownSources: string[];
-  maskedSources: string[];
 }) {
   const [stage, setStage] = useState<Stage>({ status: "idle" });
-  const [masked, setMasked] = useState<Set<string>>(new Set(maskedSources));
+  /*
+   * ⚠ ALWAYS EMPTY, AND NEVER SEEDED FROM THE CURRENT SNAPSHOT. Masking is a
+   * decision about THIS upload, not a setting that persists, so every upload
+   * starts from nothing masked and the only way a row comes back hidden is a
+   * tick the admin put there on this screen, this time.
+   *
+   * It used to mount from a `maskedSources` prop — the sources the LIVE
+   * snapshot had masked — and `handleFile()` pruned rather than cleared, so a
+   * source present in both files kept its tick. That made masking sticky: once
+   * masked, every later upload silently re-masked it, and an admin who ticked
+   * nothing still hid four hundred phone numbers. The list is scrolled and
+   * capped, so the carried ticks were not necessarily even on screen.
+   */
+  const [masked, setMasked] = useState<Set<string>>(new Set());
   const [result, setResult] = useState<AdminState | null>(null);
   /*
    * ⚠ A PLAIN BOOLEAN RATHER THAN `useTransition`, AND THAT IS FOR THE BAR.
@@ -205,21 +215,14 @@ export function LeadsUploadForm({
       }
 
       /*
-       * The ticks are carried over from the current snapshot for the sources
-       * that are still present, and a NEW source starts UNMASKED.
-       *
-       * Deliberately that way round rather than defaulting new sources to
-       * masked: masking is the admin's explicit decision about one source, and a
-       * tick nobody set would hide contact detail from the rep who needs it
-       * while looking, on screen, exactly like a decision somebody made.
+       * ⚠ EVERY SOURCE STARTS UNMASKED, ON EVERY FILE. A new file is a new
+       * decision, so this CLEARS rather than carries anything forward — the
+       * previous file's ticks, and the live snapshot's, are both irrelevant to
+       * what this upload should hide. A tick nobody set on this screen would
+       * hide contact detail from the rep who needs it while looking, on screen,
+       * exactly like a decision somebody made.
        */
-      setMasked((current) => {
-        const next = new Set<string>();
-        for (const source of parsed.sources) {
-          if (current.has(source)) next.add(source);
-        }
-        return next;
-      });
+      setMasked(new Set());
 
       setStage({
         status: "ready",
@@ -364,7 +367,7 @@ export function LeadsUploadForm({
    *
    * Read off `masked` rather than off `sources`, so it is the number of TICKS
    * the reader cannot see. `masked` only ever holds sources from the current
-   * file — `handleFile()` prunes it to the parsed list — so there is no stale
+   * file — `handleFile()` empties it before each one — so there is no stale
    * tick from a previous upload to inflate it.
    */
   const visibleSources = new Set(search.visible);
@@ -529,6 +532,20 @@ export function LeadsUploadForm({
                   hidden by the search and will still be masked.
                 </p>
               )}
+              {/*
+                ⚠ THE TOTAL, ALWAYS ON SCREEN — the one thing the list itself
+                cannot say. It is capped and scrolled, so a tick ten rows down
+                is a fact the admin cannot see; the warning above only fires
+                while a SEARCH is hiding one. This states the whole decision in
+                a sentence, including the common case of none, so "I ticked
+                nothing" and "nothing is ticked" can be told apart before the
+                irreversible button underneath.
+              */}
+              <p role="status" className="text-sm font-medium">
+                {masked.size === 0
+                  ? "No sources will be masked."
+                  : `${masked.size} ${masked.size === 1 ? "source" : "sources"} will be masked.`}
+              </p>
             </div>
 
             {/*
