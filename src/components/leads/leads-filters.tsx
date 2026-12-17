@@ -95,11 +95,26 @@ export function LeadsFilters({
   options,
   filters,
   sort,
+  unreadableDates = 0,
 }: {
   /** Each field's values, from this rep's own rows. Empty = no control. */
   options: LeadFilterOptions;
   /** What the URL currently says. The only source of what is ticked. */
   filters: LeadFilters;
+  /**
+   * How many rows the active range is dropping for an unreadable date.
+   *
+   * ⚠ COUNTED ON THE SERVER AND PASSED IN, NOT COMPUTED HERE, because this
+   * panel never receives a lead. It is handed the filters, the sort and the
+   * OPTION LISTS — never the rows — which is what keeps a masked mobile out of
+   * a client bundle as well as out of a picker. Recomputing the count here
+   * would mean sending the rows to do it.
+   *
+   * Defaulted to 0 so the control renders unchanged wherever a caller has
+   * nothing to say about it, and so the notice is absent rather than "0 leads"
+   * in the ordinary case.
+   */
+  unreadableDates?: number;
   /**
    * The table's current order.
    *
@@ -352,6 +367,35 @@ export function LeadsFilters({
             />
           </div>
         </div>
+
+        {/*
+          ⚠ WHY A ROW WAS DROPPED, WHEN THE REASON IS NOT THE RANGE. While a
+          range is active, `filterLeads()` excludes any row whose registration
+          date it cannot read — blank, or not day-first — and that is correct:
+          such a row cannot be shown to be inside "1–30 November". What it is
+          not is SELF-EXPLANATORY. The rep sees the same "Nothing matches"
+          whether no lead was registered that week or whether none of their
+          leads has a date this parser will read, and the second is a fact about
+          the export rather than about the week. `registration_date` is free
+          text out of Meritto (0081), so one report author's locale can make
+          every row in the file unreadable and the screen simply goes blank.
+
+          Counted by the shared pure helper over the rows the OTHER filters
+          keep, so the figure corresponds to the list it sits above; zero when
+          no range is set, so this renders nothing in the ordinary case.
+        */}
+        {unreadableDates > 0 && (
+          <p
+            role="status"
+            className="text-muted-foreground mt-2 text-xs"
+          >
+            {unreadableDates.toLocaleString("en-IN")}{" "}
+            {unreadableDates === 1 ? "lead has" : "leads have"} a registration
+            date we couldn&rsquo;t read, so {unreadableDates === 1 ? "it is" : "they are"}{" "}
+            not shown while a date range is set. Clear the dates to see{" "}
+            {unreadableDates === 1 ? "it" : "them"} again.
+          </p>
+        )}
 
         {live.length > 0 && (
           /*

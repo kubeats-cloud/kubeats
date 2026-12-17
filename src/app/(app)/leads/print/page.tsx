@@ -84,9 +84,19 @@ const WIDE = "md:relative md:left-1/2 md:w-[72rem] md:max-w-[calc(100vw_-_4rem)]
  *
  * ⚠ UNPAGINATED, UNLIKE THE LIST. Fifteen a page is right for a thumb and
  * wrong for paper: a rep printing their leads wants all of them, and a
- * paginated printout would silently stop at row fifteen. `myLeads()` already
- * returns the rep's whole set — `src/lib/leads.ts` bounds that deliberately —
- * so this renders every row and lets the printer break the pages.
+ * paginated printout would silently stop at row fifteen. `myLeads()` returns
+ * the rep's whole set, so this renders every row and lets the printer break the
+ * pages.
+ *
+ * ⚠ AND "THE WHOLE SET" IS NOW TRUE, WHICH IT WAS NOT. This used to add that
+ * `src/lib/leads.ts` "bounds that deliberately" — it did, on the premise that
+ * the snapshot is one ~480-row spreadsheet, which migration 0092's chunked
+ * upload retired. PostgREST silently caps a set-returning RPC at 1,000 rows, so
+ * a rep with more than that got a PDF of exactly 1,000 leads with the count
+ * printed at the top as though it were the total: a truncated document that
+ * leaves the building and says nothing about being truncated. `myLeads()` pages
+ * the RPC now and assembles the full set; see its note for why the paging lives
+ * there rather than as a parameter on the function.
  *
  * THE FILTERS ARE HONOURED, which is what makes "filter, then download" work.
  * `filterLeads()` is the SAME function the list screen uses, so the file a rep

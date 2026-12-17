@@ -3896,3 +3896,697 @@ suite("0084 lead programme targets, the save and the achievement report", () => 
     }
   });
 });
+
+
+
+/**
+ * Migration 0095's behavioural half — the Leads module's A1 fixes.
+ *
+ * ⚠ WHY THIS IS A SUITE AND NOT MORE DO-BLOCK ASSERTS. 0095 §7 proves the
+ * SHAPE: that `my_leads()` still returns twenty columns and masks two, that
+ * `set_source_reps` is INVOKER and its delete is qualified, that the unique
+ * index is unique over the right expression. None of that proves the
+ * BEHAVIOUR, and three of the six changes are behaviour you cannot see from a
+ * signature:
+ *
+ *   §A  a retired source's leads must stop reaching a rep, and a non-rep
+ *       mapped in by hand must receive nothing. Needs two authenticated
+ *       sessions in two roles asking the same question.
+ *   §B  a save must be all-or-nothing and must silently skip a non-rep. Needs
+ *       a real admin session, because the RPC's first statement refuses
+ *       anybody else.
+ *   §D  a casing variant must resolve to the EXISTING source, leaving the
+ *       mapping and both foreign keys intact — and the mask tick, which the
+ *       admin gives in the SPREADSHEET's spelling, must still bite. 0095's own
+ *       header records why this one cannot be proved inside the migration:
+ *       `replace_leads()` deletes every lead, and it refuses a caller whose
+ *       `auth.uid()` is null, which is every caller during a migration.
+ *
+ * Same contract as `leads.test.ts`: real sessions, a `test:` prefix on every
+ * name, cleaned up afterwards including on failure, and the whole suite skips
+ * itself without `SUPABASE_SERVICE_ROLE_KEY` so CI stays green with no secrets.
+ */
+
+/*
+ * ⚠ IN THIS FILE RATHER THAN ITS OWN, AND THAT IS NOT TIDINESS. It was a
+ * separate `leads-a1.test.ts` for about ten minutes, and the two files raced:
+ * vitest runs FILES in parallel, `public.leads` is a single global snapshot,
+ * and `replace_leads()` DELETES EVERY LEAD — so each suite's `beforeAll` wiped
+ * the other's fixture and eight assertions failed with numbers that made no
+ * sense. Each file passed perfectly on its own, which is the nastiest shape
+ * that failure can have.
+ *
+ * Tests within ONE file are sequential, so every suite that replaces the
+ * snapshot has to live in one file. That is why the 0078, 0081 and 0092 blocks
+ * above already share this one, and the rule for the next person is simple: if
+ * it calls `replace_leads()` or `lead_upload_commit()`, it belongs here.
+ *
+ * The source names are distinct from the blocks above anyway, but that is not
+ * what saves it — the DELETE is unqualified by source, so distinct names buy
+ * nothing across files.
+ */
+/**
+ * ⚠ MIXED CASE IN THE STORED NAME, DELIBERATELY. §D folds on
+ * `lower(btrim(name))`, so a source whose canonical spelling is already all
+ * lower case would make "resolved to the existing row" indistinguishable from
+ * "stored what the sheet said". These have capitals to lose.
+ */
+const A1_SOURCE_A = `${tag} Source Alpha`;
+const A1_SOURCE_B = `${tag} Source Beta`;
+const A1_RETIRED = `${tag} Source Retired`;
+
+suite("0095 leads A1 fixes", () => {
+  const users: string[] = [];
+  let admin: SupabaseClient;
+  let lead: SupabaseClient;
+  let repA: SupabaseClient;
+  let repAId = "";
+  let repBId = "";
+  let leadId = "";
+  let campus = "";
+
+  const makeUser = async (
+    role: "admin" | "team_lead" | "rep",
+    campusId: string | null,
+  ) => {
+    const email = `${crypto.randomUUID()}@example.test`;
+    const password = `Test-${crypto.randomUUID()}-aA1!`;
+    const created = await service.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+    });
+    if (created.error || !created.data.user) throw created.error;
+    const id = created.data.user.id;
+    users.push(id);
+    const profile = await service.from("profiles").upsert({
+      id,
+      name: `${tag} ${role}`,
+      role,
+      campus_id: campusId,
+    });
+    if (profile.error) throw profile.error;
+    const client = createClient(url!, anon!, {
+      auth: { persistSession: false },
+    });
+    const signedIn = await client.auth.signInWithPassword({ email, password });
+    if (signedIn.error) throw signedIn.error;
+    return { client, id };
+  };
+
+  /** Replace the snapshot as the admin, and return the receipt. */
+  const replace = async (
+    rows: Record<string, unknown>[],
+    maskedSources: string[] = [],
+  ): Promise<LeadReceipt> => {
+    const replaced = await admin.rpc("replace_leads", {
+      p_rows: rows,
+      p_masked_sources: maskedSources,
+    });
+    if (replaced.error) throw replaced.error;
+    return replaced.data as LeadReceipt;
+  };
+
+  /** Map exactly these reps to a source, through the new RPC. */
+  const mapReps = async (source: string, repIds: string[]) => {
+    const mapped = await admin.rpc("set_source_reps", {
+      p_source: source,
+      p_rep_ids: repIds,
+    });
+    if (mapped.error) throw mapped.error;
+    return mapped.data as number;
+  };
+
+  const repsOf = async (source: string) => {
+    const { data, error } = await service
+      .from("lead_source_reps")
+      .select("rep_id")
+      .eq("source_name", source);
+    if (error) throw error;
+    return (data ?? []).map((row) => row.rep_id as string).sort();
+  };
+
+  beforeAll(async () => {
+    const campuses = await service.from("campuses").select("id").limit(1);
+    if (campuses.error) throw campuses.error;
+    campus = campuses.data?.[0]?.id ?? "";
+    if (!campus) throw new Error("No campus to put the test members on.");
+
+    // An admin has no campus (FO021); a rep and a team lead each have one.
+    const adminUser = await makeUser("admin", null);
+    const leadUser = await makeUser("team_lead", campus);
+    const aUser = await makeUser("rep", campus);
+    const bUser = await makeUser("rep", campus);
+    admin = adminUser.client;
+    lead = leadUser.client;
+    leadId = leadUser.id;
+    repA = aUser.client;
+    repAId = aUser.id;
+    repBId = bUser.id;
+  });
+
+  afterAll(async () => {
+    if (!configured) return;
+    const sources = [A1_SOURCE_A, A1_SOURCE_B, A1_RETIRED];
+    /*
+     * Snapshot first: `leads_source_fk` is ON DELETE RESTRICT, so the catalogue
+     * cannot go while a lead still points at it. `.in()` and `.is()` are both
+     * qualified, which is the same rule the migrations follow.
+     */
+    await service.from("leads").delete().in("source_name", sources);
+    await service.from("leads").delete().is("source_name", null);
+    await service.from("lead_source_reps").delete().in("source_name", sources);
+    await service.from("lead_sources").delete().in("name", sources);
+
+    for (const id of users) {
+      await service.from("profiles").delete().eq("id", id);
+      await service.auth.admin.deleteUser(id);
+    }
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* §A — Retire hides, and the mapping must point at a rep             */
+  /* ---------------------------------------------------------------- */
+
+  describe("§A my_leads: an active source, mapped to a rep", () => {
+    beforeAll(async () => {
+      await replace([
+        { source_name: A1_SOURCE_A, name: "A one", mobile: "9000000001" },
+        { source_name: A1_SOURCE_A, name: "A two", mobile: "9000000002" },
+        { source_name: A1_RETIRED, name: "R one", mobile: "9000000003" },
+      ]);
+      await mapReps(A1_SOURCE_A, [repAId]);
+      await mapReps(A1_RETIRED, [repAId]);
+    });
+
+    it("hands a rep the rows of a source that is mapped and active", async () => {
+      const { data, error } = await repA.rpc("my_leads");
+      expect(error).toBeNull();
+      const names = (data as { name: string }[]).map((row) => row.name).sort();
+      expect(names).toEqual(["A one", "A two", "R one"]);
+    });
+
+    it("STOPS handing them a source once it is retired", async () => {
+      /*
+       * ⚠ THE CLIENT'S DECISION, AND THE WHOLE OF WHAT RETIRE NOW MEANS. Before
+       * 0095, `is_active` was read nowhere but the admin screen's badge — so an
+       * admin who clicked Retire was told "Retired “X”." and had changed
+       * nothing a rep could see.
+       */
+      const retired = await admin
+        .from("lead_sources")
+        .update({ is_active: false })
+        .eq("name", A1_RETIRED);
+      expect(retired.error).toBeNull();
+
+      const { data, error } = await repA.rpc("my_leads");
+      expect(error).toBeNull();
+      const names = (data as { name: string }[]).map((row) => row.name).sort();
+      expect(names).toEqual(["A one", "A two"]);
+    });
+
+    it("hands them back the moment it is restored", async () => {
+      // Retiring is reversible from the same button, so this is not a one-way
+      // door and the test says so.
+      const restored = await admin
+        .from("lead_sources")
+        .update({ is_active: true })
+        .eq("name", A1_RETIRED);
+      expect(restored.error).toBeNull();
+
+      const { data, error } = await repA.rpc("my_leads");
+      expect(error).toBeNull();
+      expect(data as unknown[]).toHaveLength(3);
+    });
+
+    it("keeps a retired source's leads for the ADMIN and in the counts", async () => {
+      /*
+       * ⚠ RETIRE HIDES FROM REPS, IT DOES NOT DELETE. The rows are still in the
+       * snapshot, still in `lead_source_counts()` and still in the admin's own
+       * read — which is what makes Retire safe to click and reversible above.
+       */
+      await admin.from("lead_sources").update({ is_active: false }).eq("name", A1_RETIRED);
+
+      const direct = await admin
+        .from("leads")
+        .select("name")
+        .eq("source_name", A1_RETIRED);
+      expect(direct.error).toBeNull();
+      expect(direct.data as unknown[]).toHaveLength(1);
+
+      const counts = await admin.rpc("lead_source_counts");
+      expect(counts.error).toBeNull();
+      const row = (counts.data as { source_name: string; total: number }[]).find(
+        (entry) => entry.source_name === A1_RETIRED,
+      );
+      expect(row?.total).toBe(1);
+
+      await admin.from("lead_sources").update({ is_active: true }).eq("name", A1_RETIRED);
+    });
+
+    it("gives a TEAM LEAD mapped in by hand nothing at all", async () => {
+      /*
+       * ⚠ THE OTHER HALF OF §A. `my_leads()` had no role check, so a non-rep in
+       * `lead_source_reps` received full contact detail — reproduced in the
+       * audit against a team lead — and the only thing standing in the way was
+       * the admin picker's own `role = 'rep'` filter. The requirement that a
+       * supervisor sees aggregates and never a person's number is now stated
+       * where it is enforced.
+       *
+       * Inserted with the SERVICE ROLE on purpose: `set_source_reps()` refuses
+       * to create this mapping (see §B), so the only way to reach the state
+       * this condition defends against is to bypass the app entirely — which is
+       * exactly the threat model for a defence-in-depth check.
+       */
+      const forged = await service
+        .from("lead_source_reps")
+        .insert({ source_name: A1_SOURCE_A, rep_id: leadId });
+      expect(forged.error).toBeNull();
+
+      const { data, error } = await lead.rpc("my_leads");
+      expect(error).toBeNull();
+      expect(data as unknown[]).toHaveLength(0);
+
+      await service
+        .from("lead_source_reps")
+        .delete()
+        .eq("source_name", A1_SOURCE_A)
+        .eq("rep_id", leadId);
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* §B — set_source_reps                                               */
+  /* ---------------------------------------------------------------- */
+
+  describe("§B set_source_reps", () => {
+    it("replaces the mapping and reports what it wrote", async () => {
+      const written = await mapReps(A1_SOURCE_A, [repAId, repBId]);
+      expect(written).toBe(2);
+      expect(await repsOf(A1_SOURCE_A)).toEqual([repAId, repBId].sort());
+
+      // Replacing is a REPLACE, not a merge: the second save narrows it.
+      const narrowed = await mapReps(A1_SOURCE_A, [repBId]);
+      expect(narrowed).toBe(1);
+      expect(await repsOf(A1_SOURCE_A)).toEqual([repBId]);
+    });
+
+    it("maps nobody when handed an empty list, which is a real choice", async () => {
+      const written = await mapReps(A1_SOURCE_A, []);
+      expect(written).toBe(0);
+      expect(await repsOf(A1_SOURCE_A)).toEqual([]);
+      // Put it back for the suites below.
+      await mapReps(A1_SOURCE_A, [repAId]);
+    });
+
+    it("silently skips a NON-REP id rather than refusing the save", async () => {
+      /*
+       * ⚠ SKIPPED, NOT REFUSED, AND BOTH HALVES MATTER. The skip is what keeps
+       * a team lead out of `lead_source_reps` at the only door the app uses; not
+       * refusing is because the realistic cause of a bad id is a rep deleted
+       * between the screen rendering and Save being pressed, and raising would
+       * make an admin re-pick a whole list because one member had left.
+       */
+      const written = await mapReps(A1_SOURCE_A, [repAId, leadId]);
+      expect(written).toBe(1);
+      expect(await repsOf(A1_SOURCE_A)).toEqual([repAId]);
+    });
+
+    it("silently skips an id that is no profile at all", async () => {
+      const written = await mapReps(A1_SOURCE_A, [
+        repAId,
+        "00000000-0000-4000-8000-0000000000ff",
+      ]);
+      expect(written).toBe(1);
+      expect(await repsOf(A1_SOURCE_A)).toEqual([repAId]);
+    });
+
+    it("de-duplicates a repeated id instead of raising 23505", async () => {
+      // The primary key would refuse a repeat with a duplicate-key error that
+      // reads like a real failure. A picker cannot produce one; a forged call
+      // can.
+      const written = await mapReps(A1_SOURCE_A, [repAId, repAId, repBId]);
+      expect(written).toBe(2);
+      expect(await repsOf(A1_SOURCE_A)).toEqual([repAId, repBId].sort());
+      await mapReps(A1_SOURCE_A, [repAId]);
+    });
+
+    it("is ATOMIC: a refused save leaves the previous mapping standing", async () => {
+      /*
+       * ⚠ THE BUG THIS RPC EXISTS FOR. The old action ran `.delete()` and then
+       * `.insert()` as two PostgREST calls — two transactions — so a failure
+       * between them left the source mapped to NOBODY while the admin read "We
+       * could not update that source's reps." and reasonably took that to mean
+       * nothing had changed.
+       *
+       * The failure is provoked at the only point that can fail inside the
+       * function AFTER the guard: an unknown source. In one transaction the
+       * delete cannot have happened without the insert, so the mapping must be
+       * exactly as it was.
+       */
+      await mapReps(A1_SOURCE_A, [repAId, repBId]);
+      const before = await repsOf(A1_SOURCE_A);
+
+      const refused = await admin.rpc("set_source_reps", {
+        p_source: `${tag} no such source`,
+        p_rep_ids: [repAId],
+      });
+      expect(refused.error).not.toBeNull();
+
+      expect(await repsOf(A1_SOURCE_A)).toEqual(before);
+      await mapReps(A1_SOURCE_A, [repAId]);
+    });
+
+    it("refuses a rep and a team lead, whatever they pass", async () => {
+      for (const client of [repA, lead]) {
+        const refused = await client.rpc("set_source_reps", {
+          p_source: A1_SOURCE_A,
+          p_rep_ids: [repAId],
+        });
+        expect(refused.error).not.toBeNull();
+        expect(refused.error?.message).toMatch(/only an admin/i);
+      }
+      // And nothing moved.
+      expect(await repsOf(A1_SOURCE_A)).toEqual([repAId]);
+    });
+
+    it("refuses a blank source rather than deleting something", async () => {
+      const refused = await admin.rpc("set_source_reps", {
+        p_source: "   ",
+        p_rep_ids: [repAId],
+      });
+      expect(refused.error).not.toBeNull();
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* §D — case-insensitive source identity                              */
+  /* ---------------------------------------------------------------- */
+
+  describe("§D a casing variant resolves to the existing source", () => {
+    it("has the unique index, over lower(btrim(name))", async () => {
+      /*
+       * Asked through the index's own behaviour rather than through
+       * `pg_indexes`: a direct insert of a casing variant must be REFUSED, and
+       * that is the guarantee the app leans on. 0095 §7 checks the catalogue
+       * entry; this checks that it bites.
+       */
+      const clash = await service
+        .from("lead_sources")
+        .insert({ name: A1_SOURCE_A.toUpperCase() });
+      expect(clash.error).not.toBeNull();
+      expect(clash.error?.code).toBe("23505");
+    });
+
+    it("reuses the catalogue's spelling and creates no second source", async () => {
+      await mapReps(A1_SOURCE_A, [repAId]);
+      const mappedBefore = await repsOf(A1_SOURCE_A);
+
+      const receipt = await replace([
+        // Three spellings of ONE source, plus one spelling of another.
+        { source_name: A1_SOURCE_A.toUpperCase(), name: "Upper", mobile: "9000000011" },
+        { source_name: `  ${A1_SOURCE_A.toLowerCase()}  `, name: "Lower", mobile: "9000000012" },
+        { source_name: A1_SOURCE_A, name: "Exact", mobile: "9000000013" },
+        { source_name: A1_SOURCE_B, name: "Other", mobile: "9000000014" },
+      ]);
+
+      /*
+       * ⚠ `new_sources` IS ONE, NOT FOUR. A1_SOURCE_B is genuinely new; the three
+       * spellings of A1_SOURCE_A are one source the catalogue already holds. Before
+       * 0095 this was three new, unmapped sources whose leads no rep could see.
+       */
+      expect(receipt.total).toBe(4);
+      expect(receipt.new_sources).toBe(1);
+
+      const stored = await admin
+        .from("leads")
+        .select("name, source_name")
+        .in("source_name", [A1_SOURCE_A, A1_SOURCE_B]);
+      expect(stored.error).toBeNull();
+      const bySource = (stored.data as { name: string; source_name: string }[])
+        .filter((row) => row.source_name === A1_SOURCE_A)
+        .map((row) => row.name)
+        .sort();
+      // All three carry the CATALOGUE's spelling, not the sheet's.
+      expect(bySource).toEqual(["Exact", "Lower", "Upper"]);
+
+      // No casing variant reached the catalogue.
+      const catalogue = await admin.from("lead_sources").select("name").ilike("name", `${tag}%`);
+      expect(catalogue.error).toBeNull();
+      const names = (catalogue.data as { name: string }[]).map((row) => row.name);
+      expect(names).not.toContain(A1_SOURCE_A.toUpperCase());
+      expect(names).not.toContain(A1_SOURCE_A.toLowerCase());
+
+      // ⚠ AND THE MAPPING SURVIVED, which is the point of resolving rather than
+      // inserting: a new source would have been mapped to nobody.
+      expect(await repsOf(A1_SOURCE_A)).toEqual(mappedBefore);
+    });
+
+    it("reaches the mapped rep, which is what resolving was for", async () => {
+      const { data, error } = await repA.rpc("my_leads");
+      expect(error).toBeNull();
+      const names = (data as { name: string }[]).map((row) => row.name).sort();
+      expect(names).toEqual(["Exact", "Lower", "Upper"]);
+    });
+
+    it("masks on a tick given in the SHEET's spelling, not the catalogue's", async () => {
+      /*
+       * ⚠ THE QUIET CONTACT LEAK THIS CLOSES. The admin ticks a source name
+       * from the list the BROWSER parsed — the spreadsheet's spelling, so
+       * possibly the variant — while the row now resolves to the catalogue's.
+       * Compared exactly, the tick would MISS and every phone number the admin
+       * asked to hide would reach the rep unmasked.
+       */
+      await replace(
+        [
+          { source_name: A1_SOURCE_A.toUpperCase(), name: "Hidden one", mobile: "9000000021", email: "h1@example.test" },
+          { source_name: A1_SOURCE_B, name: "Shown one", mobile: "9000000022", email: "s1@example.test" },
+        ],
+        // Ticked in the SHEET's spelling.
+        [A1_SOURCE_A.toUpperCase()],
+      );
+
+      const stored = await admin
+        .from("leads")
+        .select("name, source_name, masked")
+        .in("source_name", [A1_SOURCE_A, A1_SOURCE_B]);
+      expect(stored.error).toBeNull();
+      const rows = stored.data as {
+        name: string;
+        source_name: string;
+        masked: boolean;
+      }[];
+      expect(rows.find((row) => row.name === "Hidden one")?.masked).toBe(true);
+      expect(rows.find((row) => row.name === "Shown one")?.masked).toBe(false);
+
+      // And the rep gets the row with its contact detail actually gone.
+      await mapReps(A1_SOURCE_A, [repAId]);
+      await mapReps(A1_SOURCE_B, [repAId]);
+      const mine = await repA.rpc("my_leads");
+      expect(mine.error).toBeNull();
+      const hidden = (mine.data as { name: string; email: string | null; mobile: string | null; masked: boolean }[])
+        .find((row) => row.name === "Hidden one");
+      expect(hidden?.masked).toBe(true);
+      expect(hidden?.email).toBeNull();
+      expect(hidden?.mobile).toBeNull();
+    });
+
+    it("leaves a blank source in Unassigned, exactly as before", async () => {
+      // The fold must not have turned "" into a source: a blank SOU is the
+      // admin-only bucket and must never block an upload.
+      const receipt = await replace([
+        { source_name: A1_SOURCE_A, name: "Kept", mobile: "9000000031" },
+        { source_name: "   ", name: "Orphan", mobile: "9000000032" },
+      ]);
+      expect(receipt.total).toBe(2);
+      expect(receipt.unassigned).toBe(1);
+    });
+
+    it("does not RENAME an existing source — first spelling wins", async () => {
+      /*
+       * Deliberate and conservative: `leads.source_name` and
+       * `lead_source_reps.source_name` are both foreign keys with ON UPDATE
+       * CASCADE, so renaming would WORK — and would mean an upload silently
+       * changing a name an admin reads on two screens, with the last file to
+       * arrive deciding. `first_seen_at` already follows the same rule.
+       */
+      const row = await admin
+        .from("lead_sources")
+        .select("name")
+        .eq("name", A1_SOURCE_A)
+        .maybeSingle();
+      expect(row.error).toBeNull();
+      expect(row.data?.name).toBe(A1_SOURCE_A);
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* §E — lead_program_names past the 1,000-row cap                     */
+  /* ---------------------------------------------------------------- */
+
+  describe("§E lead_program_names", () => {
+    /**
+     * ⚠ 1,200 ROWS, WITH THE INTERESTING ONE LAST. That is the only shape that
+     * can fail the way the bug failed: `listLeadProgramNames()` read
+     * `select programs from leads` and PostgREST silently capped the response
+     * at 1,000, so a programme appearing only beyond row 1,000 was simply
+     * absent — and `lead-target-upload-form.tsx` then flagged a target naming
+     * it as "appears in no lead", which is the silent zero-achievement failure
+     * 0084 built the suggestions to prevent.
+     */
+    const NEEDLE = `${tag} Programme Beyond The Cap`;
+    const COMMON = `${tag} Programme Common`;
+
+    beforeAll(async () => {
+      const rows = Array.from({ length: 1_200 }, (_, index) => ({
+        source_name: A1_SOURCE_A,
+        name: `Bulk ${String(index).padStart(5, "0")}`,
+        mobile: `90000${String(index).padStart(5, "0")}`,
+        // The needle is on the LAST row, so any truncation at 1,000 loses it.
+        programs: index === 1_199 ? NEEDLE : COMMON,
+      }));
+      const receipt = await replace(rows);
+      expect(receipt.total).toBe(1_200);
+    });
+
+    it("returns a programme that appears only beyond row 1,000", async () => {
+      const { data, error } = await admin.rpc("lead_program_names");
+      expect(error).toBeNull();
+      const names = data as string[];
+      expect(names).toContain(NEEDLE);
+      expect(names).toContain(COMMON);
+    });
+
+    it("proves the direct read it replaces IS truncated, on this same data", async () => {
+      /*
+       * ⚠ THE CONTROL. Without it this suite would pass against a 900-row
+       * snapshot and prove nothing — so the old read is run side by side and
+       * must come back capped. If PostgREST's `max_rows` is ever raised, this
+       * is the assertion that will say so rather than the one above quietly
+       * becoming vacuous.
+       */
+      const direct = await admin.from("leads").select("programs");
+      expect(direct.error).toBeNull();
+      expect((direct.data as unknown[]).length).toBe(1_000);
+      const seen = new Set(
+        (direct.data as { programs: string | null }[]).map((row) => row.programs),
+      );
+      expect(seen.has(NEEDLE)).toBe(false);
+    });
+
+    it("is distinct, trimmed and sorted, and drops a blank", async () => {
+      await replace([
+        { source_name: A1_SOURCE_A, name: "P1", programs: `  ${COMMON}  ` },
+        { source_name: A1_SOURCE_A, name: "P2", programs: COMMON },
+        { source_name: A1_SOURCE_A, name: "P3", programs: "   " },
+        { source_name: A1_SOURCE_A, name: "P4", programs: NEEDLE },
+      ]);
+      const { data, error } = await admin.rpc("lead_program_names");
+      expect(error).toBeNull();
+      const mine = (data as string[]).filter((name) => name.startsWith(tag));
+      // Two spellings collapsed to one, the blank gone, and in sorted order.
+      expect(mine).toEqual([COMMON, NEEDLE].sort());
+    });
+
+    it("returns nothing to a rep or a team lead, exactly as the direct select did", async () => {
+      /*
+       * ⚠ INVOKER, NOT DEFINER, AND THIS IS THE BEHAVIOUR THAT PINS IT.
+       * `leads_select` is a bare `is_admin()`, so a non-admin gets the empty
+       * set — which is byte-for-byte what `listLeadProgramNames()` returned
+       * before, since its direct select was governed by the same policy. A
+       * DEFINER rewrite would silently widen a team lead's view of the pipeline
+       * on /leads/report/targets.
+       */
+      for (const client of [repA, lead]) {
+        const { data, error } = await client.rpc("lead_program_names");
+        expect(error).toBeNull();
+        expect(data as unknown[]).toHaveLength(0);
+      }
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* §F — both payment spellings                                        */
+  /* ---------------------------------------------------------------- */
+
+  describe("§F leads_report counts both payment spellings", () => {
+    beforeAll(async () => {
+      await replace([
+        // The client's confirmed spellings.
+        { source_name: A1_SOURCE_B, name: "F1", mobile: "9000000101", payment_status: "Payment Approved" },
+        { source_name: A1_SOURCE_B, name: "F2", mobile: "9000000102", payment_status: "Payment Pending" },
+        // The short forms, which counted as NEITHER before 0095.
+        { source_name: A1_SOURCE_B, name: "F3", mobile: "9000000103", payment_status: "Approved" },
+        { source_name: A1_SOURCE_B, name: "F4", mobile: "9000000104", payment_status: "Pending" },
+        // Case-insensitive, like every other `ilike` literal in this function.
+        { source_name: A1_SOURCE_B, name: "F5", mobile: "9000000105", payment_status: "approved" },
+        // ⚠ AND A VALUE THAT MUST COUNT AS NEITHER. `ilike` has NO wildcards:
+        // "Payment Not Approved" matching would be the single worst way this
+        // could be wrong, and it is the thing a `%Approved%` "fix" would do.
+        { source_name: A1_SOURCE_B, name: "F6", mobile: "9000000106", payment_status: "Payment Not Approved" },
+      ]);
+      await mapReps(A1_SOURCE_B, [repAId]);
+      await mapReps(A1_SOURCE_A, []);
+    });
+
+    it("counts the long and the short form together", async () => {
+      const { data, error } = await admin.rpc("leads_report");
+      expect(error).toBeNull();
+      const row = (
+        data as {
+          source_name: string;
+          total: number;
+          approved: number;
+          pending: number;
+        }[]
+      ).find((entry) => entry.source_name === A1_SOURCE_B);
+
+      expect(row?.total).toBe(6);
+      // "Payment Approved" + "Approved" + "approved"
+      expect(row?.approved).toBe(3);
+      // "Payment Pending" + "Pending"
+      expect(row?.pending).toBe(2);
+    });
+
+    it("leaves an unrecognised value in total and in NEITHER split", async () => {
+      /*
+       * The invariant 0079 §2 and 0082 §2 both rest on, and the reason the
+       * screen's "Other" remainder is real: `approved <= total`,
+       * `pending <= total`, and the gap is accounted for.
+       */
+      const { data } = await admin.rpc("leads_report");
+      const row = (
+        data as {
+          source_name: string;
+          total: number;
+          approved: number;
+          pending: number;
+        }[]
+      ).find((entry) => entry.source_name === A1_SOURCE_B);
+
+      expect(row).toBeDefined();
+      if (!row) return;
+      expect(row.approved + row.pending).toBe(5);
+      // "Payment Not Approved" is the one left over.
+      expect(row.total - row.approved - row.pending).toBe(1);
+    });
+
+    it("is still counts-only — no contact column in the row shape", async () => {
+      // 0082 §4c's property, re-checked because 0095 rewrote the body it lives
+      // in. It is the whole reason a team lead may read this at all.
+      const { data } = await admin.rpc("leads_report");
+      const row = (data as Record<string, unknown>[])[0];
+      expect(row).toBeDefined();
+      expect(Object.keys(row).sort()).toEqual([
+        "admission",
+        "approved",
+        "pending",
+        "rep_id",
+        "rep_name",
+        "source_name",
+        "total",
+        "verified",
+      ]);
+    });
+  });
+});

@@ -114,69 +114,160 @@ export type MyLeadsResult =
   | { ok: false; error: string };
 
 /**
+ * How many rows one `my_leads()` request asks for.
+ *
+ * ⚠ THIS IS POSTGREST'S OWN CAP, NOT A CHOICE. A set-returning RPC is capped at
+ * `max_rows` (1,000 on Supabase and in `supabase/config.toml`), and the cap is
+ * SILENT — no error, no header this client inspects, just a thousand rows. So
+ * the page size is not something to tune: asking for more than the cap gets the
+ * cap, and asking for less wastes a round trip.
+ *
+ * `.range(from, to)` is INCLUSIVE at both ends, which is why the arithmetic
+ * below is `from + PAGE - 1` and the "short page" test is `< PAGE`.
+ */
+const MY_LEADS_PAGE = 1_000;
+
+/**
+ * The most rows `myLeads()` will assemble before it stops asking.
+ *
+ * ⚠ A CEILING, NOT A BUDGET. `MAX_UPLOAD_ROWS` is 200,000 for the whole
+ * company across every source, so a single rep's share reaching 50,000 would
+ * already be remarkable; this exists so that a pathological snapshot — or an
+ * `is_active`/mapping mistake that pointed one rep at everything — cannot turn
+ * one page render into fifty sequential requests and a browser tab that never
+ * paints. Hitting it is LOGGED rather than shown: the rows assembled so far are
+ * a correct prefix in `my_leads()`'s own order, and a rep with 50,000 leads has
+ * a mapping problem rather than a reading problem.
+ */
+const MY_LEADS_CEILING = 50_000;
+
+/**
  * Every lead mapped to the signed-in rep.
  *
- * ⚠ RETURNS THE WHOLE SET, UNPAGED, and that is a deliberate bound rather than
- * an oversight. The snapshot is one spreadsheet — ~480 rows for the whole
- * company, so a single rep's share is a fraction of that — and `my_leads()`
- * takes no arguments on purpose: a filter or a page parameter would be a knob
- * on a SECURITY DEFINER function, which is the one place in this schema where a
- * parameter is worth not having. The screen filters and pages what it is given.
+ * ⚠ PAGED, BECAUSE `my_leads()` IS SILENTLY TRUNCATED AT 1,000 ROWS. This used
+ * to say it returned the whole set unpaged, on a premise it stated out loud —
+ * "the snapshot is one spreadsheet, ~480 rows for the whole company". Migration
+ * 0092's chunked upload made a 100,000-row snapshot possible and that premise
+ * false, and the way it failed was the worst available: PostgREST caps a
+ * response at `max_rows` with no error and no header, so a rep with 1,667 leads
+ * mapped to them got exactly 1,000 — and since the screen filters, sorts and
+ * pages the array this returns, EVERYTHING downstream inherited the truncation.
+ * The count read "1,000 matching leads", the twelve filter pickers only offered
+ * values found in those 1,000, a search could not find lead 1,001, and both
+ * PDFs stopped there while claiming to be the rep's whole list. Worse, it
+ * disagreed with `/leads/manage`, which since 0092 counts in the database and
+ * would have reported the true figure.
  *
- * If the snapshot ever grows to where that stops being true, the fix is a
- * second RPC with its own narrow signature, not a parameter on this one.
+ * This is the same bug `getLeadsAdminModel()` below was fixed for, and the same
+ * fix is not available: that one became a grouped count returning one row per
+ * source, and there is nothing to group here — the screen needs the rows.
+ *
+ * ⚠ SO IT PAGES, AND `my_leads()` KEEPS ITS EMPTY SIGNATURE. The RPC still
+ * takes no arguments: a filter or an offset parameter on a SECURITY DEFINER
+ * function is the one knob this schema is better off without, and `.range()`
+ * pushes the window into PostgREST's own `Range` header instead — outside the
+ * function, where it can narrow what comes back and cannot widen what the
+ * function would return. The scoping and the mask stay entirely in SQL.
+ *
+ * ⚠ SEQUENTIAL, NOT PARALLEL. Each page's bound depends on whether the previous
+ * one was short, so there is no count to fan out against — and `my_leads()`
+ * carries its own `order by l.name nulls last, l.id`, which is a TOTAL order
+ * (`id` is unique), so consecutive windows cannot overlap or skip a row. An
+ * unordered paged read is the classic way to assemble a list with duplicates in
+ * it and holes where rows used to be.
+ *
+ * The loop stops on the first SHORT page, so the common case — one spreadsheet,
+ * a few hundred rows for this rep — is exactly one request, as it always was.
  */
 export async function myLeads(): Promise<MyLeadsResult> {
   const supabase = await createClient();
-  const { data, error } = await supabase.rpc("my_leads");
 
-  if (error) {
-    logError("leads:mine", error);
-    return {
-      ok: false,
-      error: "We could not load your leads just now. Please try again in a moment.",
-    };
+  const rows: MyLeadRow[] = [];
+
+  for (let from = 0; from < MY_LEADS_CEILING; from += MY_LEADS_PAGE) {
+    const { data, error } = await supabase
+      .rpc("my_leads")
+      .range(from, from + MY_LEADS_PAGE - 1);
+
+    if (error) {
+      logError("leads:mine", error);
+      return {
+        ok: false,
+        error:
+          "We could not load your leads just now. Please try again in a moment.",
+      };
+    }
+
+    const page = (data ?? []) as MyLeadRow[];
+    rows.push(...page);
+
+    // A short page is the end of the set. An EMPTY page ends it too and is the
+    // ordinary case when the total is an exact multiple of the page size.
+    if (page.length < MY_LEADS_PAGE) {
+      return { ok: true, leads: shapeMyLeads(rows) };
+    }
   }
 
-  const rows = (data ?? []) as MyLeadRow[];
-  return {
-    ok: true,
-    leads: rows
-      // `my_leads()` already excludes a null source, so this narrows the type
-      // rather than filtering anything out. Written as a guard because the
-      // alternative is a non-null assertion on a value the database decides.
-      .filter((row): row is MyLeadRow & { source_name: string } =>
-        row.source_name !== null,
-      )
-      .map((row) => ({
-        id: row.id,
-        sourceName: row.source_name,
-        name: row.name,
-        email: row.email,
-        mobile: row.mobile,
-        state: row.state,
-        city: row.city,
-        paymentStatus: row.payment_status,
-        admissionStatus: row.admission_status,
-        programs: row.programs,
-        // 0081's eight, renamed to the app's camelCase and otherwise carried
-        // through untouched. `?? null` rather than a bare read, because a build
-        // deployed ahead of migration 0081 gets a twelve-column row from
-        // `my_leads()` and these eight would be `undefined` — which the type
-        // above says cannot happen, and which the two screens would render as
-        // "undefined" rather than as "—".
-        registrationDate: row.registration_date ?? null,
-        verificationStatus: row.verification_status ?? null,
-        formInitiated: row.form_initiated ?? null,
-        applicationId: row.application_id ?? null,
-        counsellorStatus: row.counsellor_status ?? null,
-        counsellorName: row.counsellor_name ?? null,
-        examGiven: row.exam_given ?? null,
-        interviewGiven: row.interview_given ?? null,
-        masked: row.masked,
-        uploadedAt: row.uploaded_at,
-      })),
-  };
+  /*
+   * The ceiling. Reported as a successful read of what was assembled, because
+   * the alternative — an error — would take a rep's entire screen away over a
+   * tail they were never going to scroll to. Logged so it is a fact somebody
+   * can go and look at rather than a silent truncation of exactly the kind this
+   * function was rewritten to stop being.
+   */
+  logError(
+    "leads:mine",
+    new Error(
+      `my_leads() returned at least ${MY_LEADS_CEILING} rows for one member; stopped paging. Check the source mapping.`,
+    ),
+  );
+  return { ok: true, leads: shapeMyLeads(rows) };
+}
+
+/**
+ * The row -> `MyLead` mapping, lifted out so the two exits above share it.
+ *
+ * ⚠ IT MUST NOT GROW A MASKING RULE. See this module's header: the mask lives
+ * in `my_leads()`, in SQL, and a masked row arrives here with `email` and
+ * `mobile` already null. A helper on this side would look like the same thing
+ * and would not be.
+ */
+function shapeMyLeads(rows: readonly MyLeadRow[]): MyLead[] {
+  return rows
+    // `my_leads()` already excludes a null source, so this narrows the type
+    // rather than filtering anything out. Written as a guard because the
+    // alternative is a non-null assertion on a value the database decides.
+    .filter((row): row is MyLeadRow & { source_name: string } =>
+      row.source_name !== null,
+    )
+    .map((row) => ({
+      id: row.id,
+      sourceName: row.source_name,
+      name: row.name,
+      email: row.email,
+      mobile: row.mobile,
+      state: row.state,
+      city: row.city,
+      paymentStatus: row.payment_status,
+      admissionStatus: row.admission_status,
+      programs: row.programs,
+      // 0081's eight, renamed to the app's camelCase and otherwise carried
+      // through untouched. `?? null` rather than a bare read, because a build
+      // deployed ahead of migration 0081 gets a twelve-column row from
+      // `my_leads()` and these eight would be `undefined` — which the type
+      // above says cannot happen, and which the two screens would render as
+      // "undefined" rather than as "—".
+      registrationDate: row.registration_date ?? null,
+      verificationStatus: row.verification_status ?? null,
+      formInitiated: row.form_initiated ?? null,
+      applicationId: row.application_id ?? null,
+      counsellorStatus: row.counsellor_status ?? null,
+      counsellorName: row.counsellor_name ?? null,
+      examGiven: row.exam_given ?? null,
+      interviewGiven: row.interview_given ?? null,
+      masked: row.masked,
+      uploadedAt: row.uploaded_at,
+    }));
 }
 
 /* ------------------------------------------------------------------ */
@@ -256,6 +347,7 @@ export {
   leadRangeActive,
   leadSortHref,
   leadSourceOptions,
+  leadUnreadableDateCount,
   leadViewHref,
   leadViewParams,
   nextLeadSortDirection,
@@ -476,21 +568,47 @@ export async function getLeadsAdminModel(): Promise<LeadsAdminResult> {
  * rather than an error — correct, since Manage Targets is an admin screen three
  * times over and nobody else can reach the control this feeds.
  *
- * ONE TEXT COLUMN over one spreadsheet's worth of rows, distinct-ed in
- * TypeScript because PostgREST has no `distinct` — the same bargain
- * `getLeadsAdminModel()` strikes two functions up and for the same reason.
+ * ⚠ GROUPED IN THE DATABASE SINCE MIGRATION 0095, AND IT USED TO BE DISTINCT-ED
+ * HERE. This read `select programs from leads` over every row and de-duplicated
+ * in TypeScript — "one text column over one spreadsheet's worth of rows" — on
+ * the same premise `myLeads()` above carried, and it broke the same way:
+ * PostgREST silently caps a response at 1,000 rows, so on a large snapshot a
+ * programme used only beyond row 1,000 was simply absent. The consequence was
+ * not a thinner picker. It was the flag above turning into a false accusation:
+ * `lead-target-upload-form.tsx` marks an uploaded target programme "appears in
+ * no lead" by looking it up in THIS list, so a target naming a real programme
+ * was flagged as a typo — which is the silent zero-achievement failure 0084
+ * built these suggestions to prevent, re-created by the cap.
+ *
+ * `lead_program_names()` returns one row per spelling — a few dozen — whatever
+ * the snapshot's size, and does the trimming, the blank test and the sort in
+ * SQL. The same move 0092 made for the admin counts with `lead_source_counts()`.
+ *
+ * ADMIN-ONLY BY RLS AND BY NOTHING HERE, STILL. The RPC is SECURITY INVOKER, so
+ * `leads_select` (0078 §4, a bare `public.is_admin()`) scopes it exactly as it
+ * scoped the direct select this replaces — a team lead or a rep gets an empty
+ * list rather than an error, which is unchanged behaviour and deliberately so.
+ *
  * Returns an empty list on failure: the suggestions quietly thin out, which is
  * the right failure for a convenience that is never the only way to type a
  * programme name.
  */
 export async function listLeadProgramNames(): Promise<string[]> {
   const supabase = await createClient();
-  const { data, error } = await supabase.from("leads").select("programs");
+  const { data, error } = await supabase.rpc("lead_program_names");
 
   if (error) {
     logError("leads:program-names", error);
     return [];
   }
 
-  return distinctSorted((data ?? []).map((row) => row.programs));
+  /*
+   * ⚠ STILL THROUGH `distinctSorted()`, THOUGH THE RPC ALREADY DID BOTH. It is
+   * two lines of defence rather than a leftover: the function crosses a JSON
+   * boundary, so this is also where a null or a non-string that somehow came
+   * back stops being rendered into a picker, and it keeps "what counts as
+   * blank" answered in the one place the filters answer it. Running it over a
+   * few dozen already-distinct strings costs nothing.
+   */
+  return distinctSorted((data ?? []) as (string | null)[]);
 }

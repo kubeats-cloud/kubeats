@@ -85,9 +85,23 @@ const HEADER = [
   "Interview Given",
 ];
 
+/*
+ * ⚠ THE PIVOT'S LABELS ARE THE CLIENT'S REAL ONES, AND ONE OF THEM USED TO BE
+ * WRONG HERE. This read ["Approved", "241"], which made the fixture disagree
+ * with `leads_report()`'s `payment_status ilike 'Payment Approved'` filter — so
+ * a reader comparing the two could not tell which spelling production actually
+ * has, and the Leads audit had to reproduce it against a live database to find
+ * out. The client's export writes "Payment Approved" and "Payment Pending"; this
+ * file exists to be the client's real shape, so it says so.
+ *
+ * Migration 0095 §F now accepts both spellings as insurance. That is not a
+ * licence for this file to carry whichever one it likes: a generator that
+ * disagrees with production is how the next person spends an afternoon
+ * reproducing a bug that is not there.
+ */
 const PIVOT = [
   ["Count of Payment Status", ""],
-  ["Approved", "241"],
+  ["Payment Approved", "241"],
   ["Payment Pending", "239"],
 ];
 
@@ -124,7 +138,8 @@ function dataRow(index) {
     STATES[index % STATES.length],
     CITIES[index % CITIES.length],
     `USR-${String(index).padStart(8, "0")}`,
-    index % 2 === 0 ? "Approved" : "Payment Pending",
+    // The client's own two values, verbatim — see the note on PIVOT above.
+    index % 2 === 0 ? "Payment Approved" : "Payment Pending",
     `CAND-2026-${String(index).padStart(8, "0")}`,
     "B.Tech Computer Science and Engineering",
     index % 3 === 0 ? "Application Submitted" : "Registered",

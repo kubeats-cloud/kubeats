@@ -17,6 +17,7 @@ import {
   leadProgramOptions,
   leadRangeActive,
   leadSourceOptions,
+  leadUnreadableDateCount,
   leadViewParams,
   parseLeadRangeDate,
   readLeadFilters,
@@ -1454,5 +1455,164 @@ describe("the filter table is the only list", () => {
      searchable. See the masking block above. */
   it("searches these two fields", () => {
     expect([...LEAD_SEARCH_FIELDS]).toEqual(["name", "applicationId"]);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* The two date-range repairs                                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * ⚠ A BOUND HAS TO BE A REAL DATE, NOT JUST DATE-SHAPED.
+ *
+ * `ISO_DATE` is `^\d{4}-\d{2}-\d{2}$`, which `2026-13-45` satisfies — so that
+ * string used to be accepted as a bound and then compared as a STRING against
+ * real dates. On the `to` side that is merely useless. On the `from` side it is
+ * the exact failure `readBound()`'s own comment claims it prevents: every real
+ * date in the year sorts BELOW "2026-13-45", so every row is excluded and the
+ * screen reads "0 matching leads" with nothing to say why.
+ *
+ * Exercised through `leadRangeActive()` and `filterLeads()` rather than against
+ * `readBound()` directly, because that helper is private — and because what
+ * matters is the BEHAVIOUR: an impossible bound must narrow nothing, exactly as
+ * a blank one does.
+ */
+describe("filterLeads: an impossible ISO bound is no bound", () => {
+  const rows = [
+    lead({ id: "1", registrationDate: "05/11/2026" }),
+    lead({ id: "2", registrationDate: "20/11/2026" }),
+  ];
+
+  it("ignores an out-of-calendar month in `from` instead of excluding every row", () => {
+    const filters = { ...emptyLeadFilters(), from: "2026-13-45" };
+    expect(leadRangeActive(filters)).toBe(false);
+    // ⚠ THE REGRESSION. Before this, every row was dropped.
+    expect(filterLeads(rows, filters)).toHaveLength(2);
+  });
+
+  it("ignores an out-of-calendar month in `to`", () => {
+    const filters = { ...emptyLeadFilters(), to: "2026-13-45" };
+    expect(leadRangeActive(filters)).toBe(false);
+    expect(filterLeads(rows, filters)).toHaveLength(2);
+  });
+
+  it("ignores February 31st, which is date-shaped and is not a day", () => {
+    const filters = { ...emptyLeadFilters(), from: "2026-02-31" };
+    expect(leadRangeActive(filters)).toBe(false);
+    expect(filterLeads(rows, filters)).toHaveLength(2);
+  });
+
+  it("still accepts February 29th in a leap year", () => {
+    // The calendar check must not be a crude "day <= 28" — 2024 had a 29th.
+    const filters = { ...emptyLeadFilters(), from: "2024-02-29" };
+    expect(leadRangeActive(filters)).toBe(true);
+  });
+
+  it("still accepts an ordinary bound, and still narrows by it", () => {
+    const filters = {
+      ...emptyLeadFilters(),
+      from: "2026-11-01",
+      to: "2026-11-10",
+    };
+    expect(leadRangeActive(filters)).toBe(true);
+    expect(filterLeads(rows, filters).map((row) => row.id)).toEqual(["1"]);
+  });
+
+  it("still discards something that is not date-shaped at all", () => {
+    // The tolerance `readBound()` already had, unchanged by the calendar check.
+    const filters = { ...emptyLeadFilters(), from: "last tuesday" };
+    expect(leadRangeActive(filters)).toBe(false);
+  });
+});
+
+/**
+ * ⚠ TELLING TWO IDENTICAL-LOOKING EMPTY SCREENS APART.
+ *
+ * `filterLeads()` drops a row whose registration date cannot be read whenever a
+ * range is active, which is correct — such a row cannot be SHOWN to be inside
+ * "1–30 November", and keeping it would put rows on a printed sheet headed with
+ * a range they are not in. But the rep sees the same "Nothing matches" either
+ * way, and `registration_date` is free text out of Meritto (0081): a report
+ * author whose locale produced ISO or month-first dates makes EVERY row
+ * unreadable, and the screen simply goes blank with no explanation.
+ */
+describe("leadUnreadableDateCount", () => {
+  it("counts the rows a range drops for an unreadable date", () => {
+    const rows = [
+      lead({ id: "1", registrationDate: "05/11/2026" }),
+      // ISO — a real date, and not one this day-first parser will read.
+      lead({ id: "2", registrationDate: "2026-11-05" }),
+      lead({ id: "3", registrationDate: null }),
+      lead({ id: "4", registrationDate: "28-Nov-2026" }),
+    ];
+    const filters = {
+      ...emptyLeadFilters(),
+      from: "2026-11-01",
+      to: "2026-11-30",
+    };
+
+    expect(leadUnreadableDateCount(rows, filters)).toBe(3);
+    // And the list really is down to the one readable row, so the count
+    // explains the gap rather than describing a different set.
+    expect(filterLeads(rows, filters).map((row) => row.id)).toEqual(["1"]);
+  });
+
+  it("is zero when no range is set, however unreadable the dates are", () => {
+    /*
+     * ⚠ BY CONSTRUCTION, NOT BY THE CALLER REMEMBERING. With no range the
+     * column is not being asked about and nothing is being dropped for it, so a
+     * notice saying "3 dates could not be read" would be true and irrelevant.
+     */
+    const rows = [
+      lead({ id: "1", registrationDate: "2026-11-05" }),
+      lead({ id: "2", registrationDate: null }),
+    ];
+    expect(leadUnreadableDateCount(rows, emptyLeadFilters())).toBe(0);
+  });
+
+  it("is zero when the bound is impossible, because that is no range either", () => {
+    const rows = [lead({ id: "1", registrationDate: null })];
+    expect(
+      leadUnreadableDateCount(rows, {
+        ...emptyLeadFilters(),
+        from: "2026-13-45",
+      }),
+    ).toBe(0);
+  });
+
+  it("counts only within what the OTHER filters keep", () => {
+    /*
+     * ⚠ THE FIGURE HAS TO CORRESPOND TO THE LIST IT SITS ABOVE. A rep who has
+     * narrowed to one source wants to know how many of THOSE have an unreadable
+     * date; counting the whole snapshot would report a number matching nothing
+     * on screen.
+     */
+    const rows = [
+      lead({ id: "1", sourceName: "Google Ads", registrationDate: null }),
+      lead({ id: "2", sourceName: "Shiksha", registrationDate: null }),
+      lead({ id: "3", sourceName: "Shiksha", registrationDate: null }),
+    ];
+    const filters = {
+      ...emptyLeadFilters(),
+      source: ["Google Ads"],
+      from: "2026-11-01",
+    };
+    expect(leadUnreadableDateCount(rows, filters)).toBe(1);
+  });
+
+  it("does not count a row that is simply outside the range", () => {
+    // Readable and excluded is not the same thing as unreadable, and conflating
+    // them would make the notice fire on every narrow range.
+    const rows = [
+      lead({ id: "1", registrationDate: "05/01/2026" }),
+      lead({ id: "2", registrationDate: "05/11/2026" }),
+    ];
+    const filters = {
+      ...emptyLeadFilters(),
+      from: "2026-11-01",
+      to: "2026-11-30",
+    };
+    expect(leadUnreadableDateCount(rows, filters)).toBe(0);
+    expect(filterLeads(rows, filters)).toHaveLength(1);
   });
 });

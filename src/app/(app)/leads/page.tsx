@@ -13,6 +13,7 @@ import {
   filterLeads,
   leadAllSourcesParams,
   leadFilterOptions,
+  leadUnreadableDateCount,
   leadViewParams,
   myLeads,
   readLeadFilters,
@@ -329,7 +330,20 @@ export default async function LeadsPage(props: PageProps<"/leads">) {
         }
       />
 
-      <LeadsFilters options={options} filters={filters} sort={sort} />
+      {/*
+        `unreadableDates` is computed here rather than in the panel because the
+        panel never receives a lead — see its prop note. It is the count of rows
+        the ACTIVE RANGE is dropping for an unreadable registration date rather
+        than for being outside it, which is the difference between "nothing was
+        registered that week" and "nothing in this export has a date we can
+        read". Zero whenever no range is set, and the panel then renders nothing.
+      */}
+      <LeadsFilters
+        options={options}
+        filters={filters}
+        sort={sort}
+        unreadableDates={leadUnreadableDateCount(leads, filters)}
+      />
 
       {leads.length === 0 ? (
         <EmptyState

@@ -828,12 +828,41 @@ describe("normaliseHeader", () => {
    * heading that is not in this list — i.e. the table is exactly the eleven
    * plus the eight plus the one extra spelling, and nothing crept in.
    */
-  it("holds exactly the nineteen fields, by twenty headings", () => {
+  it("holds exactly the nineteen fields, by twenty-four headings", () => {
     const fields = new Set(Object.values(LEAD_COLUMNS));
     expect(fields.size).toBe(19);
-    // Twenty-three headings: nineteen fields, plus the second spelling of
-    // "Registration Date" and the three extra spellings of the source column.
-    expect(Object.keys(LEAD_COLUMNS)).toHaveLength(23);
+    /*
+     * Twenty-four headings: nineteen fields, plus the second spelling of
+     * "Registration Date", the three extra spellings of the source column, and
+     * the singular "Program".
+     *
+     * ⚠ THE COUNT IS MEANT TO FAIL WHEN AN ALIAS IS ADDED, and this is the
+     * second time it has done its job. It is not a number to keep in step with
+     * the table — it is the thing that makes adding a heading a decision
+     * somebody writes a sentence about, so a field cannot quietly become
+     * reachable by two names or by a name nobody meant.
+     */
+    expect(Object.keys(LEAD_COLUMNS)).toHaveLength(24);
+  });
+
+  /*
+   * ⚠ THE SINGULAR "Program", WHICH WAS THE CLIENT'S ACTUAL COMPLAINT —
+   * "Program comes up empty after upload".
+   *
+   * `programs` is not in `REQUIRED_COLUMNS`, so a file headed "Program" had
+   * that column mapped to nothing, imported with every Program cell empty, and
+   * reported NO error: the upload succeeded, the receipt agreed with itself,
+   * and the column was blank on the rep's list and on both PDFs.
+   *
+   * The pair is asserted together so neither can be removed on the assumption
+   * that the other covers it.
+   */
+  it("recognises both Program and Programs", () => {
+    const columns = LEAD_COLUMNS as Record<string, string>;
+    expect(columns[normaliseHeader("Programs")]).toBe("programs");
+    expect(columns[normaliseHeader("Program")]).toBe("programs");
+    // And through the normaliser's tolerances, like every other heading.
+    expect(columns[normaliseHeader("  PROGRAM :")]).toBe("programs");
   });
 });
 
@@ -1621,5 +1650,234 @@ describe("sliceLeadRows", () => {
     // An empty slice would be an append the RPC refuses with a check_violation,
     // reported to an admin as a failed upload of a file that had no rows in it.
     expect(sliceLeadRows([])).toEqual([]);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* What the file said that we could not read, and what it said twice     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * One data row under `HEADER`, for the two suites below.
+ *
+ * Declared here rather than reusing the `row()` inside the earlier describe
+ * block, which is scoped to it — and deliberately not hoisted into a shared
+ * fixture, because these two suites care about the SHAPE of the row (its
+ * identity, and the header above it) rather than about any particular value in
+ * it, and a shared builder would invite a later test to change a value and
+ * silently move a duplicate count.
+ */
+const ELEVEN_ROW = [
+  "Asha Rao",
+  "asha@example.com",
+  "`+91-9876543210",
+  "Gujarat",
+  "Ahmedabad",
+  "U1",
+  "Google Ads",
+  "Payment Approved",
+  "C1",
+  "B.Tech CSE",
+  "Admitted",
+];
+
+/**
+ * ⚠ THE CLASS OF BUG BEHIND "PROGRAM COMES UP EMPTY AFTER UPLOAD".
+ *
+ * `headerColumnsIn()` skips a heading that matches no entry in `LEAD_COLUMNS`,
+ * and nothing downstream misses a field that is not in `REQUIRED_COLUMNS` — so
+ * before this, a file headed "Program" rather than "Programs" imported cleanly
+ * with that column blank in every row and reported no error of any kind. The
+ * alias is there now, but an alias can only ever be added for a spelling
+ * somebody has already been bitten by; what closes the CLASS is that the parse
+ * reports what it could not place, so the next unknown heading is visible to
+ * the admin holding the file, on the screen before the irreversible replace.
+ */
+describe("parseLeadSheet: unrecognised headings", () => {
+  it("names a heading it could not place, verbatim", () => {
+    const result = parseLeadSheet([
+      [...HEADER, "Counselor Status", "Lead Score"],
+      [...ELEVEN_ROW, "Contacted", "88"],
+    ]);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // VERBATIM, because the admin is comparing this against the spreadsheet
+    // open beside them — the normalised form is for matching, not for showing.
+    expect(result.unrecognisedHeadings).toEqual([
+      "Counselor Status",
+      "Lead Score",
+    ]);
+    // ⚠ AND THE UPLOAD STILL PROCEEDS. This module never refuses a file over a
+    // column it has no use for; the warning informs and gets out of the way.
+    expect(result.rows).toHaveLength(1);
+  });
+
+  it("is empty when every heading is recognised", () => {
+    const result = parseLeadSheet([HEADER, ELEVEN_ROW]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.unrecognisedHeadings).toEqual([]);
+  });
+
+  it("is empty for the nineteen-column file, Format columns and all", () => {
+    const result = parseLeadSheet([
+      FORMAT_HEADER,
+      [
+        ...ELEVEN_ROW,
+        "28/11/2026",
+        "Verified",
+        "Yes",
+        "APP-1",
+        "Contacted",
+        "Rahul Mehta",
+        "Yes",
+        "NA",
+      ],
+    ]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.unrecognisedHeadings).toEqual([]);
+  });
+
+  it("says nothing about a blank cell in the header row", () => {
+    /*
+     * The spanned half of a merged heading is a styled EMPTY cell, which Excel
+     * and this app's own writer both produce. It is not a column anybody
+     * dropped, so naming it would send an admin hunting for a problem that does
+     * not exist.
+     */
+    const result = parseLeadSheet([
+      [...HEADER, "", "   "],
+      [...ELEVEN_ROW, "", ""],
+    ]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.unrecognisedHeadings).toEqual([]);
+  });
+
+  it("says nothing about a RECOGNISED heading that lost the first-wins contest", () => {
+    /*
+     * ⚠ THE DISTINCTION THAT MAKES THIS USEFUL RATHER THAN NOISY. A merged cell
+     * can leave a second copy of a heading behind, and `headerColumnsIn()` is
+     * first-wins per FIELD — so the duplicate column is NOT in `columns`. But
+     * nothing was dropped: the leftmost "Programs" was read. The test has to be
+     * "does this text map to a field at all", not "is this column in
+     * `columns`", and getting it backwards would print a warning over a file
+     * that imported perfectly.
+     */
+    const result = parseLeadSheet([
+      [...HEADER, "Programs"],
+      [...ELEVEN_ROW, ""],
+    ]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.unrecognisedHeadings).toEqual([]);
+  });
+
+  it("mentions a repeated unknown heading once", () => {
+    const result = parseLeadSheet([
+      [...HEADER, "Lead Score", "Lead Score"],
+      [...ELEVEN_ROW, "88", "91"],
+    ]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.unrecognisedHeadings).toEqual(["Lead Score"]);
+  });
+
+  it("reads the heading list off the SAME row the columns came from", () => {
+    /*
+     * A title line above the real header is routine. If the headings were read
+     * off row 0 while the columns were taken from row 2, the warning would
+     * describe a different line than the one that was parsed — and would
+     * reliably name the title itself as an unrecognised column.
+     */
+    const result = parseLeadSheet([
+      ["Meritto Lead Export", "", ""],
+      [],
+      [...HEADER, "Lead Score"],
+      [...ELEVEN_ROW, "88"],
+    ]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.unrecognisedHeadings).toEqual(["Lead Score"]);
+  });
+
+  it("no longer names Program, which is the heading that caused this", () => {
+    const header = [...HEADER];
+    header[9] = "Program";
+    const result = parseLeadSheet([header, ELEVEN_ROW]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.unrecognisedHeadings).toEqual([]);
+    // And the value lands, which is the whole complaint.
+    expect(result.rows[0].programs).toBe("B.Tech CSE");
+  });
+});
+
+/**
+ * ⚠ COUNTED, NEVER REMOVED. The snapshot mirrors the export and
+ * `candidate_id`/`application_id` are deliberately not keys (0081), so two
+ * identical rows are two leads exactly as the spreadsheet says them. What was
+ * wrong was that nothing SAID so: an accidentally duplicated block inflated
+ * every count on every screen with no way to tell that from real volume.
+ */
+describe("parseLeadSheet: duplicate rows", () => {
+  it("counts an identical row and keeps both", () => {
+    const result = parseLeadSheet([HEADER, ELEVEN_ROW, ELEVEN_ROW, ELEVEN_ROW]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.duplicates).toBe(2);
+    // ⚠ KEPT. Three rows in, three rows out.
+    expect(result.rows).toHaveLength(3);
+  });
+
+  it("is zero when every row differs", () => {
+    const second = [...ELEVEN_ROW];
+    second[8] = "C2";
+    const result = parseLeadSheet([HEADER, ELEVEN_ROW, second]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.duplicates).toBe(0);
+  });
+
+  it("judges a duplicate in the NORMALISED form, not the spreadsheet's", () => {
+    /*
+     * Two rows differing only in trailing whitespace, or in the leading
+     * backtick Meritto writes to force a cell to text, ARE the same lead once
+     * `cell` has normalised them — and it is the normalised form that reaches
+     * the database, so that is the form a duplicate has to be judged in.
+     */
+    const spaced = ELEVEN_ROW.map((value) => `${value}  `);
+    const result = parseLeadSheet([HEADER, ELEVEN_ROW, spaced]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.duplicates).toBe(1);
+    expect(result.rows).toHaveLength(2);
+  });
+
+  it("does not count a blank row as a duplicate of another blank row", () => {
+    // A row of nothing is SKIPPED, not duplicated — it never reaches the
+    // fingerprint — so the two counts stay about different things.
+    const blank = HEADER.map(() => "");
+    const result = parseLeadSheet([HEADER, ELEVEN_ROW, blank, blank]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.skipped).toBe(2);
+    expect(result.duplicates).toBe(0);
+  });
+
+  it("counts a duplicate of an UNASSIGNED row too", () => {
+    // Two blank-SOU rows for the same person are two Unassigned leads, and the
+    // admin has no mapping screen to notice them on — so the receipt is the
+    // only place it can be said.
+    const orphan = [...ELEVEN_ROW];
+    orphan[6] = "";
+    const result = parseLeadSheet([HEADER, orphan, orphan]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.duplicates).toBe(1);
+    expect(result.rows).toHaveLength(2);
+    expect(result.rows.every((row) => row.source_name === null)).toBe(true);
   });
 });

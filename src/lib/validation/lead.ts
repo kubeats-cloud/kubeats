@@ -89,6 +89,28 @@ export const LEAD_COLUMNS = {
   "payment status": "payment_status",
   "candidate id": "candidate_id",
   programs: "programs",
+  /*
+   * ⚠ THE SINGULAR, AND IT WAS THE CLIENT'S ACTUAL COMPLAINT. "Programs" was
+   * the ONLY spelling accepted, and `programs` is not in `REQUIRED_COLUMNS` —
+   * so a file headed "Program" had that column mapped to nothing, imported with
+   * every Program cell empty, and reported no error of any kind. The upload
+   * succeeded, the receipt agreed with itself, and the Program column was blank
+   * on the rep's list and on both PDFs.
+   *
+   * The same line, for the same reason, as "source"/"source name"/"lead source"
+   * beside "sou" and "registation date" beside "registration date": we do not
+   * own the heading, their report builder emits whatever the person who built
+   * the report picked, and refusing — or worse, silently dropping — a file over
+   * a heading we could simply read is the expensive half.
+   *
+   * ⚠ AND THE REAL FIX IS NOT THIS LINE. An alias can only ever be added for a
+   * spelling somebody has already been bitten by. `parseLeadSheet()` now
+   * RETURNS the headings it did not recognise and the upload form prints them
+   * on the confirm screen, so the next unknown spelling is visible to the admin
+   * holding the file instead of arriving here as a bug report weeks later. That
+   * is what makes this list extendable from evidence rather than from guesswork.
+   */
+  program: "programs",
   "admission status": "admission_status",
   // The eight Format columns (migration 0081). Additive: every heading above
   // keeps its exact key, so a file that carries none of these imports as it
@@ -542,9 +564,16 @@ export function sliceLeadRows(
  * on the single-request path, but the staged path never hands any one request
  * the whole file — so if the form did not ask, a 300,000-row spreadsheet would
  * be accepted a slice at a time and the only thing standing in its way would be
- * 0092's deliberately-generous 500-slice backstop, which exists to stop abuse
- * rather than to explain itself to an admin. The sentence lives here so the two
- * readers cannot come to say different things.
+ * 0092's deliberately-generous 2,000-slice backstop — `v_max_chunks` in
+ * `lead_upload_append()` — which exists to stop abuse rather than to explain
+ * itself to an admin. The sentence lives here so the two readers cannot come to
+ * say different things.
+ *
+ * (That figure read "500" until the Leads audit checked it against 0092 and
+ * found the constant is 2,000. Nothing depended on the wrong number — at
+ * `UPLOAD_CHUNK_ROWS` a 200,000-row file is 200 slices either way — but a
+ * backstop two readers disagree about is how a limit comes to be reasoned from
+ * wrongly.)
  */
 export const TOO_MANY_ROWS_MESSAGE =
   `That spreadsheet has more than ${MAX_UPLOAD_ROWS.toLocaleString("en-IN")} rows, ` +
@@ -597,7 +626,47 @@ export type LeadUpload = z.infer<typeof leadUploadSchema>;
 /* ------------------------------------------------------------------ */
 
 export type SheetParse =
-  | { ok: true; rows: LeadRow[]; sources: string[]; skipped: number }
+  | {
+      ok: true;
+      rows: LeadRow[];
+      sources: string[];
+      skipped: number;
+      /**
+       * The headings on the header row that matched no entry in `LEAD_COLUMNS`,
+       * verbatim as the spreadsheet spells them.
+       *
+       * ⚠ THE WHOLE POINT IS THAT AN UNRECOGNISED COLUMN USED TO BE SILENT, and
+       * that silence was the client's "Program comes up empty after upload".
+       * `headerColumnsIn()` skips a heading it cannot place, and a field that is
+       * not in `REQUIRED_COLUMNS` is not missed by anything downstream — so a
+       * file headed "Program" rather than "Programs" imported cleanly with that
+       * column blank in every row, and nothing anywhere said a column had been
+       * dropped.
+       *
+       * Reported rather than refused, because refusing would be worse: the
+       * client's exports carry columns we have no use for, and an upload must
+       * never be blocked by one (see this module's header). The upload form
+       * prints these on the confirm screen, BEFORE the irreversible replace, so
+       * an admin can see "Program" in the list and say so.
+       *
+       * VERBATIM, NOT NORMALISED. The admin is comparing this against the
+       * spreadsheet open on the other monitor, so it has to read the way their
+       * header reads — the normalised form is for matching, not for showing.
+       */
+      unrecognisedHeadings: string[];
+      /**
+       * How many rows were byte-identical to an earlier row in the same file.
+       *
+       * ⚠ COUNTED, NEVER REMOVED. The snapshot mirrors the export, and
+       * `candidate_id` and `application_id` are deliberately not keys (0081), so
+       * two identical rows are two leads exactly as the spreadsheet says. What
+       * was wrong was that nothing SAID so: an export with an accidentally
+       * duplicated block inflated every count on every screen with no way to
+       * tell that from real volume. It sits beside `skipped` on the receipt for
+       * the same reason that count does.
+       */
+      duplicates: number;
+    }
   | { ok: false; error: string };
 
 /** How far down a sheet a header row is looked for before giving up. */
@@ -716,9 +785,49 @@ export function parseLeadSheet(grid: readonly (readonly string[])[]): SheetParse
     };
   }
 
+  /*
+   * ⚠ WHAT THE HEADER ROW SAID THAT WE COULD NOT PLACE. Read off the SAME row
+   * the columns were taken from, so it cannot describe a different line than the
+   * one that was parsed, and only from cells that hold something — a blank cell
+   * is the spanned half of a merged heading or trailing emptiness, neither of
+   * which is a column anybody dropped.
+   *
+   * A heading that WAS recognised but lost the first-wins contest (a merged cell
+   * leaving a copy of "Programs" in the next column) is deliberately NOT listed:
+   * nothing was dropped there, the leftmost column of that field was read, and
+   * naming it would send an admin hunting for a problem that does not exist. So
+   * the test is "does this text map to a field at all", not "is this column in
+   * `columns`".
+   */
+  const unrecognised: string[] = [];
+  const seenHeading = new Set<string>();
+  (grid[headerIndex] ?? []).forEach((raw) => {
+    const text = (raw ?? "").trim();
+    if (text === "") return;
+    const key = normaliseHeader(raw);
+    if (key === "") return;
+    if ((LEAD_COLUMNS as Record<string, LeadField>)[key]) return;
+    // One mention per distinct heading, so a sheet with six blank-but-styled
+    // "Unnamed: 7"-style columns does not print six lines of the same thing.
+    if (seenHeading.has(key)) return;
+    seenHeading.add(key);
+    unrecognised.push(text);
+  });
+
   const rows: LeadRow[] = [];
   const sources = new Set<string>();
   let skipped = 0;
+  /*
+   * ⚠ KEYED ON THE PARSED ROW, NOT ON THE SPREADSHEET CELLS. Two rows that
+   * differ only in trailing whitespace, or in a leading backtick, ARE the same
+   * lead once `cell` has normalised them — and it is the normalised form that
+   * reaches the database, so that is the form a duplicate has to be judged in.
+   * `JSON.stringify` over an object built from `columns` in map order gives the
+   * same key ordering for every row of one file, which is what makes the
+   * comparison sound; it is not a cross-file identity and is never stored.
+   */
+  const seenRow = new Set<string>();
+  let duplicates = 0;
 
   for (let index = headerIndex + 1; index < grid.length; index += 1) {
     const raw = grid[index];
@@ -740,6 +849,11 @@ export function parseLeadSheet(grid: readonly (readonly string[])[]): SheetParse
       continue;
     }
 
+    // Counted and then KEPT — see `duplicates` on `SheetParse`.
+    const fingerprint = JSON.stringify(row);
+    if (seenRow.has(fingerprint)) duplicates += 1;
+    else seenRow.add(fingerprint);
+
     rows.push(row);
     if (row.source_name) sources.add(row.source_name);
   }
@@ -759,6 +873,8 @@ export function parseLeadSheet(grid: readonly (readonly string[])[]): SheetParse
     // glance rather than something to hunt for.
     sources: [...sources].sort((a, b) => a.localeCompare(b)),
     skipped,
+    unrecognisedHeadings: unrecognised,
+    duplicates,
   };
 }
 

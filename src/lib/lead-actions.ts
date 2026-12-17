@@ -190,41 +190,62 @@ export async function setSourceReps(
     return denied("One of those reps could not be identified.");
   }
 
-  const { error: clearError } = await gate.supabase
-    .from("lead_source_reps")
-    .delete()
-    .eq("source_name", name);
+  /*
+   * ⚠ ONE RPC, BECAUSE THIS USED TO BE TWO REQUESTS AND COULD ORPHAN A SOURCE.
+   * It ran `.delete().eq("source_name", name)` and then `.insert(...)` as two
+   * separate PostgREST calls, which is two transactions. A failure between them
+   * — a dropped connection, a rep deleted underneath the screen, a policy
+   * change — left the source mapped to NOBODY: its leads invisible to every
+   * rep, while the admin read "We could not update that source's reps." and
+   * reasonably took that to mean nothing had changed. The mapping is the one
+   * thing in this module an admin builds by hand (0078 §2), so losing it
+   * silently is the worst available outcome.
+   *
+   * `set_source_reps()` (migration 0095 §B) does the delete and the insert in
+   * ONE transaction, so the mapping either moves to the new list or stays
+   * exactly as it was. CLAUDE.md's rule — a write touching more than one table
+   * goes through a Postgres function — applied here for the same reason even
+   * though it is one table twice.
+   *
+   * ⚠ STILL THE ADMIN'S OWN CLIENT, SO STILL SECURITY INVOKER UNDERNEATH. The
+   * RPC runs as them and `lead_source_reps`' admin-only write policies apply
+   * inside it; its own `is_admin()` guard and `requireAdmin()` above are the
+   * two layers that turn a policy rejection into a sentence. No service-role
+   * client, for the reason this file's header gives.
+   */
+  const { data, error } = await gate.supabase.rpc("set_source_reps", {
+    p_source: name,
+    p_rep_ids: unique,
+  });
 
-  if (clearError) {
-    logError("leads:source-reps-clear", clearError);
+  if (error) {
+    logError("leads:source-reps-set", error);
     return denied(
-      toFriendlyMessage(clearError, "We could not update that source's reps."),
+      toFriendlyMessage(error, "We could not update that source's reps."),
     );
-  }
-
-  if (unique.length > 0) {
-    const { error } = await gate.supabase.from("lead_source_reps").insert(
-      unique.map((repId) => ({ source_name: name, rep_id: repId })),
-    );
-    if (error) {
-      logError("leads:source-reps-set", error);
-      return denied(
-        toFriendlyMessage(error, "We could not update that source's reps."),
-      );
-    }
   }
 
   revalidatePath("/leads");
   revalidatePath("/leads/manage");
+
+  /*
+   * ⚠ THE COUNT THE DATABASE WROTE, NOT THE COUNT WE ASKED FOR. The RPC skips
+   * an id that is not an existing profile with `role = 'rep'` — the realistic
+   * cause being a rep deleted between this screen rendering and Save being
+   * pressed — so `unique.length` can be larger than what landed. Reporting the
+   * request rather than the result is how a message comes to say "4 reps
+   * mapped" over a table showing three.
+   */
+  const written = typeof data === "number" ? data : unique.length;
 
   return {
     error: null,
     fieldErrors: {},
     ok: true,
     message:
-      unique.length === 0
+      written === 0
         ? `No rep sees “${name}” now.`
-        : `${unique.length} ${unique.length === 1 ? "rep" : "reps"} mapped to “${name}”.`,
+        : `${written} ${written === 1 ? "rep" : "reps"} mapped to “${name}”.`,
   };
 }
 

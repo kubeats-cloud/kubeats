@@ -315,9 +315,40 @@ export function parseLeadRangeDate(value: string | null): string | null {
  * A hand-edited `?from=last+tuesday` is discarded rather than carried into the
  * panel as a date control showing nothing, and rather than silently filtering
  * every row out. Same tolerance `readLeadSort()` extends to a stale bookmark.
+ *
+ * ⚠ THE SHAPE TEST IS NOT ENOUGH, AND `?from=2026-13-45` IS THE PROOF. `ISO_DATE`
+ * is `^\d{4}-\d{2}-\d{2}$`, which that string satisfies — so it used to be
+ * accepted as a bound and compared as a STRING against real dates. On the `to`
+ * side that is merely useless (no real date in 2026 exceeds "2026-13-45", so
+ * the upper bound stops narrowing). On the `from` side it is the exact failure
+ * the comment above says this function prevents: every real date in the year
+ * sorts BELOW "2026-13-45", so every row is excluded and the screen reads "0
+ * matching leads" with nothing to say why.
+ *
+ * So the bound is also checked against the CALENDAR, by round-tripping it
+ * through the same `Date.UTC` field-by-field test `parseLeadRangeDate()` uses —
+ * which is what catches both the impossible month and the February 31st case.
+ * Pure arithmetic in UTC, no locale and no host zone, for the reason that
+ * function's header gives at length.
  */
-const readBound = (value: string | null | undefined): string =>
-  typeof value === "string" && ISO_DATE.test(value.trim()) ? value.trim() : "";
+const CALENDAR_BOUND = (value: string): boolean => {
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(5, 7));
+  const day = Number(value.slice(8, 10));
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const at = new Date(Date.UTC(year, month - 1, day));
+  return (
+    at.getUTCFullYear() === year &&
+    at.getUTCMonth() === month - 1 &&
+    at.getUTCDate() === day
+  );
+};
+
+const readBound = (value: string | null | undefined): string => {
+  if (typeof value !== "string") return "";
+  const text = value.trim();
+  return ISO_DATE.test(text) && CALENDAR_BOUND(text) ? text : "";
+};
 
 /** Whether the range is narrowing anything at all. */
 export function leadRangeActive(filters: LeadFilters): boolean {
@@ -443,6 +474,60 @@ export function filterLeads<T extends LeadFilterRow>(
     }
     return true;
   });
+}
+
+/**
+ * How many of these leads a date range is excluding because their registration
+ * date cannot be read — not because they fall outside it.
+ *
+ * ⚠ IT EXISTS TO TELL TWO IDENTICAL-LOOKING EMPTY SCREENS APART. `filterLeads()`
+ * drops a row whose `registrationDate` is blank or is not day-first whenever a
+ * range is active, and that is the only defensible answer: a row with no
+ * readable date cannot be SHOWN to be inside "1–30 November", and keeping it
+ * would put rows on a printed sheet headed with a range they are not in. But
+ * the rep sees the same "Nothing matches" either way, so "no lead registered
+ * that week" and "none of your leads has a date this parser will read" are
+ * indistinguishable — and the second is not a fact about the week, it is a fact
+ * about the export. `registration_date` is free text out of Meritto (0081),
+ * so a report author whose locale produced ISO or month-first dates makes EVERY
+ * row unreadable, and the screen would simply go blank with no explanation.
+ *
+ * ⚠ COUNTED OVER THE ROWS THE OTHER FILTERS KEEP, NOT OVER EVERYTHING. A rep
+ * who has narrowed to one source wants to know how many of THOSE have an
+ * unreadable date; counting the whole snapshot would report a number that does
+ * not correspond to anything on screen. So the categorical filters and the
+ * search are applied exactly as `filterLeads()` applies them and only the range
+ * is left out — which is why this takes the filters rather than a plain list.
+ *
+ * ⚠ ZERO WHEN NO RANGE IS SET, by construction rather than by the caller
+ * remembering: with no range the column is not being asked about, nothing is
+ * being dropped for it, and a notice saying "N dates could not be read" would
+ * be true and irrelevant. The panel renders nothing on zero.
+ *
+ * Pure, so `leads-filter.test.ts` can pin it; it reads no database and is
+ * imported by the client-side panel through this module like everything else
+ * here.
+ */
+export function leadUnreadableDateCount<T extends LeadFilterRow>(
+  leads: readonly T[],
+  filters: LeadFilters,
+): number {
+  if (!leadRangeActive(filters)) return 0;
+
+  /*
+   * The same set minus the range, obtained by running the shared filter with
+   * both bounds cleared rather than by reimplementing the categorical rules.
+   * Two copies of "which rows is this screen about" is how this count comes to
+   * disagree with the list it sits above.
+   */
+  const withoutRange = filterLeads(leads, { ...filters, from: "", to: "" });
+
+  return withoutRange.filter(
+    (lead) =>
+      parseLeadRangeDate(
+        lead[LEAD_RANGE_FIELD as keyof T] as string | null,
+      ) === null,
+  ).length;
 }
 
 /**

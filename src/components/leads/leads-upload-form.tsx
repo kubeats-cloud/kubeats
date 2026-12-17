@@ -91,6 +91,10 @@ type Parsed = {
   rows: LeadRow[];
   sources: string[];
   skipped: number;
+  /** Headings in that file that matched no column of ours. See `SheetParse`. */
+  unrecognisedHeadings: string[];
+  /** Rows identical to an earlier row in the same file. Counted, never removed. */
+  duplicates: number;
   fileName: string;
 };
 
@@ -203,8 +207,9 @@ export function LeadsUploadForm({
        * SIDE NOW. `leadUploadSchema` still enforces it on the single-request
        * path, but no single request on the staged path ever sees the whole
        * file — so without this an absurd spreadsheet would upload a slice at a
-       * time until it met 0092's 500-slice backstop, which is set to stop abuse
-       * and says so in those terms. Asked BEFORE the mask list renders, because
+       * time until it met 0092's 2,000-slice backstop (`v_max_chunks` in
+       * `lead_upload_append()`), which is set to stop abuse and says so in
+       * those terms. Asked BEFORE the mask list renders, because
        * refusing a file after the admin has ticked twenty sources is a worse
        * screen than refusing it on the way in.
        */
@@ -230,6 +235,8 @@ export function LeadsUploadForm({
           rows: parsed.rows,
           sources: parsed.sources,
           skipped: parsed.skipped,
+          unrecognisedHeadings: parsed.unrecognisedHeadings,
+          duplicates: parsed.duplicates,
           fileName: file.name,
         },
       });
@@ -422,8 +429,70 @@ export function LeadsUploadForm({
                 From {stage.parsed.fileName}
                 {stage.parsed.skipped > 0 &&
                   ` · ${stage.parsed.skipped} empty ${stage.parsed.skipped === 1 ? "row" : "rows"} skipped`}
+                {/*
+                  ⚠ COUNTED, NOT REMOVED. The snapshot mirrors the export, so
+                  two identical rows are two leads; what was wrong was that
+                  nothing said so, and an accidentally duplicated block inflated
+                  every count on every screen with no way to tell that from real
+                  volume. Beside "skipped" because it answers the same shape of
+                  question about the same file.
+                */}
+                {stage.parsed.duplicates > 0 &&
+                  ` · ${stage.parsed.duplicates} duplicate ${stage.parsed.duplicates === 1 ? "row" : "rows"}`}
               </p>
             </div>
+
+            {/*
+              ⚠ THE COLUMNS WE COULD NOT PLACE, ON THE LAST SCREEN BEFORE THE
+              IRREVERSIBLE REPLACE. This is the fix for the whole CLASS of bug
+              behind the client's "Program comes up empty after upload": a
+              heading that matches no column of ours is skipped by
+              `headerColumnsIn()`, and nothing downstream misses a field that is
+              not in `REQUIRED_COLUMNS` — so a file headed "Program" rather than
+              "Programs" imported cleanly, with that column blank in every row
+              and no error anywhere. An alias can only ever be added for a
+              spelling somebody has already been bitten by; this is what turns
+              the next unknown spelling into something the admin holding the file
+              can SEE and report, instead of a bug that surfaces weeks later as
+              "a field comes up empty".
+
+              ⚠ A WARNING, NOT A BLOCK. The Replace button below is untouched.
+              The client's exports legitimately carry columns we have no use for,
+              and this module's rule is that an upload is never refused over one
+              — see `validation/lead.ts`'s header. So it informs and gets out of
+              the way.
+
+              `warning`, not `danger`: nothing is broken, and a red panel over a
+              file that is about to import correctly would train an admin to
+              click past it.
+            */}
+            {stage.parsed.unrecognisedHeadings.length > 0 && (
+              <div className="bg-warning-subtle text-warning-subtle-foreground rounded-md px-3 py-2.5 text-sm">
+                <p className="font-medium">
+                  {stage.parsed.unrecognisedHeadings.length}{" "}
+                  {stage.parsed.unrecognisedHeadings.length === 1
+                    ? "column was"
+                    : "columns were"}{" "}
+                  not recognised and will import empty
+                </p>
+                {/*
+                  The headings VERBATIM, so they read the way the spreadsheet
+                  reads — the admin is comparing this against the file open
+                  beside them. Quoted individually rather than joined into one
+                  string so a heading with a comma in it is still legible.
+                */}
+                <p className="mt-1 text-xs">
+                  {stage.parsed.unrecognisedHeadings
+                    .map((heading) => `“${heading}”`)
+                    .join(", ")}
+                </p>
+                <p className="mt-1.5 text-xs">
+                  Everything else imports normally. If one of these is a column
+                  you need on the Leads screen, send the heading to your
+                  developer — it only needs adding to the list of names we read.
+                </p>
+              </div>
+            )}
 
             {/*
               The per-source mask, decided HERE rather than on the mapping

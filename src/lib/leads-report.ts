@@ -30,6 +30,27 @@ import { logError } from "@/lib/errors";
  * and returns groups with no database anywhere near it, which is what lets
  * `tests/unit/leads-report.test.ts` pin the grouping, the subtotals and the
  * third-payment-status case. `getLeadsReport()` is the thin read around it.
+ *
+ * ⚠ THE MAPPING TABLE IS WIDER THAN THIS REPORT, ON PURPOSE. `lead_sources_select`
+ * and `lead_source_reps_select` (0078 §4) are `is_admin() or is_team_lead() or
+ * …`, with no `supervises()` in either — so a team lead can read the WHOLE
+ * source catalogue and the whole source-to-rep mapping, including reps they do
+ * not supervise. The Leads audit raised it; it is intended and it stays.
+ *
+ * The distinction is between organisational metadata and figures. A source
+ * NAME and a rep ID are the shape of the team — who covers which channel —
+ * which every supervisor can already see on /team and which tells them nothing
+ * about any lead. The FIGURES are the scoped thing, and they are scoped one
+ * function away: `leads_report()`'s `where public.supervises(m.rep_id)` is what
+ * decides whose totals a team lead reads, and the audit confirmed it holds (a
+ * team lead saw their two reps' rows and not a third rep's). Contact detail is
+ * narrower still and is not in this shape at all.
+ *
+ * So the asymmetry is deliberate: see WHO works a source, see FIGURES only for
+ * the people you supervise, see a phone number never. Adding `supervises()` to
+ * those two policies would break the Sources tab for nobody's benefit — a team
+ * lead has no write path to the mapping either way, since every insert, update
+ * and delete policy on both tables is a bare `is_admin()`.
  */
 
 /** One row of `leads_report()`, exactly as the RPC returns it. */
