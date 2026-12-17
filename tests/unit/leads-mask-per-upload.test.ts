@@ -60,10 +60,40 @@ describe("the upload form starts every upload with nothing masked", () => {
    * ⚠ THE PROP IS GONE, NOT PASSED EMPTY. An always-empty argument is a default
    * waiting to be filled in again — the same call `6be3275` made when it
    * removed `defaultHidden` from the rep's leads table rather than passing [].
+   *
+   * ⚠ THE SIGNATURE WAS PINNED AS A LITERAL AND HAD TO BE WIDENED FOR 0096,
+   * which added `savedOverrides` — the remembered column mapping. Naming BOTH
+   * props rather than loosening to a `not.toContain` is the point: the whole
+   * value of this case is that adding a prop to this form is a decision
+   * somebody writes a sentence about, because the last prop it had made masking
+   * sticky and hid four hundred phone numbers.
+   *
+   * ⚠ AND THE TWO PROPS ARE NOT THE SAME KIND OF THING, which is why one came
+   * back while the other stayed gone. `maskedSources` was a decision about ONE
+   * UPLOAD seeded from stored state — the admin ticks who to hide, and carrying
+   * last time's answer forward meant nobody decided. `savedOverrides` is a fact
+   * about the EXPORT's column names, which does not change between uploads and
+   * is exactly the thing worth remembering; and it cannot go sticky in the same
+   * way, because every column it pre-fills is rendered on the confirm screen
+   * with a dropdown beside it, every time. `lead-header-mapping.test.ts` is
+   * where that visibility is pinned.
    */
-  it("takes no masked-sources prop at all", () => {
+  it("takes the overrides prop and still no masked-sources prop", () => {
     expect(code(upload)).not.toContain("maskedSources");
-    expect(upload).toContain("}: {\n  knownSources: string[];\n}) {");
+    expect(upload).toContain(
+      "}: {\n  knownSources: string[];\n  savedOverrides: Record<string, LeadField | null>;\n}) {",
+    );
+  });
+
+  /*
+   * ⚠ WHAT THE NEW PROP MAY NOT DO: seed a tick. The regression this file
+   * guards against is masking state coming from the server, and 0096 put a
+   * second server-sent prop in the same component — so the cheapest way for the
+   * old bug to come back is now somebody deriving a mask from the overrides.
+   */
+  it("never lets the overrides touch the mask set", () => {
+    expect(code(upload)).not.toContain("setMasked(new Set(savedOverrides");
+    expect(code(upload)).not.toMatch(/savedOverrides[^\n]*masked/i);
   });
 
   /*

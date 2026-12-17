@@ -334,6 +334,91 @@ faster. See README for both.
 
 ## Engineering notes
 
+- **A spreadsheet heading resolves to a field in four steps, and the order is
+  load-bearing.** The leads importer used to do one: look the normalised heading
+  up in `LEAD_COLUMNS` and skip anything it could not place. Nothing downstream
+  misses a field that is not in `REQUIRED_COLUMNS`, so a file headed "Program"
+  rather than "Programs" imported cleanly with that column blank in every row
+  and reported no error of any kind. 0095 printed the headings it could not
+  place; migration **0096** is the half that lets the admin holding the file fix
+  one. `resolveLeadColumns()` asks, in this order:
+
+  **exact alias (`LEAD_COLUMNS`) > saved override (`lead_header_overrides`) >
+  keyword suggestion (`suggestLeadField()`) > not imported.**
+
+  **The alias stays ahead of a stored answer, and that is not a tie-break.**
+  `identifiesLeadSheet()` picks the TAB, `findLeadHeader()` picks the ROW and
+  `REQUIRED_COLUMNS` decides whether the file is importable at all — all three
+  on the alias resolution alone. If a stored row could outrank them, a stale
+  override on "source" would make a good export unidentifiable and the admin
+  would read "couldn't find the leads sheet in that file" with nothing to
+  explain it. So an override against a heading an alias already claims is
+  refused when it is SAVED (`lead-header-actions.ts`), and the precedence makes
+  such a row inert even if one were forged in.
+
+  **A keyword match is a SUGGESTION and reaches no row until the admin agrees.**
+  `parseLeadSheet(grid, overrides)` builds rows from exact aliases and saved
+  overrides only; a `keyword` column is shown pre-filled and badged on the
+  mapping table, and is imported only once the form calls back with a confirmed
+  `plan`. An override is not a guess — somebody already answered — so it
+  resolves rows on the first pass, which is what makes a recurring export need
+  no re-mapping. `lead-header-mapping.test.ts` pins both halves against
+  `parseLeadSheet()` itself.
+
+  **GUARD_WORDS stop a qualified column claiming a primary field.** "Alternate
+  Mobile", "Parent Email" and "Counsellor Name" all contain the primary field's
+  own keyword, and mapping one to `mobile`/`email`/`name` would put somebody
+  else's contact detail in front of a rep under a heading that says it is the
+  student's — on a field the admin may have chosen to MASK. A guard blocks a
+  guarded field unless the word is one of that field's own keywords, which is
+  what lets "Counselling Status" reach `counsellor_status` while "Counsellor
+  Email" reaches nothing. The list is deliberately strict: being strict costs
+  one click, once, because the answer is remembered.
+
+  **Nothing imports invisibly and nothing drops silently.** Every column in the
+  file is a row on the confirm screen — the ones that matched perfectly
+  included — and a column going nowhere reads "Don't import" in a highlighted
+  row rather than being absent. `unrecognisedHeadings` keeps its old, narrower
+  meaning ("no exact alias") and its ten assertions; `columns` is the new
+  question and `SheetParse` carries both.
+
+  **A null `field_key` is an ANSWER, not an absence.** No row means the heading
+  has never been asked about; a row with a null field means an admin said "do
+  not import", so the screen stops flagging it. Without that, "Lead Score" is
+  re-highlighted on every upload until an admin learns to click past the panel
+  that exists to stop them.
+
+  **0096 is a CHECK, not a foreign key, and it is the one place 0026's reasoning
+  inverts.** Institute statuses became an FK because *an admin must be able to
+  extend the vocabulary*. The nineteen lead fields cannot be extended by anyone:
+  a twentieth needs a column on `public.leads`, a key in `leadRowSchema`, a
+  `->>` read in `replace_leads()` and an out-column in `my_leads()` — a
+  migration, by construction. The guard against the duplicated vocabulary is
+  0010's: 0096 §4h names all nineteen and `lead-header-mapping.test.ts` compares
+  the list against `LEAD_COLUMNS`'s values.
+
+  **The table is GLOBAL, and the write is the only door.** No `admin` column and
+  no `campus_id`: a header spelling is a property of the Meritto export, and an
+  admin has no campus anyway (FO021). The only policy is a SELECT for
+  `is_admin()`; there is no write policy at all, which is why
+  `set_lead_header_overrides()` is SECURITY **DEFINER** — the reverse of
+  `set_source_reps()` (0095 §B), which is INVOKER because its table *has*
+  admin-only write policies. It merges on the primary key in ONE statement and
+  contains no DELETE, asserted by 0096 §4g: "clear the table and insert what was
+  sent" is 0095 §B's bug with a wider blast radius, and would forget every
+  heading the system had ever been taught.
+
+  **Remembering is best-effort; importing is not.** The form saves the mapping
+  before the chunked upload and a failure warns without blocking — the admin has
+  a file to load and a mapping they have just reviewed, and refusing the import
+  over a convenience table would trade the thing they came for against a click
+  next month.
+
+  **0096 is NOT deploy-coupled, either way.** Applied early, nothing reads it.
+  Shipped early, the one read answers 42P01 and `getLeadsAdminModel()` treats
+  that as "no memory yet" — a deliberate non-fatal branch with a comment on it,
+  because the alternative is `ErrorState` over the whole Manage leads screen.
+
 - **The app and its schema ship separately, and something has to watch the gap.**
   `npm run check:schema` asks a database which column-bearing migrations it
   actually has and exits non-zero when it is behind the code. Read-only, and it

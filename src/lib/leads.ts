@@ -9,6 +9,7 @@ import { logError } from "@/lib/errors";
  * still needs the one answer to "what counts as blank".
  */
 import { distinctSorted } from "@/lib/validation/lead-filters";
+import { LEAD_FIELDS, type LeadField } from "@/lib/validation/lead";
 
 /**
  * The leads module's reads.
@@ -386,6 +387,15 @@ export interface LeadsAdminModel {
   sources: LeadSourceRow[];
   /** Active reps, for the mapping picker. */
   reps: { id: string; name: string }[];
+  /**
+   * What an admin has taught the importer about headings we do not recognise by
+   * name (migration 0096), keyed as `normaliseHeader()` produces them. A null
+   * value is a remembered "do not import".
+   *
+   * A plain object rather than a Map because it crosses the server/client
+   * boundary as a prop, and a Map does not survive serialisation.
+   */
+  headerOverrides: Record<string, LeadField | null>;
 }
 
 export type LeadsAdminResult =
@@ -427,20 +437,29 @@ export type LeadsAdminResult =
 export async function getLeadsAdminModel(): Promise<LeadsAdminResult> {
   const supabase = await createClient();
 
-  const [leads, uploadedAtRow, sources, mapping, reps] = await Promise.all([
-    supabase.rpc("lead_source_counts"),
-    supabase.rpc("last_lead_upload_at"),
-    supabase
-      .from("lead_sources")
-      .select("name, is_active, first_seen_at")
-      .order("name"),
-    supabase.from("lead_source_reps").select("source_name, rep_id"),
-    supabase
-      .from("profiles")
-      .select("id, name")
-      .eq("role", "rep")
-      .order("name"),
-  ]);
+  const [leads, uploadedAtRow, sources, mapping, reps, overrides] =
+    await Promise.all([
+      supabase.rpc("lead_source_counts"),
+      supabase.rpc("last_lead_upload_at"),
+      supabase
+        .from("lead_sources")
+        .select("name, is_active, first_seen_at")
+        .order("name"),
+      supabase.from("lead_source_reps").select("source_name, rep_id"),
+      supabase
+        .from("profiles")
+        .select("id, name")
+        .eq("role", "rep")
+        .order("name"),
+      /*
+       * ⚠ A PLAIN SELECT, NOT AN RPC, and migration 0096 is built for it: the
+       * table's only policy is a bare `is_admin()` SELECT, so this runs under
+       * the caller's own RLS exactly as the two reads above it do. A read RPC
+       * would be a second way to read one table and a second place for the
+       * admin gate to drift from the policy.
+       */
+      supabase.from("lead_header_overrides").select("normalised_header, field_key"),
+    ]);
 
   /*
    * ⚠ `uploadedAtRow.error` IS FATAL HERE, NOT SHRUGGED OFF, and that is a
@@ -452,6 +471,22 @@ export async function getLeadsAdminModel(): Promise<LeadsAdminResult> {
    * upload. An error message they can act on is better than a wrong number they
    * cannot see is wrong.
    */
+  /*
+   * ⚠ `overrides.error` IS DELIBERATELY NOT IN THIS LIST, and it is the one
+   * read here that must never be fatal. Migration 0096 is not deploy-coupled:
+   * shipped before it is applied, this select answers 42P01, and an absent
+   * overrides table means exactly what an EMPTY one means — "no memory yet".
+   * The keyword layer and the mapping table still work in full and the admin
+   * re-maps once, which is a graceful degradation; putting it in `failure`
+   * would instead render `ErrorState` over the whole Manage leads screen and
+   * take the upload with it, because of a convenience table.
+   *
+   * It is still LOGGED, so a genuine permission fault is a fact somebody can go
+   * and look at rather than an upload that silently forgets everything it was
+   * taught.
+   */
+  if (overrides.error) logError("leads:header-overrides", overrides.error);
+
   const failure =
     leads.error ??
     uploadedAtRow.error ??
@@ -513,6 +548,35 @@ export async function getLeadsAdminModel(): Promise<LeadsAdminResult> {
     else repsBySource.set(row.source_name, [row.rep_id]);
   }
 
+  /*
+   * ⚠ READ DEFENSIVELY, AND A BAD FIELD IS DROPPED RATHER THAN CARRIED. 0096's
+   * CHECK makes an unknown `field_key` impossible to insert, so this can only
+   * fire on a database whose constraint was removed by hand — and the cost of
+   * carrying one through would be a dropdown rendering a value it has no option
+   * for, which looks to the admin like the column is mapped to something and
+   * then imports nothing. `null` is left as null deliberately: it is a
+   * remembered "do not import", not a miss.
+   */
+  const allowedFields = new Set<string>(LEAD_FIELDS);
+  const headerOverrides: Record<string, LeadField | null> = {};
+  for (const row of overrides.data ?? []) {
+    const header = row.normalised_header;
+    if (typeof header !== "string" || header === "") continue;
+    const field = row.field_key;
+    if (field === null || field === undefined) {
+      headerOverrides[header] = null;
+      continue;
+    }
+    if (!allowedFields.has(field)) {
+      logError(
+        "leads:header-overrides",
+        new Error(`lead_header_overrides has an unknown field_key: ${field}`),
+      );
+      continue;
+    }
+    headerOverrides[header] = field as LeadField;
+  }
+
   return {
     ok: true,
     model: {
@@ -537,6 +601,7 @@ export async function getLeadsAdminModel(): Promise<LeadsAdminResult> {
         id: rep.id,
         name: rep.name ?? "Unnamed member",
       })),
+      headerOverrides,
     },
   };
 }

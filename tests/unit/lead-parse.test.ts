@@ -18,6 +18,7 @@ import {
   sheetIsLeadSheet,
   sliceLeadRows,
   stripLeadingBacktick,
+  suggestLeadField,
   type LeadField,
   type LeadRow,
 } from "@/lib/validation/lead";
@@ -1692,11 +1693,27 @@ const ELEVEN_ROW = [
  * somebody has already been bitten by; what closes the CLASS is that the parse
  * reports what it could not place, so the next unknown heading is visible to
  * the admin holding the file, on the screen before the irreversible replace.
+ *
+ * ⚠ `unrecognisedHeadings` STILL MEANS "NO EXACT ALIAS", AND MIGRATION 0096's
+ * KEYWORD LAYER DID NOT REDEFINE IT. That is deliberate and the cases below
+ * depend on it: this field is what decides which rows the confirm screen
+ * HIGHLIGHTS, and a heading the keyword layer can place is still a heading the
+ * alias table could not — the admin should see it, with its suggestion, and
+ * agree. "Where is every column going" is the separate question `columns`
+ * answers, and `lead-header-mapping.test.ts` is where that is pinned.
+ *
+ * ⚠ THE FIXTURE BELOW USED TO BE "Counselor Status" — the American spelling —
+ * and it was changed when the keyword layer landed. The assertion still passed
+ * (there is still no alias for it), but it had stopped being a fair example of
+ * a heading NOBODY can place: `suggestLeadField()` now resolves it to
+ * `counsellor_status`. A test whose fixture quietly stops demonstrating the
+ * thing it is named after is how a suite comes to pass while proving less than
+ * it claims, so the example is now a heading with no field behind it at all.
  */
 describe("parseLeadSheet: unrecognised headings", () => {
   it("names a heading it could not place, verbatim", () => {
     const result = parseLeadSheet([
-      [...HEADER, "Counselor Status", "Lead Score"],
+      [...HEADER, "Zyqar Flange", "Lead Score"],
       [...ELEVEN_ROW, "Contacted", "88"],
     ]);
 
@@ -1705,12 +1722,28 @@ describe("parseLeadSheet: unrecognised headings", () => {
     // VERBATIM, because the admin is comparing this against the spreadsheet
     // open beside them — the normalised form is for matching, not for showing.
     expect(result.unrecognisedHeadings).toEqual([
-      "Counselor Status",
+      "Zyqar Flange",
       "Lead Score",
     ]);
     // ⚠ AND THE UPLOAD STILL PROCEEDS. This module never refuses a file over a
     // column it has no use for; the warning informs and gets out of the way.
     expect(result.rows).toHaveLength(1);
+  });
+
+  /*
+   * ⚠ THE FIXTURE PROVES ITSELF, so it cannot rot the way "Counselor Status"
+   * did. If somebody later adds a keyword rule that happens to catch either of
+   * these, this fails here — in the file that depends on them being unplaceable
+   * — rather than leaving the case above silently demonstrating nothing.
+   */
+  it("uses examples that no layer can place, not merely no alias", () => {
+    for (const heading of ["Zyqar Flange", "Lead Score"]) {
+      expect(
+        (LEAD_COLUMNS as Record<string, string>)[normaliseHeader(heading)],
+        heading,
+      ).toBeUndefined();
+      expect(suggestLeadField(normaliseHeader(heading)), heading).toBeNull();
+    }
   });
 
   it("is empty when every heading is recognised", () => {

@@ -166,7 +166,7 @@ export const REQUIRED_COLUMNS: readonly LeadField[] = ["name", "source_name"];
  * are read by somebody comparing it against a spreadsheet, and "SOU (or
  * Source)" is what they need to see.
  */
-const CLIENT_HEADINGS: Record<LeadField, string> = {
+export const CLIENT_HEADINGS: Record<LeadField, string> = {
   name: "Registered Name",
   email: "Registered Email",
   mobile: "Registered Mobile",
@@ -291,6 +291,413 @@ export function normaliseHeader(value: string): string {
     .replace(/[:*]+$/, "")
     .trim()
     .toLowerCase();
+}
+
+/* ------------------------------------------------------------------ */
+/* Resolving a heading we do NOT recognise by name                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The nineteen fields an upload may import into, in the order the mapping
+ * dropdown offers them.
+ *
+ * ⚠ DERIVED FROM `CLIENT_HEADINGS`, NOT WRITTEN OUT. That map is
+ * `Record<LeadField, string>`, so TypeScript already forces an entry for every
+ * field — and taking the list from its keys means a twentieth field cannot
+ * exist in `LEAD_COLUMNS` and be missing from this picker. A hand-written array
+ * here would be a fourth copy of the vocabulary and the one nobody would think
+ * to update.
+ *
+ * The ORDER is `CLIENT_HEADINGS`' own, which is roughly the order the columns
+ * appear in the client's export — so an admin reading down the dropdown is
+ * reading down their own spreadsheet rather than hunting an alphabetical list.
+ */
+export const LEAD_FIELDS = Object.keys(CLIENT_HEADINGS) as LeadField[];
+
+/**
+ * The two fields that are STORED and reach no screen.
+ *
+ * `replace_leads()` writes `user_id` and `candidate_id` (migration 0081), and
+ * `my_leads()` does not return either — so a column mapped to one of them is
+ * imported, kept, and visible nowhere in the app.
+ *
+ * They are still OFFERED in the dropdown, because excluding them would be the
+ * only way for a file column to have nowhere legitimate to go, which is the
+ * silence this whole feature exists to remove. What they get instead is a
+ * label, so an admin choosing one is told what they are choosing.
+ *
+ * And they get no KEYWORD rule: see `FIELD_KEYWORDS`. A suggestion that routes
+ * data into a field no screen shows would be imported in name only.
+ */
+export const LEAD_FIELDS_STORED_ONLY: readonly LeadField[] = [
+  "user_id",
+  "candidate_id",
+];
+
+/** Where a column's field came from. Shown on the confirm screen, per column. */
+export type HeaderMatchSource = "exact" | "override" | "keyword" | "none";
+
+/**
+ * One column of the uploaded file, and what it was resolved to.
+ *
+ * ⚠ ONE ENTRY PER COLUMN, NOT PER FIELD AND NOT PER DISTINCT HEADING. This is
+ * what the confirm screen renders, and the guarantee is that every column in
+ * the file appears on it — so two columns that happen to share a heading are
+ * two rows, and a column resolved to nothing is a row reading "Don't import"
+ * rather than an absence.
+ */
+export type ResolvedColumn = {
+  /** The spreadsheet column index, so the row build can read the right cell. */
+  index: number;
+  /**
+   * The heading VERBATIM, as the sheet spells it. The admin is comparing this
+   * against the file open beside them, so it has to read the way their header
+   * reads — the same split `unrecognisedHeadings` already makes.
+   */
+  rawHeader: string;
+  /** `normaliseHeader(rawHeader)` — the key an override is stored under. */
+  normalisedHeader: string;
+  /** The field this column imports into, or null for "not imported". */
+  field: LeadField | null;
+  source: HeaderMatchSource;
+  /**
+   * The column that already took this column's field, if one did.
+   *
+   * ⚠ WHY A LOSER IS REPORTED RATHER THAN DROPPED. First-wins per field is
+   * 0078's behaviour and is correct — a sheet carrying both "SOU" and "Source"
+   * must import the leftmost rather than refusing — but until now the loser was
+   * invisible. Naming the winner lets the screen say "Registered Mobile
+   * (column C) already maps to Mobile" instead of an unexplained "Don't
+   * import", which is the difference between a decision and a mystery.
+   */
+  clashesWith: number | null;
+};
+
+/** The remembered mapping, keyed as `normaliseHeader()` produces it. */
+export type LeadHeaderOverrides = ReadonlyMap<string, LeadField | null>;
+
+/**
+ * The words that mean a field, for a heading no alias claims.
+ *
+ * ⚠ A SUGGESTION LAYER, NEVER AN AUTO-APPLY. Nothing here reaches a stored row
+ * without passing through the mapping table on the confirm screen, where it is
+ * badged "suggested" and carries an open dropdown. That is the whole bargain:
+ * the matcher is allowed to guess because a wrong guess is always catchable
+ * before the irreversible Replace.
+ *
+ * `any` — at least one token must hit. `all` — every listed group must hit, so
+ * `form_initiated` needs both a form-ish word AND a started-ish word.
+ * `not` — a blocker kills the match outright.
+ *
+ * ⚠ `guarded` MARKS THE THREE FIELDS A QUALIFIER CAN STEAL. "Alternate
+ * Mobile", "Parent Email" and "Counsellor Name" all contain the primary field's
+ * own keyword, and mapping any of them to the primary field would put the wrong
+ * person's contact detail in front of a rep under a column header that says it
+ * is the lead's. So a guard word (see `GUARD_WORDS`) blocks a guarded field
+ * unless that word is one of the field's own keywords — which is what lets
+ * "Counselling Status" reach `counsellor_status` while "Counsellor Email"
+ * reaches nothing at all.
+ *
+ * ⚠ NO RULE FOR `user_id` OR `candidate_id`, deliberately. Both keep their
+ * exact aliases and both stay in the dropdown, but the suggestion layer never
+ * routes a column into a field no screen shows — "Lead ID" auto-filling
+ * `candidate_id` would be data imported in name only.
+ *
+ * ⚠ TWO OF THE BLOCKERS BELOW ONLY EXIST BECAUSE THE BATTERY FOUND THEM.
+ * `person` on `mobile` ("Contact Person" is a human, not a number) and the
+ * contact words on `verification_status` ("Email Verified" is a field-level
+ * flag, not the lead's overall verification status) were both wrong on the
+ * first run of `tests/unit/lead-header-mapping.test.ts`. That is the argument
+ * for the battery being a test file rather than a comment.
+ */
+type KeywordRule = {
+  field: LeadField;
+  guarded?: true;
+  any: readonly string[];
+  all?: readonly (readonly string[])[];
+  not?: readonly string[];
+};
+
+const FIELD_KEYWORDS: readonly KeywordRule[] = [
+  {
+    field: "mobile",
+    guarded: true,
+    any: ["mobile", "phone", "contact", "cell", "msisdn"],
+    not: ["code", "country", "email", "verified", "verification", "person"],
+  },
+  {
+    field: "email",
+    guarded: true,
+    any: ["email", "mail", "emailid"],
+    not: ["verified", "verification", "otp"],
+  },
+  {
+    field: "name",
+    guarded: true,
+    any: ["name"],
+    not: [
+      "source", "program", "programme", "course", "file", "user", "login",
+      "company", "institute", "college", "school", "city", "state", "status",
+      "campaign",
+    ],
+  },
+  {
+    field: "counsellor_name",
+    any: ["counsellor", "counselor", "counselling", "counseling"],
+    all: [["name"]],
+  },
+  {
+    field: "counsellor_status",
+    any: ["counsellor", "counselor", "counselling", "counseling"],
+    all: [["status", "stage", "state", "disposition"]],
+  },
+  {
+    field: "programs",
+    any: [
+      "program", "programs", "programme", "programmes", "course", "courses",
+      "stream", "specialisation", "specialization", "branch",
+    ],
+    not: ["fee", "fees", "duration", "code"],
+  },
+  {
+    field: "payment_status",
+    any: ["payment", "fee", "fees", "paid"],
+    not: [
+      "mode", "method", "amount", "date", "id", "link", "ref", "reference",
+      "gateway", "txn", "transaction", "plan",
+    ],
+  },
+  {
+    field: "admission_status",
+    any: ["admission", "admitted", "enrolment", "enrollment", "enrolled"],
+    not: ["date", "year", "number", "no", "id"],
+  },
+  {
+    field: "verification_status",
+    any: ["verification", "verified", "verify"],
+    not: ["date", "by", "email", "mobile", "phone", "otp", "document", "kyc"],
+  },
+  {
+    field: "exam_given",
+    any: ["exam", "test", "entrance"],
+    not: ["date", "centre", "center", "city", "score", "marks", "name", "id"],
+  },
+  {
+    field: "interview_given",
+    any: ["interview"],
+    not: ["date", "time", "slot", "panel", "by", "link"],
+  },
+  {
+    field: "form_initiated",
+    any: ["form", "application"],
+    all: [["initiated", "started", "start", "began", "begun", "initiation"]],
+  },
+  {
+    field: "application_id",
+    any: ["application", "app", "form"],
+    all: [["id", "no", "number", "code", "ref", "reference"]],
+  },
+  {
+    field: "registration_date",
+    /*
+     * "registation" is the CLIENT'S OWN MISSPELLING and is in here for the same
+     * reason it is in `LEAD_COLUMNS`: their report builder emits it, we do not
+     * own the spelling, and a variant of it ("Registation Date (Lead)") should
+     * resolve without anybody having to add a twenty-fifth alias.
+     */
+    any: [
+      "registration", "registation", "registered", "register", "reg",
+      "created", "signup", "enquiry", "lead",
+    ],
+    all: [["date", "on", "at", "datetime", "timestamp"]],
+  },
+  {
+    field: "source_name",
+    any: ["source", "sou", "utm", "campaign", "channel", "medium"],
+    not: ["id", "date", "detail", "details", "sub"],
+  },
+  { field: "city", any: ["city", "town"], not: ["id", "code"] },
+  {
+    field: "state",
+    any: ["state", "province"],
+    not: ["id", "code", "payment", "admission", "verification"],
+  },
+];
+
+/**
+ * The qualifiers that stop a column claiming a PRIMARY field.
+ *
+ * Every one of these says the column is about somebody or something OTHER than
+ * the lead: a parent, a counsellor, an agent, a second number, an office line.
+ * A rep looking at the Phone column must be looking at the student's phone.
+ *
+ * ⚠ "whatsapp" IS IN HERE AND THAT IS THE CONSERVATIVE CALL, not an oversight.
+ * A WhatsApp number probably IS the lead's mobile, and a looser list would
+ * suggest it. It is guarded anyway because a wrong auto-suggestion on a MASKED
+ * field is the expensive direction — and the memory means an admin who maps it
+ * once is never asked again. The guards can afford to be strict precisely
+ * because being strict costs one click, once.
+ */
+const GUARD_WORDS = new Set([
+  "alternate", "alternative", "alt", "secondary", "second", "other", "another",
+  "spare", "parent", "parents", "guardian", "father", "fathers", "mother",
+  "mothers", "family", "counsellor", "counselor", "counselling", "counseling",
+  "agent", "referrer", "referral", "referred", "staff", "employee", "owner",
+  "assigned", "emergency", "office", "official", "whatsapp", "telegram",
+  "landline", "work", "spouse", "sibling", "friend", "school", "college",
+  "institute", "previous", "old", "backup", "cc", "alias", "nominee",
+]);
+
+/**
+ * A normalised heading, split into the words a rule matches against.
+ *
+ * Split on anything that is not a letter or a digit, so "Mobile/Phone",
+ * "Phone (Primary)", "E-mail" and "Phone No." all reduce to the same tokens as
+ * their spaced equivalents. `normaliseHeader()` has already lower-cased and
+ * collapsed whitespace, so this only has to deal with punctuation.
+ */
+function headerTokens(normalised: string): Set<string> {
+  return new Set(normalised.split(/[^a-z0-9]+/).filter(Boolean));
+}
+
+/**
+ * The field a heading MEANS, when no alias claims it by name.
+ *
+ * Returns null — never a guess — when nothing matches, when a guard blocks a
+ * primary field, or when two fields tie on specificity. A tie is deliberately
+ * not broken: two equally plausible answers is exactly the case the admin
+ * should be shown rather than decided for.
+ *
+ * Specificity is the number of required groups a rule satisfied, so
+ * `counsellor_name` ("counsellor" AND "name", two groups) beats `name`
+ * ("name", one group) on "Counselor Name" without either needing to know the
+ * other exists.
+ */
+export function suggestLeadField(normalisedHeader: string): LeadField | null {
+  const tokens = headerTokens(normalisedHeader);
+  if (tokens.size === 0) return null;
+
+  let best = 0;
+  let winner: LeadField | null = null;
+  let tied = false;
+
+  for (const rule of FIELD_KEYWORDS) {
+    if (rule.guarded) {
+      const own = new Set([...rule.any, ...(rule.all ?? []).flat()]);
+      let blocked = false;
+      for (const token of tokens) {
+        if (GUARD_WORDS.has(token) && !own.has(token)) blocked = true;
+      }
+      if (blocked) continue;
+    }
+
+    if (rule.not?.some((token) => tokens.has(token))) continue;
+    if (!rule.any.some((token) => tokens.has(token))) continue;
+    if (rule.all && !rule.all.every((group) => group.some((t) => tokens.has(t)))) {
+      continue;
+    }
+
+    const score = 1 + (rule.all?.length ?? 0);
+    if (score > best) {
+      best = score;
+      winner = rule.field;
+      tied = false;
+    } else if (score === best) {
+      tied = true;
+    }
+  }
+
+  return tied ? null : winner;
+}
+
+/**
+ * Every column of a header row, resolved to a field.
+ *
+ * ⚠ THE PRECEDENCE, AND THE ORDER IS LOAD-BEARING:
+ *
+ *   1. EXACT alias (`LEAD_COLUMNS`)
+ *   2. SAVED OVERRIDE (what an admin answered last time)
+ *   3. KEYWORD suggestion
+ *   4. nothing — shown as "Don't import"
+ *
+ * The alias stays FIRST, ahead of a stored answer, and that is not an arbitrary
+ * tie-break. Three things run on the alias resolution and only on it —
+ * `identifiesLeadSheet()` picks the TAB, `findLeadHeader()` picks the ROW, and
+ * `REQUIRED_COLUMNS` decides whether the file can be imported at all. If a
+ * stored row could outrank them, a stale override on "source" would make a
+ * perfectly good export unidentifiable and the admin would read "couldn't find
+ * the leads sheet in that file" with nothing on screen to say why. An override
+ * for a heading an alias already claims is refused when it is SAVED
+ * (`lead-header-actions.ts`), so this precedence and that refusal are two
+ * statements of one rule.
+ *
+ * ⚠ AN OVERRIDE OF `null` IS AN ANSWER, NOT A MISS. It means an admin looked at
+ * this heading and said "do not import it", so the column resolves to nothing
+ * with `source: "override"` — and the screen can therefore stop flagging it,
+ * which is the difference between memory and a panel somebody learns to click
+ * past. A heading with NO row at all is a different thing and still falls
+ * through to the keyword layer.
+ *
+ * ⚠ FIRST-WINS PER FIELD, ACROSS ALL THREE SOURCES. A sheet carrying both "SOU"
+ * and "Source" must import the leftmost rather than refusing — 0078's rule,
+ * pinned by `lead-parse.test.ts` — so a column whose field is already taken
+ * resolves to null and records WHICH column took it. Nothing is silently
+ * dropped: the loser is a row on the confirm screen that can say why.
+ *
+ * A blank heading cell is skipped entirely. It is the spanned half of a merged
+ * heading or trailing emptiness, not a column anybody is mapping, and putting
+ * an unnameable row in the table would be noise over a file that imports
+ * perfectly.
+ */
+export function resolveLeadColumns(
+  headerRow: readonly string[],
+  overrides: LeadHeaderOverrides = new Map(),
+): ResolvedColumn[] {
+  const resolved: ResolvedColumn[] = [];
+  const takenBy = new Map<LeadField, number>();
+
+  headerRow.forEach((raw, index) => {
+    const rawHeader = (raw ?? "").trim();
+    if (rawHeader === "") return;
+
+    const normalisedHeader = normaliseHeader(raw);
+    if (normalisedHeader === "") return;
+
+    const exact = (LEAD_COLUMNS as Record<string, LeadField>)[normalisedHeader];
+
+    let field: LeadField | null = null;
+    let source: HeaderMatchSource = "none";
+
+    if (exact) {
+      field = exact;
+      source = "exact";
+    } else if (overrides.has(normalisedHeader)) {
+      field = overrides.get(normalisedHeader) ?? null;
+      source = "override";
+    } else {
+      const suggested = suggestLeadField(normalisedHeader);
+      if (suggested) {
+        field = suggested;
+        source = "keyword";
+      }
+    }
+
+    let clashesWith: number | null = null;
+    if (field !== null) {
+      const already = takenBy.get(field);
+      if (already !== undefined) {
+        clashesWith = already;
+        field = null;
+        source = "none";
+      } else {
+        takenBy.set(field, index);
+      }
+    }
+
+    resolved.push({ index, rawHeader, normalisedHeader, field, source, clashesWith });
+  });
+
+  return resolved;
 }
 
 /* ------------------------------------------------------------------ */
@@ -655,6 +1062,23 @@ export type SheetParse =
        */
       unrecognisedHeadings: string[];
       /**
+       * EVERY column in the file, in file order, with what it resolved to.
+       *
+       * ⚠ THIS IS THE "NOTHING IMPORTS INVISIBLY" GUARANTEE, and it is a
+       * different question from `unrecognisedHeadings` above rather than a
+       * replacement for it. That field answers "which headings matched no ALIAS"
+       * and is what decides which rows the confirm screen highlights. This one
+       * answers "where is every column going", including the ones that
+       * matched perfectly — so the screen can show the whole file and an
+       * unmapped column is a visible row reading "Don't import" rather than an
+       * absence nobody can see.
+       *
+       * Read off the SAME header row the fields were taken from, so it cannot
+       * describe a different line than the one that was parsed — the rule
+       * `unrecognisedHeadings` already follows and for the same reason.
+       */
+      columns: ResolvedColumn[];
+      /**
        * How many rows were byte-identical to an earlier row in the same file.
        *
        * ⚠ COUNTED, NEVER REMOVED. The snapshot mirrors the export, and
@@ -761,7 +1185,35 @@ export function sheetIsLeadSheet(grid: readonly (readonly string[])[]): boolean 
  * were. The count is reported so the admin sees that something was dropped
  * rather than wondering why 489 rows became 480.
  */
-export function parseLeadSheet(grid: readonly (readonly string[])[]): SheetParse {
+export function parseLeadSheet(
+  grid: readonly (readonly string[])[],
+  /**
+   * What an admin has already taught us about headings we do not recognise by
+   * name, keyed as `normaliseHeader()` produces them. Read at confirm time from
+   * `public.lead_header_overrides` (migration 0096).
+   *
+   * Defaulted, so every existing caller — the upload form and three test files
+   * — keeps working unchanged, and so a database that has not had 0096 applied
+   * yet simply resolves by alias and keyword as it would have done anyway.
+   */
+  overrides: LeadHeaderOverrides = new Map(),
+  /**
+   * The mapping the ADMIN CONFIRMED, column index to field, used to build the
+   * rows.
+   *
+   * ⚠ ABSENT MEANS "ONLY WHAT RESOLVED BY ITSELF", AND THAT IS THE WHOLE
+   * SUGGESTION/AUTO-APPLY DISTINCTION. On the first parse there is no confirmed
+   * mapping, so the rows are built from the EXACT aliases and the SAVED
+   * OVERRIDES alone — both of which are facts somebody has already established.
+   * A keyword match is a guess, and a guess does not reach a row until it has
+   * been shown on the confirm screen and left or changed. The form then calls
+   * this again with the admin's final map, and THAT is what Replace uploads.
+   *
+   * `null` in the map means "do not import this column", which is how the
+   * screen's "Don't import" travels back in.
+   */
+  plan?: ReadonlyMap<number, LeadField | null>,
+): SheetParse {
   const header = findLeadHeader(grid);
 
   if (!header) {
@@ -772,9 +1224,19 @@ export function parseLeadSheet(grid: readonly (readonly string[])[]): SheetParse
     };
   }
 
-  const { index: headerIndex, columns } = header;
+  /*
+   * ⚠ `aliasColumns` IS THE EXACT-ALIAS RESOLUTION AND NOTHING ELSE, and the
+   * two checks below must keep running on it rather than on the fuller
+   * resolution further down. `findLeadHeader()` chose this row — and
+   * `readSheetGrid()` chose this SHEET — by asking `LEAD_COLUMNS` alone, so
+   * answering "can this file be imported?" from a map that an override or a
+   * keyword guess had contributed to would mean the sheet was chosen on one
+   * rule and judged on another. That is how a reader ends up importing the row
+   * below the one it matched.
+   */
+  const { index: headerIndex, columns: aliasColumns } = header;
 
-  const present = new Set(columns.values());
+  const present = new Set(aliasColumns.values());
   const missing = REQUIRED_COLUMNS.filter((field) => !present.has(field));
   if (missing.length > 0) {
     return {
@@ -814,6 +1276,39 @@ export function parseLeadSheet(grid: readonly (readonly string[])[]): SheetParse
     unrecognised.push(text);
   });
 
+  /*
+   * ⚠ EVERY COLUMN, RESOLVED — the confirm screen's whole input. Built off the
+   * SAME header row as the sweep above, so the two cannot describe different
+   * lines.
+   */
+  const resolvedColumns = resolveLeadColumns(grid[headerIndex] ?? [], overrides);
+
+  /*
+   * ⚠ WHAT THE ROWS ARE ACTUALLY BUILT FROM, and the branch is the
+   * suggestion/auto-apply line this whole feature turns on.
+   *
+   * With a confirmed `plan` — the form calls back with one once the admin has
+   * seen the mapping table — the rows are built from exactly what is on that
+   * screen, a "Don't import" (null) included. Without one, only the columns
+   * that resolved BY THEMSELVES contribute: an exact alias, or an override an
+   * admin wrote down on a previous upload. A `keyword` column is deliberately
+   * left out of the first pass, because a guess that silently populated a
+   * column would be the very failure mode this replaces, just pointing the
+   * other way.
+   */
+  const fieldByColumn = new Map<number, LeadField>();
+  if (plan) {
+    for (const [column, field] of plan) {
+      if (field !== null) fieldByColumn.set(column, field);
+    }
+  } else {
+    for (const column of resolvedColumns) {
+      if (column.field !== null && column.source !== "keyword") {
+        fieldByColumn.set(column.index, column.field);
+      }
+    }
+  }
+
   const rows: LeadRow[] = [];
   const sources = new Set<string>();
   let skipped = 0;
@@ -822,9 +1317,12 @@ export function parseLeadSheet(grid: readonly (readonly string[])[]): SheetParse
    * differ only in trailing whitespace, or in a leading backtick, ARE the same
    * lead once `cell` has normalised them — and it is the normalised form that
    * reaches the database, so that is the form a duplicate has to be judged in.
-   * `JSON.stringify` over an object built from `columns` in map order gives the
-   * same key ordering for every row of one file, which is what makes the
-   * comparison sound; it is not a cross-file identity and is never stored.
+   * `JSON.stringify` over an object built from `fieldByColumn` in map order
+   * gives the same key ordering for every row of one file, which is what makes
+   * the comparison sound; it is not a cross-file identity and is never stored.
+   * (It is therefore not stable across a RE-MAP either — change a column's
+   * field and the count is recomputed from the new shape, which is correct: two
+   * rows identical under one mapping need not be identical under another.)
    */
   const seenRow = new Set<string>();
   let duplicates = 0;
@@ -832,7 +1330,7 @@ export function parseLeadSheet(grid: readonly (readonly string[])[]): SheetParse
   for (let index = headerIndex + 1; index < grid.length; index += 1) {
     const raw = grid[index];
     const values: Record<string, unknown> = {};
-    for (const [column, field] of columns) values[field] = raw[column] ?? "";
+    for (const [column, field] of fieldByColumn) values[field] = raw[column] ?? "";
 
     const parsed = leadRowSchema.safeParse(values);
     // Unreachable in practice — every field is `unknown` and transforms rather
@@ -874,6 +1372,7 @@ export function parseLeadSheet(grid: readonly (readonly string[])[]): SheetParse
     sources: [...sources].sort((a, b) => a.localeCompare(b)),
     skipped,
     unrecognisedHeadings: unrecognised,
+    columns: resolvedColumns,
     duplicates,
   };
 }

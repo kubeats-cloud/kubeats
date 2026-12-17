@@ -154,6 +154,23 @@ const PROBES = [
    * institute_statuses_select and status_fields_select were rewritten.
    */
   { id: "0086", table: "institute_statuses", column: "is_global", needs: true },
+  /*
+   * The leads importer's remembered column mapping (0096).
+   *
+   * ⚠ `needs: false`, AND IT IS THE FIRST PROBE IN THIS LIST THAT IS, which is
+   * worth a sentence. 0096 is deliberately NOT deploy-coupled: the one read of
+   * this table in `getLeadsAdminModel()` is non-fatal by design, so a build
+   * shipped ahead of the migration behaves exactly as it did before — every
+   * column is still listed on the confirm screen, the keyword layer still
+   * suggests, and the admin maps once instead of never. Reporting that as a
+   * blocking gap would be crying wolf.
+   *
+   * It is probed at all because the degraded mode is SILENT from the outside:
+   * the only symptom is an admin re-mapping the same spreadsheet every month,
+   * which nobody connects to a missing migration. A line in this report is how
+   * that becomes a fact somebody can act on.
+   */
+  { id: "0096", table: "lead_header_overrides", column: "field_key", needs: false },
 ];
 
 /*
