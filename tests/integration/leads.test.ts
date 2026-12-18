@@ -4421,6 +4421,150 @@ suite("0095 leads A1 fixes", () => {
   });
 
   /* ---------------------------------------------------------------- */
+  /* 0097 — the same resolution, done once instead of per row           */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * ⚠ WHAT CHANGED AND WHAT DID NOT. 0097 replaced 0095 §D's per-row scalar
+   * subquery with one materialized read of `lead_sources` and a LEFT JOIN,
+   * because the subquery ran twice per lead row — each time seq-scanning the
+   * catalogue under its own RLS — and an 80,000-row upload outlived the API
+   * gateway and rolled back with nothing landed.
+   *
+   * Every §D guarantee above is unchanged and is still asserted up there. What
+   * is asserted HERE is only what the new SHAPE could get wrong and the old one
+   * structurally could not, which is why these are not duplicates:
+   *
+   *   - a join can DOUBLE a row where a scalar subquery would have RAISED;
+   *   - an INNER join would silently DROP what a subquery returned NULL for;
+   *   - the catalogue is now read ONCE, so it has to be read LATE ENOUGH to
+   *     see a source this very upload introduced.
+   *
+   * None of these can be caught by a totals check that happens to agree with
+   * itself, so each one is pinned by a count that would move if it broke.
+   */
+  describe("0097 the set-based source resolution", () => {
+    const NEW_SOURCE = `${tag} Source Gamma`;
+
+    /**
+     * ⚠ THE CATALOGUE IS READ AFTER THE SOURCES ARE LEARNED, NOT BEFORE.
+     * §2b inserts a brand-new source and §2d resolves against the catalogue; in
+     * 0095 that was a subquery evaluated per row, so lateness was free. Now it
+     * is ONE read, and if it were hoisted or taken from a snapshot predating
+     * §2b, every row of a newly-introduced source would resolve to NULL and
+     * land in Unassigned — a receipt that still totals correctly and an upload
+     * where nobody can see the new source's leads.
+     */
+    it("resolves a source it learned during this same upload", async () => {
+      const receipt = await replace([
+        { source_name: NEW_SOURCE, name: "Gamma one", mobile: "9000000041" },
+        // The SAME new source, spelled differently, in the same payload: §2b
+        // stores one row and both must resolve to it.
+        { source_name: NEW_SOURCE.toUpperCase(), name: "Gamma two", mobile: "9000000042" },
+      ]);
+
+      expect(receipt.total).toBe(2);
+      expect(receipt.new_sources).toBe(1);
+      // ⚠ ZERO. One unassigned row here would be the hoisted-catalogue bug.
+      expect(receipt.unassigned).toBe(0);
+
+      const stored = await admin
+        .from("leads")
+        .select("name, source_name")
+        .eq("source_name", NEW_SOURCE);
+      expect(stored.error).toBeNull();
+      expect(
+        (stored.data as { name: string }[]).map((row) => row.name).sort(),
+      ).toEqual(["Gamma one", "Gamma two"]);
+    });
+
+    /**
+     * ⚠ ONE ROW IN, ONE ROW OUT. `lead_sources_name_ci_idx` is what makes the
+     * catalogue key unique and so makes the join one-to-at-most-one. If that
+     * index were ever dropped, a collision would emit each lead TWICE —
+     * silently, with a receipt that agrees with itself — where 0095's scalar
+     * subquery would have raised "more than one row returned". Many rows on one
+     * source is the shape that would show it.
+     */
+    it("writes each row exactly once, however many share a source", async () => {
+      const rows = Array.from({ length: 40 }, (_, index) => ({
+        source_name: index % 2 === 0 ? A1_SOURCE_A : A1_SOURCE_A.toUpperCase(),
+        name: `Dup check ${String(index).padStart(2, "0")}`,
+        mobile: `90000001${String(index).padStart(2, "0")}`,
+      }));
+
+      const receipt = await replace(rows);
+      expect(receipt.total).toBe(40);
+
+      const stored = await admin
+        .from("leads")
+        .select("name")
+        .like("name", "Dup check %");
+      expect(stored.error).toBeNull();
+      expect(stored.data ?? []).toHaveLength(40);
+
+      // And the snapshot holds nothing else: the delete still ran.
+      const all = await admin.from("leads").select("id");
+      expect(all.error).toBeNull();
+      expect(all.data ?? []).toHaveLength(40);
+    });
+
+    /**
+     * ⚠ LEFT, NOT INNER, AND IN ONE PAYLOAD WITH A MATCHED ROW. §D already
+     * checks a blank source alone; what an inner join would break is the MIX —
+     * the matched rows import, the unmatched ones vanish, and the receipt
+     * quietly reports fewer leads than the file held.
+     */
+    it("keeps matched and unmatched rows in the same upload", async () => {
+      const receipt = await replace([
+        { source_name: A1_SOURCE_A, name: "Matched", mobile: "9000000051" },
+        { source_name: "   ", name: "Blank", mobile: "9000000052" },
+        { name: "Absent", mobile: "9000000053" },
+      ]);
+
+      expect(receipt.total).toBe(3);
+      expect(receipt.unassigned).toBe(2);
+
+      const stored = await admin.from("leads").select("name, source_name");
+      expect(stored.error).toBeNull();
+      const rows = stored.data as { name: string; source_name: string | null }[];
+      expect(rows).toHaveLength(3);
+      expect(rows.find((row) => row.name === "Blank")?.source_name).toBeNull();
+      expect(rows.find((row) => row.name === "Absent")?.source_name).toBeNull();
+      expect(rows.find((row) => row.name === "Matched")?.source_name).toBe(A1_SOURCE_A);
+    });
+
+    /**
+     * ⚠ A NULL TICK IS "NOT MASKED", NOT AN ERROR. 0095 computed the flag with
+     * `... in (select ... from unnest(v_masked))`, which yields NULL rather
+     * than false when a tick is itself null — and `leads.masked` is NOT NULL,
+     * so one null in the array failed the whole upload from inside the insert
+     * with a 23502 no admin could act on. 0097's `exists` yields false.
+     *
+     * No caller sends one today (`p_masked_sources` comes from a zod-validated
+     * list of strings), so this pins an edge rather than a live bug — and pins
+     * it in the direction where a bad tick costs nothing instead of costing the
+     * upload.
+     */
+    it("survives a null among the mask ticks, and still masks the real one", async () => {
+      const receipt = await replace(
+        [
+          { source_name: A1_SOURCE_A, name: "Hide me", mobile: "9000000061", email: "hide@example.test" },
+          { source_name: A1_SOURCE_B, name: "Show me", mobile: "9000000062", email: "show@example.test" },
+        ],
+        [null as unknown as string, A1_SOURCE_A],
+      );
+      expect(receipt.total).toBe(2);
+
+      const stored = await admin.from("leads").select("name, masked");
+      expect(stored.error).toBeNull();
+      const rows = stored.data as { name: string; masked: boolean }[];
+      expect(rows.find((row) => row.name === "Hide me")?.masked).toBe(true);
+      expect(rows.find((row) => row.name === "Show me")?.masked).toBe(false);
+    });
+  });
+
+  /* ---------------------------------------------------------------- */
   /* §E — lead_program_names past the 1,000-row cap                     */
   /* ---------------------------------------------------------------- */
 

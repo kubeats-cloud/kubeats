@@ -383,6 +383,73 @@ faster. See README for both.
   ~60s gateway cut the admin sees an error from a commit that succeeds) and is
   the operator's call, recorded rather than reversed.
 
+- **`replace_leads()` resolves a source ONCE PER CATALOGUE ROW, never once per
+  lead.** This is the paragraph to read before touching that function, because
+  the shape that reads most naturally is the one that broke it.
+
+  0095 §D made source identity case-insensitive and wrote the resolution as a
+  correlated scalar subquery — `(select s.name from public.lead_sources s where
+  lower(btrim(s.name)) = lower(btrim(p.raw_source)))` — in the insert's select
+  list. As SQL that is one lookup. As a PLAN it is a SubPlan run once per lead
+  row, and **twice** per row, because `resolved` was referenced again inside the
+  `masked` expression, which is what stopped the planner pulling the sublink up
+  into a join at all. Each execution seq-scanned `lead_sources` **under its own
+  RLS policy**, whose USING clause calls `is_admin()` and `is_team_lead()` per
+  catalogue row. At 80,000 rows and seven sources that is 160,000 scans and
+  roughly 1.1 million SECURITY DEFINER calls to answer a question with five
+  distinct answers.
+
+  **The symptom was an upload that failed and left nothing behind.** The
+  client's ~80,000-row export outlived the API gateway's ~60s cut, the
+  transaction ROLLED BACK, and the admin read an error with nothing to act on.
+  A 79,000-row file had committed cleanly the day before 0095 shipped.
+
+  **`statement_timeout` is not the limit and raising it does not help.** The
+  database was already allowed 120s; the gateway never waits that long. 0097 §3
+  formalises the 120s hand-ALTER and §4 is what actually fixes this — two
+  separate things in one file, named separately.
+
+  **0097 §4: one materialized read, then a join.** `catalogue` is a
+  `with ... as materialized` CTE that reads `lead_sources` exactly once, folds
+  each name to `lower(btrim(name))` and decides the mask flag per SOURCE; the
+  insert LEFT JOINs the parsed rows against it. Per lead row the work is one
+  fold and one hash probe — no subquery, no catalogue scan, no RLS evaluation,
+  no function call. Measured locally at 80,000 rows, steady state:
+  **13.9s → 2.4s** end to end, the insert itself **13.2s → 1.6s**. The number is
+  local I/O and is not the client's; what matters is that the resolution's cost
+  is now bounded by how many SOURCES exist rather than by how many ROWS were
+  uploaded, so it cannot grow with the file again.
+
+  - **`as materialized` is load-bearing, not decoration.** Postgres inlines a
+    CTE referenced once, and inlined the planner is free to push `lead_sources`
+    back under the join and re-evaluate its RLS per probe — which is the bug.
+  - **`lead_sources_name_ci_idx` is now load-bearing for CORRECTNESS.** The
+    scalar subquery RAISED if two catalogue rows folded to one key; a LEFT JOIN
+    would instead emit the lead row TWICE and silently double the snapshot. The
+    unique index over `lower(btrim(name))` is the only thing making
+    `catalogue.key` unique. 0097 §5i asserts it, which is a stronger reason than
+    the storage-hygiene one 0095 gave it.
+  - **LEFT, never INNER.** An unmatched row — blank source, or one nothing holds
+    — must still import, into the admin-only Unassigned bucket. An inner join
+    would silently DROP every blank-source lead.
+  - **The catalogue is read AFTER §2b has inserted**, so a source this very
+    upload introduces resolves on this very upload. §2b itself is untouched,
+    byte for byte: its `not exists` is over the DISTINCT sources, five rows, not
+    eighty thousand.
+  - **Nothing behavioural moved.** Case-insensitive matching, first-spelling-
+    wins, the mask folded on both sides, the EXCLUSIVE lock, add-only sources,
+    the full-replace delete, nineteen columns and the
+    `{total, unassigned, new_sources}` receipt are all unchanged and all still
+    asserted. The one difference is strictly safer: a NULL among the mask ticks
+    now reads as "not masked" instead of failing the insert with 23502.
+
+  **The rule this leaves behind: nothing in `replace_leads()` may do per-row
+  work that touches another table.** There is no user trigger on `public.leads`
+  — 0097 §5j asserts there is still none, because anything attached there fires
+  once per uploaded row on this exact path. `leads_source_fk` does fire per row
+  and stays: it is a real foreign key, it predates all of this, and removing it
+  would trade a correctness guarantee for about a second.
+
 - **The app and its schema ship separately, and something has to watch the gap.**
   `npm run check:schema` asks a database which column-bearing migrations it
   actually has and exits non-zero when it is behind the code. Read-only, and it

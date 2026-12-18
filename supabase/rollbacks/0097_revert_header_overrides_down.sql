@@ -1,13 +1,30 @@
 -- =============================================================================
 -- KUbeats - DOWN migration 0097
 --
--- Puts 0096 back and puts the commit's statement_timeout back to 55s. Three
--- effects, mirroring 0097's three, in the reverse order:
+-- Puts 0096 back, puts the commit's statement_timeout back to 55s, and puts
+-- 0095 section D's per-row source resolution back. Four effects, mirroring
+-- 0097's four, in the reverse order:
 --
 --   public.lead_header_overrides              - RECREATED (0096's definition)
 --   public.set_lead_header_overrides(jsonb)   - RECREATED (0096's definition)
 --   public.lead_upload_commit(uuid, text[])   - REPLACED: statement_timeout
 --                                               '120s' -> '55s', body identical
+--   public.replace_leads(jsonb, text[])       - REPLACED: back to 0095 section
+--                                               D's body, byte for byte
+--
+-- ⚠ SECTION 5 RESTORES A KNOWN BREAKAGE, AND THAT IS WHAT A ROLLBACK IS FOR.
+-- 0097 section 4 is the reason the client's ~80,000-row export lands at all:
+-- 0095's resolution ran a correlated scalar subquery once per lead row - twice,
+-- after inlining - each one seq-scanning public.lead_sources under its own RLS.
+-- Locally that was 14.81s against 2.44s end to end, and on the client's stack it
+-- was past the API gateway's ~60s cut, so the transaction rolled back and no
+-- row landed. Running this file puts that back.
+--
+-- So: ROLL BACK SECTIONS 1-4 AND LEAVE SECTION 5 OUT unless the rewrite is
+-- itself what you are backing out of. The four effects are independent - 0097's
+-- own header says section 4 is not deploy-coupled in either direction - and
+-- this file is deliberately written so that stopping before section 5 is a
+-- sensible thing to do rather than a half-finished state.
 --
 -- ⚠ THE SCHEMA COMES BACK, THE DATA DOES NOT. 0097 dropped the table, and a
 -- dropped table takes its rows with it - this file creates an EMPTY one. Every
@@ -40,11 +57,13 @@
 -- `public.lead_source_reps`, both staging tables and `public.profiles` are not
 -- read, written, locked or counted anywhere in it.
 --
--- ORDER, and it is forced:
+-- ORDER, and it is forced for 1-3; 4 and 5 are independent of everything above
+-- them and of each other:
 --   1. the table, because section 3's function body names it;
 --   2. its RLS, grants and policy;
 --   3. the function;
---   4. the commit, back to 55s.
+--   4. the commit, back to 55s;
+--   5. replace_leads, back to 0095 section D - see the warning above.
 -- =============================================================================
 
 begin;
@@ -372,13 +391,217 @@ grant execute on function public.lead_upload_commit(uuid, text[]) to authenticat
 
 
 -- -----------------------------------------------------------------------------
--- 5. Proof that the rollback is complete
+-- 5. replace_leads(): back to 0095 section D's per-row resolution
+--
+-- ⚠ READ THE WARNING IN THIS FILE'S HEADER BEFORE RUNNING THIS SECTION. It
+-- restores the body whose plan made an 80,000-row upload outlive the API
+-- gateway and roll back, leaving nothing behind and nothing to act on. It is
+-- here because a migration must be reversible, not because reversing it is a
+-- good idea on its own.
+--
+-- The body below is 0095 section D's, byte for byte, comments included - the
+-- correlated `(select s.name from public.lead_sources s where ...)` resolution,
+-- the `in (select ... from unnest(v_masked))` mask, and everything around them.
+-- It is copied rather than retyped, for the reason 0097 section 3 gives about
+-- the commit: the cheapest way to get a restore wrong is to type it out.
+--
+-- `lead_sources_name_ci_idx` IS NOT TOUCHED by this file, in either direction.
+-- 0097 never dropped it - the rewrite kept 0095's case-insensitive identity
+-- rather than reverting it, and made the index load-bearing for correctness
+-- besides - so there is nothing here to recreate and nothing to remove. Both
+-- bodies, the old and the new, need it to be there.
+--
+-- `create or replace`, so the oid, ACL and comment survive; the grants below
+-- re-assert rather than repair, and section 6 checks them.
+-- -----------------------------------------------------------------------------
+create or replace function public.replace_leads(
+  p_rows jsonb,
+  p_masked_sources text[]
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_masked      text[] := coalesce(p_masked_sources, '{}'::text[]);
+  v_new_sources integer := 0;
+  v_total       integer := 0;
+  v_unassigned  integer := 0;
+begin
+  if not public.is_admin() then
+    raise exception 'Only an admin can replace the leads list.'
+      using errcode = 'insufficient_privilege';
+  end if;
+
+  if p_rows is null or jsonb_typeof(p_rows) <> 'array' then
+    raise exception 'The parsed rows must be a JSON array.'
+      using errcode = 'check_violation';
+  end if;
+
+  -- 2a. Serialise the whole swap against another upload. See 0078 §5a: without
+  --     this, two concurrent uploads produce a DOUBLED snapshot and neither
+  --     admin is told anything went wrong.
+  lock table public.leads in exclusive mode;
+
+  -- 2b. Learn any source this spreadsheet introduces. ONLY EVER ADDS - a
+  --     retired source must not be silently un-retired by an upload, and
+  --     `first_seen_at` must not be refreshed or every source looks new for
+  --     ever. 0078 §5b.
+  --
+  --     ⚠ 0095 §D: "new" IS NOW CASE-INSENSITIVE. `distinct on` over
+  --     `lower(btrim(...))` collapses two spellings inside ONE payload to the
+  --     first by sort order, and the `not exists` drops any that the catalogue
+  --     already holds under some other casing. Without both, the unique index
+  --     created below would refuse the insert with a 23505 and fail the upload.
+  with parsed as (
+    select distinct on (lower(btrim(row_value ->> 'source_name')))
+           nullif(btrim(row_value ->> 'source_name'), '') as source_name
+      from jsonb_array_elements(p_rows) as element(row_value)
+     where nullif(btrim(row_value ->> 'source_name'), '') is not null
+     order by lower(btrim(row_value ->> 'source_name')),
+              nullif(btrim(row_value ->> 'source_name'), '')
+  ),
+  fresh as (
+    select p.source_name
+      from parsed p
+     where not exists (
+       select 1
+         from public.lead_sources s
+        where lower(btrim(s.name)) = lower(btrim(p.source_name))
+     )
+  ),
+  inserted as (
+    insert into public.lead_sources (name)
+    select f.source_name
+      from fresh f
+    on conflict (name) do nothing
+    returning 1
+  )
+  select count(*) into v_new_sources from inserted;
+
+  -- 2c. Out with the old, inside the caller's transaction, so a failure in 2d
+  --     leaves the PREVIOUS snapshot standing rather than an empty table.
+  delete from public.leads where true;
+
+  /*
+   * 2d. Insert the replacement.
+   *
+   * ⚠ NINETEEN FIELDS, AND THE THREE LISTS MUST AGREE. `parsed` names the
+   * JSON keys, the insert names the columns, the select names what fills them;
+   * a column present in one and absent from another is either a syntax error
+   * (if the counts differ) or - much worse - a silent column shift, which is
+   * why the insert spells its column list out rather than relying on table
+   * order.
+   *
+   * The JSON keys are the app's snake_case column names, not the client's
+   * headings - `src/lib/validation/lead.ts` has already done that translation
+   * by the time a payload reaches here, and `leadRowSchema`'s keys ARE this
+   * contract.
+   *
+   * ⚠ 0095 §D: `resolved` MATCHES THE CATALOGUE CASE-INSENSITIVELY and takes
+   * the CATALOGUE's spelling, so `leads.source_name` carries one name per
+   * source however the spreadsheet spelled it. A source with no match is still
+   * NULL here - which after 2b means the cell was blank, since anything
+   * non-blank was just inserted - and NULL is the admin-only Unassigned bucket,
+   * exactly as before. Written as a lookup rather than assumed, because a
+   * RETIRED source is still in the catalogue and must still resolve.
+   *
+   * ⚠ AND THE MASK IS FOLDED ON BOTH SIDES. The admin's ticks are the
+   * SPREADSHEET's spellings; the resolved name is the CATALOGUE's. Compared
+   * exactly, a tick on a casing variant would miss and the rep would get
+   * contact detail the admin asked to hide.
+   */
+  with parsed as (
+    select
+      nullif(btrim(row_value ->> 'source_name'), '')        as raw_source,
+      nullif(btrim(row_value ->> 'name'), '')               as name,
+      nullif(btrim(row_value ->> 'email'), '')              as email,
+      nullif(btrim(row_value ->> 'mobile'), '')             as mobile,
+      nullif(btrim(row_value ->> 'state'), '')              as state,
+      nullif(btrim(row_value ->> 'city'), '')               as city,
+      nullif(btrim(row_value ->> 'user_id'), '')            as user_id,
+      nullif(btrim(row_value ->> 'payment_status'), '')     as payment_status,
+      nullif(btrim(row_value ->> 'candidate_id'), '')       as candidate_id,
+      nullif(btrim(row_value ->> 'programs'), '')           as programs,
+      nullif(btrim(row_value ->> 'admission_status'), '')   as admission_status,
+      nullif(btrim(row_value ->> 'registration_date'), '')   as registration_date,
+      nullif(btrim(row_value ->> 'verification_status'), '') as verification_status,
+      nullif(btrim(row_value ->> 'form_initiated'), '')      as form_initiated,
+      nullif(btrim(row_value ->> 'application_id'), '')      as application_id,
+      nullif(btrim(row_value ->> 'counsellor_status'), '')   as counsellor_status,
+      nullif(btrim(row_value ->> 'counsellor_name'), '')     as counsellor_name,
+      nullif(btrim(row_value ->> 'exam_given'), '')          as exam_given,
+      nullif(btrim(row_value ->> 'interview_given'), '')     as interview_given
+      from jsonb_array_elements(p_rows) as element(row_value)
+  ),
+  resolved as (
+    select
+      (select s.name
+         from public.lead_sources s
+        where lower(btrim(s.name)) = lower(btrim(p.raw_source)))
+        as source_name,
+      p.*
+      from parsed p
+  ),
+  written as (
+    insert into public.leads (
+      source_name, name, email, mobile, state, city,
+      user_id, payment_status, candidate_id, programs, admission_status,
+      registration_date, verification_status, form_initiated, application_id,
+      counsellor_status, counsellor_name, exam_given, interview_given,
+      masked
+    )
+    select
+      r.source_name, r.name, r.email, r.mobile, r.state, r.city,
+      r.user_id, r.payment_status, r.candidate_id, r.programs, r.admission_status,
+      r.registration_date, r.verification_status, r.form_initiated, r.application_id,
+      r.counsellor_status, r.counsellor_name, r.exam_given, r.interview_given,
+      r.source_name is not null
+        and lower(btrim(r.source_name)) in (
+          select lower(btrim(masked_name))
+            from unnest(v_masked) as ticked(masked_name)
+        )
+      from resolved r
+    returning source_name
+  )
+  select count(*), count(*) filter (where source_name is null)
+    into v_total, v_unassigned
+    from written;
+
+  return jsonb_build_object(
+    'total', v_total,
+    'unassigned', v_unassigned,
+    'new_sources', v_new_sources
+  );
+end;
+$$;
+
+comment on function public.replace_leads(jsonb, text[]) is
+  'Admin-only atomic replacement of the whole leads snapshot. Adds any unknown '
+  'SOU to lead_sources (never un-retiring one), deletes every lead, inserts the '
+  'payload, and resolves a blank or unknown source to NULL (Unassigned). '
+  'Carries the nineteen spreadsheet columns, the eight Format ones added by '
+  '0081 included. Returns {total, unassigned, new_sources}. 0095 made source '
+  'identity CASE-INSENSITIVE: a spelling that matches an existing catalogue row '
+  'under lower(btrim(name)) reuses that row''s name rather than creating a '
+  'second source, and the mask ticks are folded the same way so a tick on a '
+  'casing variant still hides that source. First spelling wins - an upload '
+  'never renames an existing source.';
+
+revoke all on function public.replace_leads(jsonb, text[]) from public;
+revoke all on function public.replace_leads(jsonb, text[]) from anon;
+grant execute on function public.replace_leads(jsonb, text[]) to authenticated;
+
+
+-- -----------------------------------------------------------------------------
+-- 6. Proof that the rollback is complete
 --
 -- Both 0096 objects back with their constraints, policy and grants; the commit
--- back to 55s with its body intact; and - the half that matters more - the
--- leads upload still standing. A rollback that restored its own two objects AND
--- quietly broke the import would pass a check that only looked at what it meant
--- to create.
+-- back to 55s with its body intact; replace_leads back on 0095 section D's
+-- resolution; and - the half that matters more - the leads upload still
+-- standing. A rollback that restored its own objects AND quietly broke the
+-- import would pass a check that only looked at what it meant to create.
 -- -----------------------------------------------------------------------------
 do $$
 declare
@@ -386,7 +609,7 @@ declare
   fn       oid;
   body     text;
 begin
-  -- 5a. The table, its primary key, both CHECKs, its RLS and its one policy.
+  -- 6a. The table, its primary key, both CHECKs, its RLS and its one policy.
   if to_regclass('public.lead_header_overrides') is null then
     problems := array_append(problems, 'public.lead_header_overrides was not recreated');
   else
@@ -439,7 +662,7 @@ begin
     end if;
   end if;
 
-  -- 5b. The write RPC: present, DEFINER, guarded, and still a merge.
+  -- 6b. The write RPC: present, DEFINER, guarded, and still a merge.
   fn := to_regprocedure('public.set_lead_header_overrides(jsonb)');
   if fn is null then
     problems := array_append(problems, 'public.set_lead_header_overrides(jsonb) was not recreated');
@@ -485,7 +708,7 @@ begin
     end if;
   end if;
 
-  -- 5c. The commit, back to 55s, with everything else where 0095 left it.
+  -- 6c. The commit, back to 55s, with everything else where 0095 left it.
   fn := to_regprocedure('public.lead_upload_commit(uuid,text[])');
   if fn is null then
     problems := array_append(problems,
@@ -518,7 +741,53 @@ begin
     end if;
   end if;
 
-  -- 5d. What this file must not have disturbed.
+  -- 6d. replace_leads, back on 0095's body - including the shape 0097 removed,
+  --      because a rollback that left the fix in place while claiming to have
+  --      reverted it is the one outcome nobody could diagnose later.
+  fn := to_regprocedure('public.replace_leads(jsonb,text[])');
+  if fn is null then
+    problems := array_append(problems,
+      'replace_leads(jsonb,text[]) is missing - section 5 must have failed, and both upload paths are dead without it');
+  else
+    select prosrc into body from pg_proc where oid = fn;
+
+    if position('(select s.name' in body) = 0 then
+      problems := array_append(problems,
+        'replace_leads does not carry 0095 section D''s per-row scalar subquery - section 5 did not restore it');
+    end if;
+
+    if position('catalogue as materialized' in body) > 0 then
+      problems := array_append(problems,
+        'replace_leads still carries 0097''s materialized catalogue CTE - section 5 did not replace the body');
+    end if;
+
+    if (select prosecdef from pg_proc where oid = fn) then
+      problems := array_append(problems, 'replace_leads is SECURITY DEFINER, not INVOKER');
+    end if;
+
+    if position('lock table public.leads in exclusive mode' in body) = 0
+       or position('on conflict (name) do nothing' in body) = 0
+       or position('unnest(v_masked)' in body) = 0
+       or position('delete from public.leads where true' in body) = 0 then
+      problems := array_append(problems,
+        'replace_leads'' restored body is not 0095 section D''s - one of the EXCLUSIVE lock, the add-only source insert, the mask fold or the full-replace delete is gone');
+    end if;
+
+    if not has_function_privilege('authenticated', 'public.replace_leads(jsonb,text[])', 'EXECUTE') then
+      problems := array_append(problems,
+        'authenticated cannot execute replace_leads - lead_upload_commit is INVOKER and would be refused inside its own body');
+    end if;
+  end if;
+
+  -- ⚠ THE INDEX IS NOT THIS FILE'S TO CREATE OR DROP, but 0095's resolution
+  --     needs it as badly as 0097's did - without it a casing variant is stored
+  --     as a second source. Asserted, not touched.
+  if to_regclass('public.lead_sources_name_ci_idx') is null then
+    problems := array_append(problems,
+      'lead_sources_name_ci_idx is missing - neither 0095''s resolution nor 0097''s is safe without it, and this file never drops it');
+  end if;
+
+  -- 6e. What this file must not have disturbed.
   if to_regprocedure('public.replace_leads(jsonb,text[])') is null
      or to_regprocedure('public.my_leads()') is null
      or to_regprocedure('public.lead_upload_begin()') is null
@@ -541,7 +810,7 @@ begin
     raise exception '0097 rollback did not complete: %', array_to_string(problems, '; ');
   end if;
 
-  raise notice '0097 rolled back: lead_header_overrides (PK + 2 CHECKs, RLS, select-only grant, one policy) and set_lead_header_overrides(jsonb) (DEFINER, is_admin-guarded, merges, no DELETE) are back - EMPTY, the rows 0097 dropped are not recoverable from here - and lead_upload_commit is back to statement_timeout=55s with 0095 section C''s body. supabase/migrations/0097_revert_header_overrides.sql can be applied again. Redeploy the 0096 build, or nothing reads either object.';
+  raise notice '0097 rolled back: lead_header_overrides (PK + 2 CHECKs, RLS, select-only grant, one policy) and set_lead_header_overrides(jsonb) (DEFINER, is_admin-guarded, merges, no DELETE) are back - EMPTY, the rows 0097 dropped are not recoverable from here; lead_upload_commit is back to statement_timeout=55s; and replace_leads is back on 0095 section D''s per-row resolution, WHICH IS THE SLOW ONE - an 80,000-row upload will outlive the API gateway and roll back again. supabase/migrations/0097_revert_header_overrides.sql can be applied again. Redeploy the 0096 build, or nothing reads either object.';
 end $$;
 
 
