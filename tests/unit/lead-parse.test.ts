@@ -18,7 +18,6 @@ import {
   sheetIsLeadSheet,
   sliceLeadRows,
   stripLeadingBacktick,
-  suggestLeadField,
   type LeadField,
   type LeadRow,
 } from "@/lib/validation/lead";
@@ -829,21 +828,27 @@ describe("normaliseHeader", () => {
    * heading that is not in this list — i.e. the table is exactly the eleven
    * plus the eight plus the one extra spelling, and nothing crept in.
    */
-  it("holds exactly the nineteen fields, by twenty-four headings", () => {
+  it("holds exactly the nineteen fields, by twenty-seven headings", () => {
     const fields = new Set(Object.values(LEAD_COLUMNS));
     expect(fields.size).toBe(19);
     /*
-     * Twenty-four headings: nineteen fields, plus the second spelling of
-     * "Registration Date", the three extra spellings of the source column, and
-     * the singular "Program".
+     * Twenty-seven headings: nineteen fields, plus the second spelling of
+     * "Registration Date", the three extra spellings of the source column, the
+     * singular "Program", and the three the client's real export turned out to
+     * use — "Mobile Number", "Email ID" and "Application status".
      *
      * ⚠ THE COUNT IS MEANT TO FAIL WHEN AN ALIAS IS ADDED, and this is the
-     * second time it has done its job. It is not a number to keep in step with
+     * third time it has done its job. It is not a number to keep in step with
      * the table — it is the thing that makes adding a heading a decision
      * somebody writes a sentence about, so a field cannot quietly become
-     * reachable by two names or by a name nobody meant.
+     * reachable by two names or by a name nobody meant. The three added here
+     * were each written about: see LEAD_COLUMNS' own block and "the aliases
+     * their export needs" below. NINETEEN IS THE NUMBER THAT MUST NOT MOVE —
+     * a twentieth field needs a column on public.leads, a key in
+     * leadRowSchema, a `->>` read in replace_leads() and an out-column in
+     * my_leads(), which is a migration by construction.
      */
-    expect(Object.keys(LEAD_COLUMNS)).toHaveLength(24);
+    expect(Object.keys(LEAD_COLUMNS)).toHaveLength(27);
   });
 
   /*
@@ -1376,6 +1381,197 @@ describe("the source heading, in all four spellings", () => {
   });
 });
 
+/* ------------------------------------------------------------------ */
+/* The client's real export, heading for heading                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * ⚠ THE FOURTEEN HEADINGS THEIR REPORT BUILDER ACTUALLY EMITS, pinned.
+ *
+ * Confirmed against the real file: 80,013 rows, a single sheet named "Format",
+ * these fourteen columns and no others. This is the fixture that decides
+ * whether an upload needs a human in the middle of it, which is why it is a
+ * verbatim copy of their header row rather than a tidied version of it —
+ * "Registation date" keeps Meritto's own misspelling, "verification status" and
+ * "Counsellor status" keep their lower-case initials, and "Email ID" keeps its
+ * capitals.
+ *
+ * Three of these had no alias before this change and resolved to NOTHING:
+ * "Mobile Number", "Email ID" and "Application status". The first two are most
+ * of what a rep needs off a lead, and all three imported silently blank, which
+ * is the failure class `unrecognisedHeadings` exists to make visible and this
+ * block exists to make impossible for this particular file.
+ */
+const CLIENT_EXPORT_HEADINGS = [
+  "Registation date",
+  "Registered Name",
+  "Mobile Number",
+  "Email ID",
+  "Program",
+  "verification status",
+  "Form initiated",
+  "Application ID",
+  "City",
+  "State",
+  "Counsellor status",
+  "Counsellor name",
+  "Application status",
+  "Source",
+] as const;
+
+describe("the aliases their export needs", () => {
+  /*
+   * The four as a table, because what is being asserted is a MAPPING and the
+   * table is the clearest way to read one. Written against `LEAD_COLUMNS`
+   * through `normaliseHeader()` rather than against the literal keys, so a
+   * heading whose key was typed with a capital — which would sit in the table
+   * for ever matching nothing — fails here rather than in production.
+   */
+  const aliases: ReadonlyArray<readonly [string, LeadField]> = [
+    ["Mobile Number", "mobile"],
+    ["Email ID", "email"],
+    ["Program", "programs"],
+    ["Application status", "payment_status"],
+  ];
+
+  it.each(aliases)("maps %s to %s", (heading, field) => {
+    expect(
+      (LEAD_COLUMNS as Record<string, LeadField>)[normaliseHeader(heading)],
+    ).toBe(field);
+  });
+
+  /*
+   * ⚠ "APPLICATION STATUS" IS THEIR PAYMENT COLUMN AND "APPLICATION ID" IS A
+   * DIFFERENT COLUMN IN THE SAME FILE. Both words appear in both headings, and
+   * the expensive mistake is either collapsing them or sending the payment one
+   * to `admission_status` on the strength of the word "application". Their
+   * cells hold "PAYMENT PENDING" and "#N/A".
+   */
+  it("keeps Application status and Application ID apart", () => {
+    const result = parseLeadSheet([
+      ["Registered Name", "Source", "Application ID", "Application status"],
+      ["Asha Rao", "Google Ads", "APP-9912", "PAYMENT PENDING"],
+    ]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.rows[0].application_id).toBe("APP-9912");
+    expect(result.rows[0].payment_status).toBe("PAYMENT PENDING");
+    expect(result.rows[0].admission_status).toBeNull();
+    expect(result.unrecognisedHeadings).toEqual([]);
+  });
+
+  /*
+   * The older spellings are additive, not replaced. A file exported before
+   * their report was rebuilt still carries "Registered Mobile" and "Registered
+   * Email", and both must keep working — adding an alias has never been allowed
+   * to cost an existing one.
+   */
+  it("still reads the older contact headings", () => {
+    const result = parseLeadSheet([
+      ["Registered Name", "Source", "Registered Mobile", "Registered Email"],
+      ["Asha Rao", "Google Ads", "9876543210", "asha@example.com"],
+    ]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.rows[0].mobile).toBe("9876543210");
+    expect(result.rows[0].email).toBe("asha@example.com");
+  });
+});
+
+describe("the client's fourteen-column export", () => {
+  const row = [
+    "28/11/2026",
+    "Asha Rao",
+    "9876543210",
+    "asha@example.com",
+    "B.Tech CSE",
+    "Verified",
+    "Yes",
+    "APP-9912",
+    "Ahmedabad",
+    "Gujarat",
+    "Contacted",
+    "Nikhil Shah",
+    "PAYMENT PENDING",
+    "Google Ads",
+  ];
+
+  /*
+   * ⚠ THE WHOLE POINT OF THE CHANGE, IN ONE ASSERTION. Zero unrecognised
+   * headings is what keeps the confirm screen's warning panel off the screen,
+   * so an admin uploading their monthly export confirms and replaces without
+   * being asked a question nobody has an answer to.
+   */
+  it("recognises every one of the fourteen headings", () => {
+    const result = parseLeadSheet([[...CLIENT_EXPORT_HEADINGS], row]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.unrecognisedHeadings).toEqual([]);
+  });
+
+  it("lands all fourteen values in their own field", () => {
+    const result = parseLeadSheet([[...CLIENT_EXPORT_HEADINGS], row]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0]).toMatchObject({
+      registration_date: "28/11/2026",
+      name: "Asha Rao",
+      mobile: "9876543210",
+      email: "asha@example.com",
+      programs: "B.Tech CSE",
+      verification_status: "Verified",
+      form_initiated: "Yes",
+      application_id: "APP-9912",
+      city: "Ahmedabad",
+      state: "Gujarat",
+      counsellor_status: "Contacted",
+      counsellor_name: "Nikhil Shah",
+      payment_status: "PAYMENT PENDING",
+      source_name: "Google Ads",
+    });
+    expect(result.sources).toEqual(["Google Ads"]);
+    expect(result.skipped).toBe(0);
+  });
+
+  /*
+   * ⚠ THE FIVE FIELDS WITH NOTHING TO MAP STAY NULL, and that is CORRECT rather
+   * than a gap to be closed by guessing. Their export carries no Admission
+   * Status, Exam Given, Interview Given, Candidate id or User Id column at all,
+   * so there is nothing in the file for those fields to come from. Asserted so
+   * that a future "helpful" alias — Application status reaching
+   * `admission_status`, say — fails here rather than putting payment values
+   * under an admission filter.
+   */
+  it("leaves the five fields their export has no column for null", () => {
+    const result = parseLeadSheet([[...CLIENT_EXPORT_HEADINGS], row]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.rows[0].admission_status).toBeNull();
+    expect(result.rows[0].exam_given).toBeNull();
+    expect(result.rows[0].interview_given).toBeNull();
+    expect(result.rows[0].candidate_id).toBeNull();
+    expect(result.rows[0].user_id).toBeNull();
+  });
+
+  /*
+   * The sheet has to be CHOSEN as well as parsed — their workbook is a single
+   * tab now, but it has had a pivot in front of the data before, and
+   * `sheetIsLeadSheet()` reads the exact-alias resolution alone.
+   */
+  it("is identified as the leads sheet, and all fourteen columns placed", () => {
+    expect(sheetIsLeadSheet([[...CLIENT_EXPORT_HEADINGS], row])).toBe(true);
+
+    const header = findLeadHeader([[...CLIENT_EXPORT_HEADINGS], row]);
+    expect(header).not.toBeNull();
+    expect(header?.index).toBe(0);
+    // One column index per heading, so none of the fourteen was skipped and no
+    // two of them collapsed onto one field.
+    expect(header?.columns.size).toBe(CLIENT_EXPORT_HEADINGS.length);
+  });
+});
+
 describe("leadUploadSchema", () => {
   const one = {
     source_name: "Google Ads",
@@ -1693,27 +1889,11 @@ const ELEVEN_ROW = [
  * somebody has already been bitten by; what closes the CLASS is that the parse
  * reports what it could not place, so the next unknown heading is visible to
  * the admin holding the file, on the screen before the irreversible replace.
- *
- * ⚠ `unrecognisedHeadings` STILL MEANS "NO EXACT ALIAS", AND MIGRATION 0096's
- * KEYWORD LAYER DID NOT REDEFINE IT. That is deliberate and the cases below
- * depend on it: this field is what decides which rows the confirm screen
- * HIGHLIGHTS, and a heading the keyword layer can place is still a heading the
- * alias table could not — the admin should see it, with its suggestion, and
- * agree. "Where is every column going" is the separate question `columns`
- * answers, and `lead-header-mapping.test.ts` is where that is pinned.
- *
- * ⚠ THE FIXTURE BELOW USED TO BE "Counselor Status" — the American spelling —
- * and it was changed when the keyword layer landed. The assertion still passed
- * (there is still no alias for it), but it had stopped being a fair example of
- * a heading NOBODY can place: `suggestLeadField()` now resolves it to
- * `counsellor_status`. A test whose fixture quietly stops demonstrating the
- * thing it is named after is how a suite comes to pass while proving less than
- * it claims, so the example is now a heading with no field behind it at all.
  */
 describe("parseLeadSheet: unrecognised headings", () => {
   it("names a heading it could not place, verbatim", () => {
     const result = parseLeadSheet([
-      [...HEADER, "Zyqar Flange", "Lead Score"],
+      [...HEADER, "Counselor Status", "Lead Score"],
       [...ELEVEN_ROW, "Contacted", "88"],
     ]);
 
@@ -1722,28 +1902,12 @@ describe("parseLeadSheet: unrecognised headings", () => {
     // VERBATIM, because the admin is comparing this against the spreadsheet
     // open beside them — the normalised form is for matching, not for showing.
     expect(result.unrecognisedHeadings).toEqual([
-      "Zyqar Flange",
+      "Counselor Status",
       "Lead Score",
     ]);
     // ⚠ AND THE UPLOAD STILL PROCEEDS. This module never refuses a file over a
     // column it has no use for; the warning informs and gets out of the way.
     expect(result.rows).toHaveLength(1);
-  });
-
-  /*
-   * ⚠ THE FIXTURE PROVES ITSELF, so it cannot rot the way "Counselor Status"
-   * did. If somebody later adds a keyword rule that happens to catch either of
-   * these, this fails here — in the file that depends on them being unplaceable
-   * — rather than leaving the case above silently demonstrating nothing.
-   */
-  it("uses examples that no layer can place, not merely no alias", () => {
-    for (const heading of ["Zyqar Flange", "Lead Score"]) {
-      expect(
-        (LEAD_COLUMNS as Record<string, string>)[normaliseHeader(heading)],
-        heading,
-      ).toBeUndefined();
-      expect(suggestLeadField(normaliseHeader(heading)), heading).toBeNull();
-    }
   });
 
   it("is empty when every heading is recognised", () => {

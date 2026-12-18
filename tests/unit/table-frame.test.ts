@@ -65,18 +65,6 @@ const TABLES = [
   "components/dashboard/team-snapshot.tsx",
   "components/institutes/institutes-browser.tsx",
   /*
-   * The leads upload's column-mapping table (migration 0096) — one row per
-   * column in the spreadsheet, with the field it imports into.
-   *
-   * On this list for exactly the reason the list exists, and it is the clearest
-   * case yet: the first draft of that file hand-rolled a `max-h-*
-   * overflow-y-auto` box with a `sticky top-0` thead, which is the old inert
-   * header this check was written to catch, and this check caught it. It sits
-   * one button away from an irreversible Replace, so a header that scrolls out
-   * of sight while an admin reads twenty rows is not a cosmetic problem.
-   */
-  "components/leads/column-mapping-table.tsx",
-  /*
    * The per-rep programme table on the Target-vs-Achievement report. TWO header
    * rows — three bands of Form/Admission over a Program column that spans both
    * — so it is the second table in the app after the activity grid to need the

@@ -56,7 +56,7 @@ export default async function ManageLeadsPage() {
     );
   }
 
-  const { snapshot, sources, reps, headerOverrides } = result.model;
+  const { snapshot, sources, reps } = result.model;
 
   return (
     <>
@@ -173,21 +173,7 @@ export default async function ManageLeadsPage() {
             what the CURRENT snapshot ended up with, which is a reading of the
             live data and not an input to the next write.
           */}
-          {/*
-            ⚠ THE REMEMBERED COLUMN MAPPING IS HANDED DOWN, AND THAT IS NOT THE
-            SAME CALL AS THE MASK LIST ABOVE. Masking was removed as a prop
-            because it is a decision about THIS upload and seeding it from stored
-            state made it sticky — an admin who ticked nothing still hid four
-            hundred phone numbers. A header mapping is the opposite kind of fact:
-            it is what the EXPORT's columns are called, which does not change
-            between uploads and is exactly the thing worth remembering. And it
-            cannot go sticky in the same way, because every column it pre-fills
-            is shown on the confirm screen with a dropdown beside it, every time.
-          */}
-          <LeadsUploadForm
-            knownSources={sources.map((source) => source.name)}
-            savedOverrides={headerOverrides}
-          />
+          <LeadsUploadForm knownSources={sources.map((source) => source.name)} />
         </TabsContent>
 
         <TabsContent value="sources" className="mt-4">
