@@ -35,22 +35,30 @@ import type { LeadAppendState } from "@/lib/lead-upload-receipt";
  * the client's 80,000-row export stopped at 7,999 rows, then at 53,646, then at
  * 80,012, then at 54,496 (part 220 of 322).
  *
- * ⚠ THE POSITION MOVES, AND THAT IS THE WHOLE DIAGNOSIS. A data wall fails at
+ * ⚠ THE POSITION MOVES, AND THAT WAS THE WHOLE DIAGNOSIS. A data wall fails at
  * the same row every time — that repeatability is exactly what made the old
  * 500 KB budget look like a bad row at position 8,000 until somebody measured
  * it. A position that wanders across attempts on one unchanged file is the
- * opposite finding: there is no bad row and no ceiling. One append out of three
- * hundred-odd met a Worker isolate that was recycled or briefly under memory
- * pressure and came back 500. The staging and the commit are both fine; what was
- * missing was the ability to survive a single bad request.
+ * opposite finding: there is no bad row and no ceiling, just one request in
+ * three hundred-odd that did not come back.
  *
- * ⚠ FIVE, BECAUSE THREE WERE NOT ENOUGH IN PRACTICE AND BECAUSE A RETRY IS NOW
- * FREE. Migration 0101 made an append idempotent — the caller numbers the slice
- * and a re-send of the same number is `on conflict do nothing` — so an extra
- * attempt cannot double a row however many times it fires. The only cost of a
- * longer chain is the delay before an admin reads the sentence, which the
- * backoff below caps at about seven and a half seconds on the one slice that is
- * genuinely doomed.
+ * ⚠ AND THE REQUEST THAT DID NOT COME BACK TURNED OUT TO BE A 403, WHICH THIS
+ * COULD NOT SURVIVE AND NO RETRY COULD. The browser console showed each failing
+ * slice attempted 1/5 … 5/5 with **every attempt answering HTTP 403** — the
+ * Cloudflare edge refusing a burst of ~322 rapid POSTs at one Next endpoint, not
+ * a transient blip. Retrying a refusal that is caused by retrying is the one
+ * shape this policy cannot win: the fix was architectural, and the slices now go
+ * straight from the browser to PostgREST (`lead-upload-direct.ts`), ~81 requests
+ * instead of ~322, with our own Worker out of the data path entirely.
+ *
+ * ⚠ SO WHY KEEP FIVE ATTEMPTS AT ALL. Because the thing this was built for is
+ * still real and is now the ONLY thing left: a single request, out of eighty,
+ * that meets a dropped pooler connection or a statement killed under load. That
+ * is what a retry is for, and migration 0101 made it free — the caller numbers
+ * the slice and a re-send of the same number writes nothing, however many times
+ * it fires. The only cost of a longer chain is the delay before an admin reads
+ * the sentence, which the backoff below caps at about seven and a half seconds
+ * on the one slice that is genuinely doomed.
  */
 export const APPEND_ATTEMPTS = 5;
 
@@ -59,23 +67,25 @@ export const APPEND_ATTEMPTS = 5;
  * why there are four numbers here and not five. A fifth would be a pause with
  * nothing after it.
  *
- * Doubling from half a second: long enough that a recycled isolate has been
- * replaced, short enough that a file of 370 slices does not visibly stall on the
- * one that blipped.
+ * Doubling from half a second: long enough that whatever was briefly unwell has
+ * had a moment, short enough that a file of eighty slices does not visibly stall
+ * on the one that blipped.
  */
 export const APPEND_BACKOFF_MS: readonly number[] = [500, 1_000, 2_000, 4_000];
 
 /**
- * A breath between appends.
+ * A breath between slices.
  *
- * ⚠ CHEAP INSURANCE, NOT THE FIX, AND IT IS HERE TO BE HONEST ABOUT THAT. The
- * failure this change addresses is a Worker isolate under memory pressure part
- * way through ~370 back-to-back requests; spacing them by a few milliseconds
- * gives whatever is holding the previous append's heap a chance to let go of it.
- * Whether it helps is not something the browser can measure, so it is set small
- * enough to cost nothing worth noticing — ten milliseconds across 370 slices is
- * under four seconds on an upload that takes minutes — and the retry is what the
- * guarantee actually rests on.
+ * ⚠ CHEAP INSURANCE, NOT THE FIX, AND IT IS HERE TO BE HONEST ABOUT THAT. It
+ * was added against a Worker isolate under memory pressure part way through
+ * ~370 back-to-back requests. Both halves of that have since gone: the isolate
+ * is not in the data path and there are ~81 requests rather than ~370. What it
+ * still buys is that the inserts are paced rather than fired as fast as a `for`
+ * loop can issue them, which is the shape that drew the edge's attention in the
+ * first place — so it stays, set small enough to cost nothing worth noticing
+ * (ten milliseconds across eighty slices is under a second on an upload that
+ * takes a minute) and claiming nothing. The retry is what the guarantee rests
+ * on, and the direct insert is what the upload finishing rests on.
  */
 export const APPEND_YIELD_MS = 10;
 
@@ -133,8 +143,8 @@ export type StageOptions = {
  * ⚠ BOTH FAILURE SHAPES ARE RETRIED, WHICH REVERSES THE PREVIOUS RULE. It read
  * "ONLY A THROW IS RETRIED" and split on "did the action return or throw". That
  * was right that a RETURN is an answer our own code reached, and wrong that every
- * such answer is permanent: `appendLeadUpload()` composes a sentence out of
- * whatever the RPC said, and what the RPC said may well have been a dropped
+ * such answer is permanent: `stageSliceDirect()` composes a sentence out of
+ * whatever PostgREST said, and what PostgREST said may well have been a dropped
  * pooler connection or a statement killed under load. So the split moved to
  * where the information is — the action classifies its own refusal from the
  * error's CODE and returns `retryable`, and this loop reads the flag. Still no

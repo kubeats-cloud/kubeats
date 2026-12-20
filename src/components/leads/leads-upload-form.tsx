@@ -1,6 +1,7 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { FileSpreadsheetIcon, UploadIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -16,12 +17,15 @@ import {
   useOptionSearch,
 } from "@/components/leads/option-search-controls";
 import {
-  appendLeadUpload,
   beginLeadUpload,
   cancelLeadUpload,
   commitLeadUpload,
-  countStagedSlices,
 } from "@/lib/lead-upload-actions";
+import {
+  countStagedSlicesDirect,
+  stageSliceDirect,
+} from "@/lib/lead-upload-direct";
+import { createClient } from "@/lib/supabase/client";
 import type { AdminState } from "@/lib/admin-form-state";
 import {
   APPEND_YIELD_MS,
@@ -62,12 +66,32 @@ import { readSheetGrid, XlsxReadError } from "@/lib/xlsx-read";
  * 10,000 — never got to say a word.
  *
  * SO THE ROWS GO UP IN SLICES, AND THE ADMIN STILL PICKS ONE FILE. The loop in
- * `replaceAll()` below is the whole of the change on this side: open a batch,
- * post a slice at a time while a bar fills, then one small commit
- * that swaps the snapshot in a single transaction inside the database
- * (migration 0092). No manual splitting, and no raised body limit — which would
- * only have moved the failure onto the Worker's FIXED 128 MB of memory, where
- * it comes back as an OOM with no message.
+ * `replaceAll()` below is the whole of it on this side: open a batch, stage a
+ * slice at a time while a bar fills, then one small commit that swaps the
+ * snapshot in a single transaction inside the database (migration 0092). No
+ * manual splitting, and no raised body limit.
+ *
+ * ⚠ AND THE SLICES NO LONGER GO THROUGH THE SERVER AT ALL, WHICH IS THE LAST
+ * CHANGE THIS PARAGRAPH WILL NEED. Slicing alone was not enough, because the
+ * two ways it could fail pull in opposite directions:
+ *
+ *   500 KB a slice (~95 requests) exhausted the Cloudflare Worker isolate's
+ *   FIXED 128 MB — a buffered body, decoded into ~862 row objects, cloned again
+ *   by the server's re-validation, re-serialised for PostgREST — and the upload
+ *   stopped after eight or nine appends, every time.
+ *
+ *   128 KB a slice (~322 requests) fixed the memory and met the edge: from
+ *   about part 220 every POST came back HTTP **403**, which is Cloudflare
+ *   refusing a burst of rapid requests at one endpoint. Migration 0101's retry
+ *   was already live and could not help — all five attempts met the same 403.
+ *
+ * No chunk size satisfies both, so the rows stop travelling through our own
+ * Worker: `stageOneSlice()` inserts each slice STRAIGHT INTO
+ * `public.lead_upload_chunks` with the browser's Supabase client, under the
+ * signed-in admin's session and 0092 §2's RLS policy. Begin, commit and cancel
+ * stay server actions, because each is one tiny request per upload and the
+ * commit is the irreversible swap. `lead-upload-direct.ts` holds the insert and
+ * the argument for why it is no weaker than the action it replaces.
  *
  * ⚠ PARSED ON THE MAIN THREAD, AND THAT IS A CSP REQUIREMENT, NOT A
  * PREFERENCE. `src/proxy.ts` sets neither `worker-src` nor `child-src`, so both
@@ -110,16 +134,25 @@ const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * established.
  *
  * ⚠ NULL AND ZERO MUST NOT BE CONFLATED, which is the whole reason this wrapper
- * exists. It is read once per upload now — see the completeness check in
+ * exists. It is read once per upload — see the completeness check in
  * `replaceAll()` — and "the batch holds nothing" and "we could not ask" lead to
  * different decisions there: the first is a batch that lost every slice and must
  * not be committed, the second is a failed HEAD request that says nothing about
  * what is staged.
+ *
+ * ⚠ IT ASKS SUPABASE DIRECTLY NOW, like the inserts above it. The read was
+ * always one `select count` over `lead_upload_chunks` and never needed to be an
+ * RPC; `lead_upload_chunks_select` (0092 §2) is `is_admin()` AND
+ * `admin = auth.uid()` on the parent batch, so from a browser it can see
+ * nothing but the caller's own open batch. Routing it through a server action
+ * only added a Worker round trip to a question Postgres was already answering.
  */
-async function stagedSliceCount(batchId: string): Promise<number | null> {
+async function stagedSliceCount(
+  supabase: SupabaseClient,
+  batchId: string,
+): Promise<number | null> {
   try {
-    const staged = await countStagedSlices(batchId);
-    return staged.ok && typeof staged.staged === "number" ? staged.staged : null;
+    return await countStagedSlicesDirect(supabase, batchId);
   } catch (error) {
     console.error(`[leads:upload] could not read staged count for ${batchId}`, error);
     return null;
@@ -129,30 +162,40 @@ async function stagedSliceCount(batchId: string): Promise<number | null> {
 /**
  * Post one slice, with the retry policy and the logging label.
  *
- * ⚠ THE POLICY ITSELF LIVES IN `lead-upload-retry.ts`, AND MOVING IT THERE WAS
- * THE POINT. "An append that fails once is retried and the slice lands exactly
- * once" is the whole of this change, and nothing in a "use client" component can
- * prove it — this project has no DOM environment on purpose, so the best a test
- * could do from here is check that certain lines are present in this file.
- * `stageWithRetry()` takes its `post` and its `sleep` as arguments, so a test can
- * fail a chosen attempt and assert what happened. What stays HERE is the half
- * that is genuinely this screen's: which action to call, and what to write in the
- * log.
+ * ⚠ THE SLICE GOES STRAIGHT TO SUPABASE, NOT THROUGH A SERVER ACTION, AND THAT
+ * IS THE CHANGE THIS WHOLE PASS EXISTS FOR. Two walls were hit in turn and
+ * neither is a chunk size that can be tuned around: 500 KB slices exhausted the
+ * Cloudflare Worker isolate's fixed 128 MB at append eight or nine, and the
+ * 128 KB slices that fixed that turned the upload into ~322 rapid POSTs at one
+ * Next endpoint, which the edge began answering with HTTP **403** from about
+ * part 220 — every attempt, which is why migration 0101's retry could not save
+ * it. `stageSliceDirect()` inserts into `lead_upload_chunks` with the admin's
+ * own session, so there is no body limit, no isolate and no burst at our own
+ * endpoint. See `lead-upload-direct.ts` for why that is no weaker: the policy
+ * doing the refusing is the same policy, asked by Postgres, on every row.
  *
- * ⚠ THE SLICE CARRIES ITS OWN NUMBER, AND THAT IS WHAT MAKES RETRYING SAFE.
- * `appendLeadUpload(batchId, slice, index)` posts part `i` as `seq = i`, and
- * migration 0101's RPC inserts `on conflict on constraint
- * lead_upload_chunks_seq_unique do nothing` — so re-sending a slice that already
- * landed writes nothing at all. There is no read-back and nothing to infer; the
- * three-way `resumeDecision()` the previous version needed is gone with the
- * problem it solved.
+ * ⚠ THE RETRY POLICY DID NOT MOVE AND DID NOT CHANGE. `stageWithRetry()` still
+ * owns it, still takes its `post` and its `sleep` as arguments so a test can
+ * fail a chosen attempt, and still reads `retryable` from the state it is
+ * handed. What changed is only who produces that state — and
+ * `appendFailureIsRetryable()` was already written against the PostgREST error
+ * shape (`{code}`), which is exactly what a direct insert returns. An RLS
+ * refusal is 42501 and terminal; a dropped fetch arrives as `{code: ""}` and is
+ * retried.
+ *
+ * ⚠ THE SLICE STILL CARRIES ITS OWN NUMBER, AND THAT IS WHAT MAKES RETRYING
+ * SAFE. Part `i` goes up as `seq = i`, and the insert is an `ignoreDuplicates`
+ * upsert on `(batch_id, seq)` — PostgREST's spelling of the `on conflict do
+ * nothing` migration 0101 put in the RPC — so re-sending a slice that already
+ * landed writes nothing at all. There is no read-back and nothing to infer.
  *
  * Everything here goes to `console.error` with the batch id, the part number, the
  * slice number, the row count and the measured bytes. The admin gets a sentence;
- * whoever is sent to find out WHY gets the line that names which of three hundred
- * and seventy requests it was, and whether it was attempt one or attempt five.
+ * whoever is sent to find out WHY gets the line that names which of eighty-odd
+ * requests it was, and whether it was attempt one or attempt five.
  */
 async function stageOneSlice(
+  supabase: SupabaseClient,
   batchId: string,
   slice: LeadRow[],
   index: number,
@@ -169,7 +212,7 @@ async function stageOneSlice(
     `part ${index + 1}/${parts} seq=${index} batch=${batchId} ` +
     `rows=${slice.length} bytes=${sliceBytes(slice)}`;
 
-  return stageWithRetry(() => appendLeadUpload(batchId, slice, index), {
+  return stageWithRetry(() => stageSliceDirect(supabase, batchId, slice, index), {
     onAttemptFailed: ({ attempt, attempts, thrown, state, willRetry }) => {
       const which = `attempt ${attempt}/${attempts}`;
       if (state === null) {
@@ -283,6 +326,21 @@ export function LeadsUploadForm({
   const [saving, setSaving] = useState(false);
   const [progress, setProgress] = useState<Progressing | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+
+  /*
+   * ⚠ ONE CLIENT FOR THE WHOLE SCREEN, AND IT IS A `useMemo` RATHER THAN A
+   * CALL INSIDE THE LOOP. `createClient()` builds a fresh browser client with
+   * its own auth state and its own cookie reads; making one per slice would
+   * repeat that eighty times for nothing, and - worse - a client constructed
+   * mid-upload reads the session again, so a token refresh landing between two
+   * slices would be two clients disagreeing about which one is current.
+   *
+   * ⚠ THE ANON KEY, UNDER THE ADMIN'S OWN SESSION, WHICH IS THE WHOLE SECURITY
+   * ARGUMENT FOR THE DIRECT INSERT. Nothing here is elevated: every insert is
+   * refused or allowed by `lead_upload_chunks_insert` (0092 §2) exactly as it
+   * was when the Worker's client made the same call. See `lead-upload-direct.ts`.
+   */
+  const supabase = useMemo(() => createClient(), []);
 
   const known = new Set(knownSources);
 
@@ -459,6 +517,7 @@ export function LeadsUploadForm({
       for (let index = 0; index < slices.length; index += 1) {
         part = index + 1;
         const outcome = await stageOneSlice(
+          supabase,
           batchId,
           slices[index],
           index,
@@ -525,7 +584,7 @@ export function LeadsUploadForm({
        * through — the evidence that matters (every append said ok) is already in
        * hand.
        */
-      const staged = await stagedSliceCount(batchId);
+      const staged = await stagedSliceCount(supabase, batchId);
       if (staged !== null && !stagedBatchIsComplete(staged, slices.length)) {
         console.error(
           `[leads:upload] batch=${batchId} staged ${staged} slices, sent ${slices.length} — ` +
@@ -555,10 +614,12 @@ export function LeadsUploadForm({
       setResult(committed);
     } catch (error) {
       /*
-       * Only `begin` and `commit` can reach this now — every append has its own
-       * handling in `stageOneSlice()`, with the part number and the byte count
-       * this one cannot know. A throw here is a dropped connection or a
-       * Next-level refusal rather than anything an RPC said.
+       * Only `begin` and `commit` can reach this now — every staged slice has
+       * its own handling in `stageOneSlice()`, with the part number and the byte
+       * count this one cannot know. A throw here is a dropped connection or a
+       * Next-level refusal on one of the two remaining server actions, rather
+       * than anything an RPC said — and since the slices no longer travel
+       * through either of them, it is a throw on a few hundred bytes.
        *
        * ⚠ THE ERROR IS BOUND AND LOGGED, AND THAT IS THE CHANGE. It is still
        * never SHOWN — a thrown value can be a stack-shaped string — but

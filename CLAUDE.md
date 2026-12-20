@@ -310,7 +310,9 @@ Concretely, and true as of Phase 9:
 ## Deployment ceiling
 
 **The client is on the Workers Paid plan: 10 MiB gzipped**, and this app is at
-**3523 KiB** — about 34% of the ceiling, measured at 0092. The plan change that this file spent
+**3551 KiB** — about 35% of the ceiling, re-measured when the bulk upload moved
+off the Worker (it read 3523 KiB at 0092; the browser Supabase client now rides
+in the Manage-leads chunk, which is the 28 KiB). The plan change that this file spent
 several phases recommending has happened, so **size is no longer a constraint on
 what may be added**, and the paragraph that used to sit here — 106 KiB spare,
 measure before adding a dependency, the campus picker costing 17 KiB — no longer
@@ -383,66 +385,128 @@ faster. See README for both.
   ~60s gateway cut the admin sees an error from a commit that succeeds) and is
   the operator's call, recorded rather than reversed.
 
-- **The upload's slice budget is set by what one request may ALLOCATE, not by
-  what it may POST.** `UPLOAD_CHUNK_BYTES` is **128 KB** and `UPLOAD_CHUNK_ROWS`
-  **250**; both were four times larger, and the reason they came down is the one
-  thing to understand before putting them back up.
+- **The bulk rows go BROWSER → SUPABASE, and the Worker is not in the data path
+  at all.** This is the third answer to "the big upload stops part way" and the
+  first two were each correct about a real wall. Read all three or the constants
+  make no sense and somebody tunes the number straight back into one of them.
 
-  **The 500 KB budget kept its promise and the upload failed anyway.** Every
-  append measured ~488 KB — 47% of Next's 1 MB Server Action body limit, exactly
-  as designed — and the client's 81,381-row export stopped after eight or nine
-  appends on every one of three attempts. The limit it was meeting is **memory**:
-  a 488 KB body is buffered whole, decoded into ~862 row objects of nineteen
-  strings, CLONED AGAIN by `leadChunkSchema`'s re-validation, then re-serialised
-  for PostgREST — several MB of transient heap per request, against the **128 MB
-  a Cloudflare Worker isolate gets on every plan**. Nine or ten of those in one
-  warm isolate exhausted it; the isolate was terminated, the request came back
-  500, the Server Action THREW, and the retry — starting from a fresh isolate —
-  accumulated identically and died at the same count. That repeatability is what
-  made it look like one bad row at position 8,000 rather than a ceiling.
+  **Wall 1 — MEMORY, at 500 KB a slice (~95 requests).** The budget kept its
+  promise exactly: every append measured ~488 KB, 47% of Next's 1 MB Server
+  Action body limit. The client's 81,381-row export stopped after eight or nine
+  appends on every one of three attempts anyway. A 488 KB body is buffered
+  whole, decoded into ~862 row objects of nineteen strings, CLONED AGAIN by
+  `leadChunkSchema`'s re-validation, then re-serialised for PostgREST — several
+  MB of transient heap per request, against the **128 MB a Cloudflare Worker
+  isolate gets on every plan**. Nine or ten in one warm isolate exhausted it; the
+  isolate was terminated, the request came back 500, and the retry — from a fresh
+  isolate — accumulated identically and died at the same count. That
+  repeatability is what made it look like one bad row at position 8,000.
 
-  **Validation and slice size were both ruled out first, and neither was it.**
-  `cell` truncates and never refuses, so no row can fail; the slicer's byte cap
-  is hard and tested. Measured on a real 81,381-row workbook: **99 slices at
-  488 KiB before, 386 at 125 KiB after** — 12% of the body limit instead of 47%,
-  and about a quarter of the heap per append.
+  **Wall 2 — THE EDGE, at 128 KB a slice (~322 requests).** Shrinking the budget
+  fixed the memory and walked into the opposite failure. From about part 220
+  (≈54,496 of 80,012 rows, after 219 successful appends) **every POST came back
+  HTTP 403** — read off the browser console, each failing slice attempted
+  1/5 … 5/5, all five refused. That is Cloudflare edge protection (Bot Fight
+  Mode, a rate-limit or a WAF rule) blocking a BURST of rapid requests at one
+  endpoint. Not a crash, not memory, not a bad character: the file was scanned
+  clean. Migration 0101's retry was already live and could not help, because
+  retrying is the thing that caused it.
 
-  - **The cost is round trips, and that bought the retry.** ~370 requests instead
-    of ~95 means one dropped connection anywhere in the chain used to cost the
-    whole file — which is what **0101** is about, in the note below.
-  - **`MAX_CHUNK_BYTES` (256 KiB) is a CEILING, not a second budget.** A slice
-    must carry at least one row or the loop never terminates, so a row larger
-    than the budget goes up alone in a slice that exceeds it. `parseLeadSheet()`
-    refuses such a file by SPREADSHEET ROW NUMBER. Nothing can trigger it —
-    nineteen cells at `MAX_CELL_LENGTH` is about 28 KB — which is the point: it
-    guards the CONSTANTS, replacing a comment that said the case was impossible
-    because "a row is capped at 19 × `MAX_CELL_LENGTH` ≈ 9.5 KB", which counted
-    characters and called them bytes on a file whose whole subject is text at
-    three bytes a character.
-  - **No migration, and that is arithmetic rather than luck.** 0092's
-    `v_max_chunks` is 2,000; at this budget the client's file is 386 slices and a
-    fully-populated 200,000-row file — the app's own cap — is under 1,000.
-    `lead-parse.test.ts` asserts the extrapolation so "no migration needed"
-    cannot quietly stop being true.
-  - ⚠ **Lowering `UPLOAD_CHUNK_ROWS` is deploy-safe in ONE DIRECTION ONLY.**
-    `appendLeadUpload()` caps a slice at the same constant, so a browser holding
-    the previous build posts 1,000-row slices at a server that now caps at 250
-    and is refused by name. That is a cached page reloading, not a data risk:
-    nothing is written until the commit.
+  ⚠ **The two walls pull opposite ways, so chunk size cannot satisfy both.**
+  Bigger slices run the isolate out of memory; smaller ones make a burst. Every
+  tuning of `UPLOAD_CHUNK_BYTES` trades one for the other, which is why the fix
+  is ARCHITECTURAL and not a fourth number.
 
-- **An append is IDEMPOTENT and RETRIED, and that is what finally made a large
-  upload finish.** The budget above held its promise and the client's export
-  still stopped part way — after 7,999 rows, then 53,646, then 80,012, then
-  54,496 (part 220 of 322).
+  **So the rows stop going through our Worker.** `stageSliceDirect()` in
+  `src/lib/lead-upload-direct.ts` inserts each slice **straight into
+  `public.lead_upload_chunks`** with the browser's Supabase client. `begin`,
+  `commit` and `cancel` stay server actions — one tiny request each per upload,
+  so nothing can burst, and the commit MUST stay there: it is the irreversible
+  swap, it needs `requireAdmin()`, it carries `lead_upload_commit()`'s 120s
+  `statement_timeout`, and `revalidatePath()` is a server action's to call.
+
+  - ⚠ **CODE-ONLY. No migration, and that is the point rather than luck.** 0092
+    §2 already granted `insert` and `select` on `lead_upload_chunks` to
+    `authenticated` behind policies asking `is_admin()` **and**
+    `admin = auth.uid()` on the parent batch — because the append ALWAYS ran as
+    the admin's own session, just one hop further away. Moving the hop does not
+    change who Postgres thinks is asking. The policies were dumped from the live
+    database and matched the migration before a line was written.
+  - ⚠ **The ANON key, under the admin's own session — never a service role.** A
+    bulk path is exactly where somebody reaches for one. What holds is
+    `lead_upload_chunks_insert`, evaluated by Postgres per row; a rep gets 42501
+    and so does a second admin reaching into this batch, both asserted against a
+    real database. `lead-upload-retry.test.ts` fails if the form or the direct
+    module so much as mentions `SERVICE_ROLE`, `createAdminClient` or
+    `supabase/admin`.
+  - **`UPLOAD_CHUNK_BYTES` is 768 KB and `UPLOAD_CHUNK_ROWS` is 1,000**, both
+    raised now that neither wall applies. The ROW cap is what binds: 768 KB sits
+    just above a thousand fully-populated rows (~620 KB), so a slice is a round
+    thousand rows on a sparse export and on a dense one alike. The byte budget
+    is still the guarantee, measured rather than reasoned about.
+  - **`MAX_CHUNK_BYTES` (now 1.5 MiB) is a CEILING, not a second budget**, and is
+    kept at twice the budget. A slice must carry at least one row or the loop
+    never terminates, so a row larger than the budget goes up alone in a slice
+    that exceeds it; `parseLeadSheet()` refuses such a file by SPREADSHEET ROW
+    NUMBER. Nothing can trigger it — nineteen cells at `MAX_CELL_LENGTH` is
+    about 28 KB — which is the point: it guards the CONSTANTS, replacing a
+    comment that said the case was impossible because "a row is capped at 19 ×
+    `MAX_CELL_LENGTH` ≈ 9.5 KB", which counted characters and called them bytes.
+  - **Still far inside 0092's slice backstop.** `v_max_chunks` is 2,000; the
+    client's file is 82 slices, 100,000 rows is 100, and a fully-populated
+    200,000-row file — the app's own cap — is ~200. `lead-parse.test.ts` asserts
+    the slice count for the client's shape so the claim cannot quietly expire.
+  - **What the direct insert gives up, and why neither matters.** The RPC body
+    also checked the batch's freshness window and the 2,000-slice backstop; a
+    table insert sees neither. `lead_upload_commit()` re-checks the window
+    (0092 §4d), so a stale batch is still refused — at the commit rather than on
+    the slice. The slice backstop becomes app-side only, which widens nothing:
+    `lead_upload_append()` is granted to `authenticated` and an admin could
+    always have called it directly with any payload.
+  - ⚠ **A vanished batch answers 42501, not 23503** — measured, not assumed. The
+    INSERT policy's `exists` over the parent cannot be satisfied when the parent
+    is gone, and `with check` runs before the referential action, so the row
+    never reaches the foreign key. Both codes are on
+    `appendFailureIsRetryable()`'s permanent list, so the retry is terminal
+    either way, which is right: the upload has to be started again.
+  - **Measured end to end against a local Supabase, on real .xlsx fixtures with
+    every one of the nineteen columns populated:**
+
+    | rows | slices | requests | largest slice | parse | inserts | commit | in `leads` |
+    | --- | --- | --- | --- | --- | --- | --- | --- |
+    | 81,381 | 82 | 83 | 589.7 KiB | 3.2s | 2.9s | 4.1s | 81,381 |
+    | 100,000 | 100 | 101 | 589.7 KiB | 3.9s | 3.4s | 5.6s | 100,000 |
+
+    One slice is deliberately re-sent in each run and neither added a row. The
+    589.7 KiB body also answers the only open question about the new budget: a
+    PostgREST request that size is accepted without complaint.
+  - **`leadChunkSchema` still runs, in the browser, and its reason NARROWED.**
+    The server action re-validated because a Server Action is a forgeable JSON
+    body; there is no such wire now. What is left is that the browser writes the
+    `rows` jsonb COLUMN itself and nothing downstream strips a stray key or an
+    over-long cell — `replace_leads()` reads every field with `->>` and stores
+    what it finds. Same schema, same row cap, one reader.
+  - ⚠ **`appendLeadUpload()` and `countStagedSlices()` are DELETED, not left
+    dormant.** A dead server action that carries bulk rows is the trap this
+    change exists to remove — the Mappls call, for the Mappls reason: git history
+    is a better archive than a path the next reader thinks is live.
+    `lead-upload-retry.test.ts` asserts the action file exports exactly
+    `beginLeadUpload`, `cancelLeadUpload` and `commitLeadUpload` and mentions
+    neither `lead_upload_append` nor `lead_upload_chunks`.
+
+- **An append is IDEMPOTENT and RETRIED, and that is what makes the direct
+  insert safe to retry at all.** Before the architectural fix above, the client's
+  export stopped after 7,999 rows, then 53,646, then 80,012, then 54,496 (part
+  220 of 322).
 
   ⚠ **A failure position that MOVES is the whole diagnosis.** A data wall fails
   at the same row every time; that repeatability is exactly what made the 500 KB
   budget look like a bad row at position 8,000 until somebody measured it. A
-  position that wanders across attempts on one unchanged file is the opposite
-  finding: there is no bad row and no ceiling. One append out of three
-  hundred-odd met a Worker isolate being recycled or briefly under memory
-  pressure and came back 500. The staging and 0097's fast commit are both fine.
-  What was missing was the ability to survive a single bad request.
+  position that wanders across attempts on one unchanged file says there is no
+  bad row and no ceiling — one request out of three hundred-odd simply did not
+  come back. (It later turned out to be the edge's 403, which no retry can win;
+  the retry is still right for the failure it was built for, which is now the
+  only one left: one insert out of eighty meeting a dropped pooler connection.)
 
   ⚠ **And a retry could not safely be ADDED until migration 0101.** 0092 §4c
   numbered each slice `max(seq) + 1` in the database, deliberately, so a client
@@ -452,37 +516,43 @@ faster. See README for both.
   (an isolate killed after the write, exactly) would be staged TWICE and written
   twice into the snapshot, with a receipt that agreed with itself.
 
-  **0101 moves the number to the CALLER.** `appendLeadUpload(batchId, slice,
-  index)` posts part `i` as `seq = i`, and the RPC inserts `on conflict on
-  constraint lead_upload_chunks_seq_unique do nothing` — so a re-send writes
-  nothing, however many times it fires. The three-way `resumeDecision()` guard
-  and its read-back are **gone**, along with the problem they solved.
+  **0101 moved the number to the CALLER, and the direct insert keeps it there.**
+  `stageSliceDirect(supabase, batchId, slice, index)` posts part `i` as
+  `seq = i` and upserts `{ onConflict: "batch_id,seq", ignoreDuplicates: true }`
+  — which is PostgREST's spelling of the RPC's `on conflict on constraint
+  lead_upload_chunks_seq_unique do nothing`. Same guarantee, different dialect:
+  a re-send writes nothing, however many times it fires. The three-way
+  `resumeDecision()` guard and its read-back are **gone** with the problem they
+  solved.
 
-  - ⚠ **0101 is MIGRATION-FIRST SAFE, which is the reverse of 0027 and 0097.**
-    `p_seq integer default null` keeps BOTH call shapes resolving to one
-    function: two arguments takes 0092's `max(seq) + 1` branch verbatim, three
-    takes the `on conflict` one. So apply it and the live build keeps uploading
-    unchanged, then ship the code. **It must be ONE overload, never two** — a
-    three-argument sibling beside the two-argument form makes a two-argument
-    call ambiguous and PostgREST answers PGRST203, breaking the live build on
-    its first append. 0101 §3a asserts the count is one. The null branch is
-    compatibility for a cached page, not a second supported mode — it is 0092's
-    arithmetic reproduced rather than improved, so a page from the previous
-    build behaves exactly as it did yesterday.
-  - **Both failure shapes are retried now, and the split moved to the CODE.**
-    The rule was "ONLY A THROW IS RETRIED", split on "did the action return or
-    throw" — right that a RETURN is an answer our own code reached, wrong that
-    every such answer is permanent, since `appendLeadUpload()` composes a
-    sentence out of whatever the RPC said and that may have been a dropped
-    pooler connection. So the action classifies its own refusal from the error's
-    SQLSTATE and returns `retryable`; `stageWithRetry()` reads the flag. Still
-    no matching on message text, ever.
+  - ⚠ **`ignoreDuplicates`, NEVER the default `merge-duplicates`.** A merge is
+    `on conflict do update`, which needs an UPDATE grant 0092 deliberately
+    withheld — a staged slice is written once and read once — and would make a
+    retry REWRITE the row rather than skip it: the same answer by luck instead of
+    by construction. The conflict target must be spelled as the COLUMN PAIR,
+    because `on_conflict` takes columns and infers the index; handed the
+    constraint's NAME, PostgREST looks for a column so called and answers 42703.
+  - ⚠ **No `.select()` is chained**, so postgrest-js sends no `return=`
+    preference and PostgREST's `return=minimal` applies: nothing comes back, the
+    insert needs no SELECT policy, and a thousand-row slice is not serialised
+    straight back at us.
+  - **The RPC stays installed, and is still tested.** `lead_upload_append()` is
+    not dropped — `leads.test.ts` exercises both its branches — so rolling the
+    code back is a deploy, not a migration.
+  - **Both failure shapes are retried, and the split lives in the CODE.** The
+    rule was "ONLY A THROW IS RETRIED", split on "did the call return or throw" —
+    right that a RETURN is an answer our own code reached, wrong that every such
+    answer is permanent, since a sentence may be composed out of a dropped pooler
+    connection. So `stageSliceDirect()` classifies its own refusal from the
+    error's CODE and returns `retryable`; `stageWithRetry()` reads the flag.
+    Still no matching on message text, ever.
     `appendFailureIsRetryable()` is a **deny-list** — the permanent failures can
     be named (42501, P0002, 23514, 23503, the DATABASE_BEHIND codes, a lost
     session) and the transient ones cannot, so anything unrecognised is retried.
-    Getting that default wrong costs four round trips; getting it wrong the
-    other way abandons an 80,000-row upload because nobody listed the code the
-    pooler happened to return.
+    It needed **no change** for the direct path: it was already written against
+    the PostgREST error shape (`{code}`), which is exactly what a table insert
+    returns, because the RPC was reached through the same PostgREST. A dropped
+    fetch arrives as `{code: ""}` and is retried.
   - ⚠ **`retryable` is read as `=== true`, because ABSENT MEANS NO.** It is
     optional, so an omission is a path that did not think about it — and a
     refusal of unknown provenance is one to report, not to hammer.
@@ -490,33 +560,31 @@ faster. See README for both.
     TESTED.** It was a loop inside a `use client` component this project has no
     DOM to render, so the most a test could say was that certain lines were
     present. `stageWithRetry()` takes its `post` and its `sleep` as arguments: a
-    fake post fails on a chosen attempt and a fake sleep records the gap, so
-    "an append that fails once is retried and the slice lands exactly once" is
-    asserted rather than argued. Five attempts, four gaps (0.5/1/2/4s), and the
-    last gap REPEATS rather than falling to zero so raising the attempt count
-    cannot turn the extra ones into a burst.
+    fake post fails on a chosen attempt and a fake sleep records the gap, so "an
+    insert that fails once is retried and the slice lands exactly once" is
+    asserted rather than argued — and since the insert takes its CLIENT as an
+    argument too, `lead-upload-direct.test.ts` can assert that the re-sent
+    request is byte-for-byte the first one. Five attempts, four gaps
+    (0.5/1/2/4s), and the last gap REPEATS rather than falling to zero so raising
+    the attempt count cannot turn the extra ones into a burst.
   - ⚠ **What a client-assigned sequence gives up is CONTIGUITY, and the form
     checks it before the commit.** `max(seq) + 1` could not leave a GAP; a
     caller naming its own numbers can, and `lead_upload_commit()` aggregates
-    whatever is staged in `seq` order — so a batch missing slice 140 commits as
-    a snapshot quietly SHORT by 250 rows, with a receipt that looks like a
-    success. `replaceAll()` therefore asks `countStagedSlices()` ONCE, after the
-    last append and before the irreversible swap, and `stagedBatchIsComplete()`
-    refuses on a mismatch. **Nothing in the database will refuse it** — proved
-    rather than assumed, by the "commits a gapped batch short" test. A FAILED
-    read is not a failed check: null means the HEAD request did not come back,
-    which says nothing about what is staged, so it is logged and allowed
-    through. `countStagedSlices()` survives for this and only this; it is no
-    longer on the retry path.
-  - **A ~10 ms yield between appends is cheap insurance, not the fix.** It
-    spaces ~370 back-to-back requests so a warm isolate gets a breath. Whether
-    it helps is not measurable from the browser, which is why it is small enough
-    to cost nothing and why the retry is what the guarantee rests on.
-  - **Measured at 100,000 rows, locally and end to end:** 474 slices, 475
-    requests with one deliberately re-sent, 100,000 rows in `public.leads` and
-    no duplicate — parse 3.8s, appends 5.5s, commit 5.3s.
-    `tests/integration/upload-measure.test.ts` re-sends a slice at full scale
-    for exactly that reason: a doubled one would read as `rows + 250`.
+    whatever is staged in `seq` order — so a batch missing one slice commits as
+    a snapshot quietly SHORT by a thousand rows, with a receipt that looks like a
+    success. `replaceAll()` therefore asks `countStagedSlicesDirect()` ONCE,
+    after the last insert and before the irreversible swap, and
+    `stagedBatchIsComplete()` refuses on a mismatch. **Nothing in the database
+    will refuse it** — proved rather than assumed, by the "commits a gapped batch
+    short" test. A FAILED read is not a failed check: null means the request did
+    not come back, which says nothing about what is staged, so it is logged and
+    allowed through.
+  - **A ~10 ms yield between slices is cheap insurance, not the fix.** It was
+    added to give a warm isolate a breath across ~370 back-to-back requests; both
+    halves of that are gone. What it still buys is that the inserts are paced
+    rather than fired as fast as a `for` loop can issue them — which is the shape
+    that drew the edge's attention — so it stays, small enough to cost nothing
+    and claiming nothing.
 
 - **A spreadsheet taller than an argument list used to crash the parser.**
   `readSheetGrid()` built its grid from `Math.max(...rows.keys())`, and a spread

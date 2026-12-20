@@ -390,6 +390,7 @@ const stripComments = (source: string) =>
 
 const FORM = "src/components/leads/leads-upload-form.tsx";
 const ACTIONS = "src/lib/lead-upload-actions.ts";
+const DIRECT = "src/lib/lead-upload-direct.ts";
 
 /**
  * ⚠ SOURCE-LEVEL, FOR THE REASON `leads-mask-per-upload.test.ts` GIVES: proving
@@ -397,30 +398,91 @@ const ACTIONS = "src/lib/lead-upload-actions.ts";
  * is a single line whose absence would silently undo the change, and pinning the
  * line is what actually prevents that.
  */
-describe("the form and the action are wired to 0101", () => {
+describe("the form and the direct insert are wired to 0101", () => {
   const form = read(FORM);
   const actions = read(ACTIONS);
+  const direct = read(DIRECT);
 
   it("posts the slice's own index as its sequence", () => {
     // seq = the part's index, so a retry of part 219 is always seq 219 and the
-    // RPC's `on conflict do nothing` recognises it. A counter of the action's
-    // own would be a second opinion about the same fact.
-    expect(form).toContain("appendLeadUpload(batchId, slice, index)");
-    expect(actions).toContain("p_seq: seq,");
+    // upsert's `ignoreDuplicates` recognises it. A counter of the helper's own
+    // would be a second opinion about the same fact.
+    expect(form).toContain("stageSliceDirect(supabase, batchId, slice, index)");
+    expect(stripComments(direct)).toContain("{ batch_id: batchId, seq, rows: parsed.data.rows }");
+  });
+
+  /*
+   * ⚠ THE WHOLE POINT OF THE DIRECT PATH: `on conflict do nothing`, spelled as
+   * PostgREST spells it. `ignoreDuplicates: false` would be `on conflict do
+   * update`, which needs an UPDATE grant 0092 deliberately did not give and
+   * would make a retry REWRITE the row rather than skip it — the same answer by
+   * luck rather than by construction.
+   */
+  it("inserts a slice as an ignore-duplicates upsert on (batch_id, seq)", () => {
+    const body = stripComments(direct);
+    expect(body).toContain("ignoreDuplicates: true");
+    expect(body).toContain('const ON_CONFLICT = "batch_id,seq"');
+    expect(body).toContain("onConflict: ON_CONFLICT");
   });
 
   it("classifies its own refusals rather than leaving the browser to guess", () => {
-    expect(actions).toContain("retryable: appendFailureIsRetryable(error)");
+    expect(direct).toContain("retryable: appendFailureIsRetryable(error)");
     // Every other refusal path says so explicitly; absent would mean a path
     // that did not think about it.
-    expect(actions).toContain("retryable: false");
+    expect(direct).toContain("retryable: false");
+  });
+
+  /*
+   * ⚠ THE WORKER IS OUT OF THE DATA PATH, AND THIS IS THE LINE THAT HOLDS IT
+   * THERE. Two walls were met in turn and neither is a chunk size: 500 KB slices
+   * exhausted the isolate's fixed 128 MB at append nine, and the 128 KB slices
+   * that fixed it turned the upload into ~322 rapid POSTs that Cloudflare's edge
+   * answered with HTTP 403 from part 220 — every attempt, which is why the retry
+   * above could not save it. Re-introducing a per-slice server action would walk
+   * straight back into one of the two, so the action file must hold the three
+   * control calls and nothing that carries rows.
+   */
+  it("keeps the bulk rows off every server action", () => {
+    const body = stripComments(actions);
+    expect(body).not.toContain("lead_upload_append");
+    expect(body).not.toContain("appendLeadUpload");
+    expect(body).not.toContain("lead_upload_chunks");
+
+    // Exactly the three tiny control calls, each one request per upload.
+    const exported = [...body.matchAll(/export async function (\w+)/g)].map(
+      (match) => match[1],
+    );
+    expect(exported.sort()).toEqual([
+      "beginLeadUpload",
+      "cancelLeadUpload",
+      "commitLeadUpload",
+    ]);
+
+    // And the form reaches the staging table through the browser client only.
+    expect(stripComments(form)).not.toContain("appendLeadUpload");
+    expect(form).toContain('from "@/lib/supabase/client"');
+  });
+
+  /*
+   * ⚠ THE ANON KEY, AND NOTHING ELEVATED. The direct insert is safe because the
+   * policy refusing it is `lead_upload_chunks_insert` (0092 §2) under the
+   * admin's own `auth.uid()`. A service-role client anywhere near this path
+   * would bypass that policy entirely and is exactly what a bulk path tempts
+   * somebody into.
+   */
+  it("never reaches for an elevated key", () => {
+    for (const source of [form, direct]) {
+      expect(source).not.toContain("SERVICE_ROLE");
+      expect(source).not.toContain("createAdminClient");
+      expect(source).not.toContain("supabase/admin");
+    }
   });
 
   /*
    * ⚠ THE READ-BACK IS GONE FROM THE RETRY PATH, which is the simplification
-   * 0101 buys. `countStagedSlices()` survives for a different job — the
-   * completeness check below — so its presence proves nothing; what matters is
-   * that the three-way decision it used to feed is gone.
+   * 0101 buys. The staged count survives for a different job — the completeness
+   * check below — so its presence proves nothing; what matters is that the
+   * three-way decision it used to feed is gone.
    */
   it("no longer infers what landed from a staged count", () => {
     expect(stripComments(form)).not.toContain("resumeDecision");
@@ -432,8 +494,8 @@ describe("the form and the action are wired to 0101", () => {
   /*
    * ⚠ THE COMPLETENESS CHECK, which is the one thing a client-assigned sequence
    * gives up. `max(seq) + 1` could not leave a gap; a caller naming its own
-   * numbers can, and a batch missing slice 140 commits as a snapshot quietly
-   * short by 250 rows — a failure that looks like a success.
+   * numbers can, and a batch missing one slice commits as a snapshot quietly
+   * short by a thousand rows — a failure that looks like a success.
    */
   it("refuses to commit a batch that is not holding every slice", () => {
     expect(form).toContain("stagedBatchIsComplete(staged, slices.length)");
@@ -446,7 +508,7 @@ describe("the form and the action are wired to 0101", () => {
     expect(check).toBeLessThan(commit);
   });
 
-  it("pauses between appends but not after the last one", () => {
+  it("pauses between slices but not after the last one", () => {
     expect(form).toContain("if (index + 1 < slices.length) await wait(APPEND_YIELD_MS)");
   });
 });

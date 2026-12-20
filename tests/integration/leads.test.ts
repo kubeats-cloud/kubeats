@@ -2510,6 +2510,330 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
       });
     });
 
+    /* ---- 5b. the browser's own insert, with the Worker out of the way --- */
+
+    /*
+     * ⚠ THIS IS THE PATH THAT NOW SHIPS, AND IT HAS TO BE PROVED AGAINST THE
+     * REAL POLICIES RATHER THAN A FAKE CLIENT. Two walls were met in turn and
+     * neither is a chunk size anybody can tune around:
+     *
+     *   500 KB a slice (~95 requests) exhausted the Cloudflare Worker isolate's
+     *   FIXED 128 MB and the upload stopped after eight or nine appends, every
+     *   time, on three attempts.
+     *
+     *   128 KB a slice (~322 requests) fixed the memory and met the edge: from
+     *   about part 220 EVERY attempt came back HTTP 403 — Cloudflare refusing a
+     *   burst of rapid POSTs at one Next endpoint. Migration 0101's retry was
+     *   already live and could not help, because all five attempts met the same
+     *   403.
+     *
+     * So the rows stop travelling through our Worker: the browser inserts each
+     * slice straight into `lead_upload_chunks` with its own authenticated
+     * client, and only `begin`/`commit`/`cancel` — one tiny request each —
+     * remain server-side. `src/lib/lead-upload-direct.ts` holds that code.
+     *
+     * ⚠ AND IT NEEDED NO MIGRATION, WHICH IS WHAT THIS BLOCK CHECKS FIRST. 0092
+     * §2 already granted `insert` and `select` on `lead_upload_chunks` to
+     * `authenticated` behind policies asking `is_admin()` AND
+     * `admin = auth.uid()` on the parent batch — because the append ALWAYS ran
+     * as the admin's own session, just one hop further away. Moving the hop does
+     * not change who Postgres thinks is asking.
+     */
+    describe("the browser's direct insert into lead_upload_chunks", () => {
+      /*
+       * These commit, so they replace the snapshot — the same bargain the 0101
+       * block makes, and the same restoration, so section 6 still counts the
+       * fixture.
+       */
+      afterAll(async () => {
+        if (!configured) return;
+        await stagedUpload(admin, parsedRows, [CHUNK_A]);
+      });
+
+      const seqsIn = async (batch: string) => {
+        const rows = await admin
+          .from("lead_upload_chunks")
+          .select("seq")
+          .eq("batch_id", batch)
+          .order("seq");
+        expect(rows.error).toBeNull();
+        return (rows.data ?? []).map((row) => row.seq as number);
+      };
+
+      /** Exactly what `stageSliceDirect()` posts, including the conflict target. */
+      const insertSlice = (
+        client: SupabaseClient,
+        batch: string,
+        rows: unknown,
+        seq: number,
+      ) =>
+        client
+          .from("lead_upload_chunks")
+          .upsert(
+            { batch_id: batch, seq, rows },
+            { onConflict: "batch_id,seq", ignoreDuplicates: true },
+          );
+
+      it("stages a slice the admin inserts directly, at the seq they named", async () => {
+        const begun = await admin.rpc("lead_upload_begin");
+        expect(begun.error).toBeNull();
+        const batch = begun.data as string;
+
+        // Out of order on purpose: nothing renumbers them now, so 2, 0, 1 must
+        // come back as 0, 1, 2 by VALUE rather than by arrival.
+        for (const seq of [2, 0, 1]) {
+          const inserted = await insertSlice(
+            admin,
+            batch,
+            [{ source_name: CHUNK_B, name: `Direct ${seq}` }],
+            seq,
+          );
+          expect(inserted.error).toBeNull();
+        }
+
+        expect(await seqsIn(batch)).toEqual([0, 1, 2]);
+        await admin.rpc("lead_upload_cancel", { p_batch: batch });
+      });
+
+      /*
+       * ⚠ THE IDEMPOTENCY, AGAINST A REAL UNIQUE INDEX. `ignoreDuplicates` is
+       * PostgREST's `on conflict do nothing`, and it only does anything because
+       * `lead_upload_chunks_seq_unique` is there to conflict against. A re-send
+       * must write NOTHING — not error, not overwrite.
+       */
+      it("makes a re-sent slice a no-op rather than a second row", async () => {
+        const begun = await admin.rpc("lead_upload_begin");
+        const batch = begun.data as string;
+
+        const slice = [{ source_name: CHUNK_B, name: "Sent Once" }];
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          const inserted = await insertSlice(admin, batch, slice, 0);
+          expect(inserted.error, `attempt ${attempt + 1} was refused`).toBeNull();
+        }
+
+        expect(await seqsIn(batch)).toEqual([0]);
+
+        /*
+         * ⚠ AND IT IGNORED THE DUPLICATE RATHER THAN MERGING IT, which is the
+         * difference between `resolution=ignore-duplicates` and
+         * `merge-duplicates`. A merge would need an UPDATE grant 0092
+         * deliberately withheld — so the FIRST payload must be the one that
+         * stands, and a re-send carrying different rows must change nothing.
+         */
+        const overwrite = await insertSlice(
+          admin,
+          batch,
+          [{ source_name: CHUNK_B, name: "Sent Twice" }],
+          0,
+        );
+        expect(overwrite.error).toBeNull();
+
+        const stored = await admin
+          .from("lead_upload_chunks")
+          .select("rows")
+          .eq("batch_id", batch)
+          .eq("seq", 0)
+          .single();
+        expect(stored.error).toBeNull();
+        expect((stored.data?.rows as { name: string }[])[0].name).toBe("Sent Once");
+
+        await admin.rpc("lead_upload_cancel", { p_batch: batch });
+      });
+
+      /*
+       * ⚠ THE WHOLE POINT OF NOT NEEDING A MIGRATION: the policies that refused
+       * a rep through the RPC refuse them through the table too, because it is
+       * the same `is_admin()` evaluated by Postgres on the row. A rep who learns
+       * a batch id must be able to do NOTHING with it.
+       */
+      it("refuses a rep, on both the insert and the read", async () => {
+        const begun = await admin.rpc("lead_upload_begin");
+        const batch = begun.data as string;
+
+        const repInsert = await insertSlice(
+          repA,
+          batch,
+          [{ source_name: CHUNK_B, name: "By A Rep" }],
+          0,
+        );
+        expect(repInsert.error, "a rep inserted a slice directly").not.toBeNull();
+        expect(repInsert.error?.code).toBe("42501");
+
+        const repRead = await repA
+          .from("lead_upload_chunks")
+          .select("seq")
+          .eq("batch_id", batch);
+        // RLS hides rather than errors on a read: an empty list, never a row.
+        expect(repRead.data ?? []).toEqual([]);
+
+        const repBatches = await repA.from("lead_upload_batches").select("id");
+        expect(repBatches.data ?? []).toEqual([]);
+
+        expect(await seqsIn(batch)).toEqual([]);
+        await admin.rpc("lead_upload_cancel", { p_batch: batch });
+      });
+
+      /*
+       * ⚠ AND A SECOND ADMIN IS REFUSED TOO, WHICH `is_admin()` ALONE WOULD NOT
+       * DO. The ownership half of the policy is what stops one admin's slices
+       * landing in another admin's snapshot, under their name and on their
+       * receipt — 0092's header gives that as the reason both clauses are on
+       * every policy.
+       */
+      it("refuses another admin reaching into this batch", async () => {
+        const begun = await admin.rpc("lead_upload_begin");
+        const batch = begun.data as string;
+
+        const smuggled = await insertSlice(
+          other,
+          batch,
+          [{ source_name: CHUNK_B, name: "Smuggled In" }],
+          0,
+        );
+        expect(smuggled.error, "another admin inserted a slice").not.toBeNull();
+        expect(smuggled.error?.code).toBe("42501");
+
+        const peeked = await other
+          .from("lead_upload_chunks")
+          .select("seq")
+          .eq("batch_id", batch);
+        expect(peeked.data ?? []).toEqual([]);
+
+        expect(await seqsIn(batch)).toEqual([]);
+        await admin.rpc("lead_upload_cancel", { p_batch: batch });
+      });
+
+      /*
+       * ⚠ THE TABLE'S OWN CHECKS STILL HOLD WITHOUT THE RPC BODY IN FRONT OF
+       * THEM, which is the one thing a direct insert genuinely changes. The RPC
+       * raised a sentence for a non-array and a negative seq; the constraints
+       * `lead_upload_chunks_rows_array` and `lead_upload_chunks_seq_positive`
+       * are what actually refuse them, and they are still there.
+       */
+      it("still refuses a non-array payload and a negative seq", async () => {
+        const begun = await admin.rpc("lead_upload_begin");
+        const batch = begun.data as string;
+
+        const notAnArray = await insertSlice(
+          admin,
+          batch,
+          { source_name: CHUNK_B, name: "Not A List" },
+          0,
+        );
+        expect(notAnArray.error?.code).toBe("23514");
+
+        const negative = await insertSlice(
+          admin,
+          batch,
+          [{ source_name: CHUNK_B, name: "Below Zero" }],
+          -1,
+        );
+        expect(negative.error?.code).toBe("23514");
+
+        /*
+         * ⚠ A BATCH THAT DOES NOT EXIST IS THE POLICY'S ANSWER, NOT THE FOREIGN
+         * KEY'S, and this was measured rather than assumed — the expectation
+         * here read 23503 and the database said 42501. The INSERT policy's
+         * `exists (select 1 from lead_upload_batches b where b.id = batch_id
+         * and b.admin = auth.uid())` cannot be satisfied by a row whose parent
+         * is absent, and `with check` is evaluated before the referential
+         * action, so the row never reaches `lead_upload_chunks_batch_id_fkey`.
+         *
+         * It matters only for the retry, and it is safe either way: 42501 and
+         * 23503 are BOTH on `appendFailureIsRetryable()`'s permanent list, so a
+         * batch swept between `begin` and an insert is terminal whichever of the
+         * two answers — which is right, because the upload has to be started
+         * again and no number of attempts will un-sweep it.
+         */
+        const noBatch = await insertSlice(
+          admin,
+          crypto.randomUUID(),
+          [{ source_name: CHUNK_B, name: "Nowhere" }],
+          0,
+        );
+        expect(noBatch.error?.code).toBe("42501");
+
+        expect(await seqsIn(batch)).toEqual([]);
+        await admin.rpc("lead_upload_cancel", { p_batch: batch });
+      });
+
+      /*
+       * ⚠ AND THE WHOLE THING END TO END ON THE SHIPPING PATH: direct inserts,
+       * one slice deliberately re-sent, the completeness read the form makes,
+       * then the server-side commit. The receipt is not the proof — the ROWS
+       * are, because a doubled slice is exactly the failure a receipt agrees
+       * with itself about.
+       */
+      it("commits each row exactly once after a direct slice was re-sent", async () => {
+        const rows = Array.from({ length: 12 }, (_, index) => ({
+          source_name: index % 2 === 0 ? CHUNK_A : CHUNK_B,
+          name: `Direct Row ${index}`,
+          candidate_id: `direct-${index}`,
+        }));
+
+        const begun = await admin.rpc("lead_upload_begin");
+        const batch = begun.data as string;
+
+        const slices = [
+          rows.slice(0, 3),
+          rows.slice(3, 6),
+          rows.slice(6, 9),
+          rows.slice(9),
+        ];
+        let requests = 0;
+        for (let index = 0; index < slices.length; index += 1) {
+          const attempts = index === 1 ? 3 : 1;
+          for (let attempt = 0; attempt < attempts; attempt += 1) {
+            requests += 1;
+            const inserted = await insertSlice(admin, batch, slices[index], index);
+            expect(inserted.error).toBeNull();
+          }
+        }
+
+        expect(requests).toBe(6);
+
+        /*
+         * The completeness check `replaceAll()` makes, in the shape
+         * `countStagedSlicesDirect()` makes it — a head request for a count,
+         * from the admin's own session, standing in front of the irreversible
+         * swap.
+         */
+        const staged = await admin
+          .from("lead_upload_chunks")
+          .select("seq", { count: "exact", head: true })
+          .eq("batch_id", batch);
+        expect(staged.error).toBeNull();
+        expect(staged.count).toBe(slices.length);
+
+        const committed = await admin.rpc("lead_upload_commit", {
+          p_batch: batch,
+          p_masked_sources: [CHUNK_A],
+        });
+        expect(committed.error).toBeNull();
+        expect((committed.data as LeadReceipt).total).toBe(rows.length);
+
+        const stored = await service
+          .from("leads")
+          .select("candidate_id, name, masked, source_name")
+          .like("candidate_id", "direct-%");
+        expect(stored.error).toBeNull();
+        const names = (stored.data ?? []).map((row) => row.name as string).sort();
+        expect(names).toHaveLength(rows.length);
+        expect(new Set(names).size).toBe(rows.length);
+
+        // The masking a direct insert cannot compute still applied, because the
+        // commit resolves it in SQL against the source each row landed on.
+        const maskedRows = (stored.data ?? []).filter(
+          (row) => row.source_name === CHUNK_A,
+        );
+        expect(maskedRows.length).toBeGreaterThan(0);
+        expect(maskedRows.every((row) => row.masked === true)).toBe(true);
+
+        // Staging is empty again: the batch took its slices with it.
+        expect(await seqsIn(batch)).toEqual([]);
+      });
+    });
+
     /* ---- 6. the counts the admin screen reads --------------------- */
 
     /*

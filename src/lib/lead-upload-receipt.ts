@@ -42,7 +42,7 @@ export type LeadUploadState = AdminState & { summary?: LeadUploadSummary };
  * somebody improved the wording in `errors.ts`.
  *
  * ⚠ ABSENT MEANS "NOT RETRYABLE", not "unknown". Every refusal in
- * `appendLeadUpload()` sets it explicitly, so an omission is a path that did not
+ * `stageSliceDirect()` sets it explicitly, so an omission is a path that did not
  * think about it — and a failure of unknown provenance is one the form should
  * report rather than hammer. The one place that genuinely cannot classify is a
  * THROW, which never produces a state at all and is retried on its own account.

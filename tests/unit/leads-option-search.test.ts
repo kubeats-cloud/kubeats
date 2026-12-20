@@ -349,7 +349,25 @@ describe("the upload form's mask list searches and selects in bulk", () => {
      */
     expect(upload).toContain("replaceAll(stage.parsed.rows, [...masked])");
     expect(upload).toContain("Replace all leads with these");
-    expect(code(upload)).not.toContain("createClient");
+
+    /*
+     * ⚠ THE FILE NEVER LEAVES THE BROWSER, AND THIS NOW HAS TO BE SAID
+     * PROPERLY. It read `not.toContain("createClient")`, which was a proxy for
+     * the rule and has stopped being one: the form builds a browser Supabase
+     * client deliberately, because the staged SLICES go straight to
+     * `lead_upload_chunks` rather than through a per-slice server action — two
+     * walls, the Worker isolate's 128 MB and the edge's 403 on a ~322-request
+     * burst, and no chunk size satisfies both. What must stay true is the thing
+     * the proxy stood for: the ROWS are posted and the FILE is not. No bucket,
+     * no path convention, no retention question, and no raw spreadsheet full of
+     * phone numbers sitting in object storage waiting to be forgotten about.
+     */
+    const body = code(upload);
+    expect(body).not.toContain(".storage");
+    expect(body).not.toContain(".upload(");
+    expect(body).not.toContain("FormData");
+    // And what it does send is the parsed rows, a slice at a time.
+    expect(body).toContain("stageSliceDirect(supabase, batchId, slice, index)");
   });
 });
 

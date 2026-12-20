@@ -1955,27 +1955,75 @@ describe("sliceLeadRows", () => {
 
   /*
    * ⚠ THE BUDGET IS NOT SET BY THE BODY LIMIT ANY MORE, AND THIS IS WHERE THAT
-   * IS WRITTEN DOWN. 500 KB kept every append inside Next's 1 MB cap and the
-   * client's 81,381-row file failed anyway, stopping after eight or nine
-   * requests every single time — because a 488 KB append is buffered, expanded
-   * into ~862 objects of nineteen strings, cloned again by the server's
-   * re-validation and re-serialised for PostgREST, against the 128 MB a
-   * Cloudflare Worker isolate gets on every plan. The budget is what one request
-   * may ALLOCATE now, not what it may post.
+   * IS WRITTEN DOWN. The number has been set by three different limits in turn
+   * and each one was real:
    *
-   * These two assertions are the shape of that decision, so that raising the
-   * budget back towards the body limit fails here rather than in production
-   * three hundred requests into somebody's afternoon.
+   *   500 KB kept every append inside Next's 1 MB Server Action cap and the
+   *   client's 81,381-row file failed anyway, after eight or nine requests every
+   *   time — a 488 KB body is buffered, expanded into ~862 objects of nineteen
+   *   strings, cloned again by the server's re-validation and re-serialised for
+   *   PostgREST, against the 128 MB a Cloudflare Worker isolate gets on every
+   *   plan.
+   *
+   *   128 KB fixed that and met the opposite wall: ~322 rapid POSTs at one Next
+   *   endpoint is a BURST, and from about part 220 Cloudflare's edge answered
+   *   every attempt with HTTP 403. Migration 0101's retry was already live and
+   *   could not help.
+   *
+   *   768 KB is this one, and it is not a fourth guess at the same trade-off.
+   *   The rows no longer pass through the Worker at all — the browser inserts
+   *   each slice straight into `lead_upload_chunks` under 0092 §2's RLS policy
+   *   (`lead-upload-direct.ts`) — so the body limit, the isolate and the burst
+   *   are all gone and the only thing left to balance is round trips.
+   *
+   * These assertions are the shape of that decision, so that a change which
+   * re-introduced either wall fails HERE rather than three hundred requests into
+   * somebody's afternoon.
    */
-  it("keeps the budget well under the body limit, not merely under it", () => {
-    const BODY_LIMIT = 1_048_576;
-    // Roughly an eighth, so the decoded-and-cloned cost of one request is a
-    // fraction of the isolate rather than a gamble on when the collector runs.
-    expect(UPLOAD_CHUNK_BYTES).toBeLessThanOrEqual(BODY_LIMIT / 8);
-    // And the ceiling — the one-oversized-row case — is still a postable request.
-    expect(MAX_CHUNK_BYTES).toBeLessThan(BODY_LIMIT / 2);
-    // The ceiling is a ceiling, not a second budget: it must sit above it.
+  it("keeps the slice count low enough that no burst reaches the edge", () => {
+    /*
+     * ⚠ THE SECOND WALL, IN ARITHMETIC. ~322 requests drew a 403; this holds the
+     * count for the client's real export inside a hundred, which is the same
+     * order as the ~95 that never drew one. Measured on their file's shape — a
+     * sparse export where only the first columns are populated — because that is
+     * the file that failed.
+     */
+    const sparse = Array.from({ length: 80_000 }, () =>
+      fill(
+        Object.fromEntries(
+          LEAD_FIELDS.filter((f) => f !== "name" && f !== "source_name").map(
+            (f) => [f, null],
+          ),
+        ) as Partial<Record<LeadField, string | null>>,
+      ),
+    );
+    expect(sliceLeadRows(sparse).length).toBeLessThanOrEqual(100);
+
+    /*
+     * ⚠ AND THE ROW CAP IS WHAT BINDS, WHICH IS DELIBERATE. The byte budget is
+     * the guarantee; the row count is the control. If the budget ever drops
+     * below a thousand dense rows the bound silently becomes the byte one and
+     * the slice count doubles, which is the direction the 403 lies in.
+     */
+    expect(
+      bytesOf(Array.from({ length: UPLOAD_CHUNK_ROWS }, () => fill())),
+    ).toBeLessThanOrEqual(UPLOAD_CHUNK_BYTES);
+  });
+
+  it("keeps the ceiling a ceiling, in step with the budget", () => {
+    // Twice the budget: a slice carrying one oversized row is larger than
+    // intended but still a request the database will take.
     expect(MAX_CHUNK_BYTES).toBeGreaterThanOrEqual(UPLOAD_CHUNK_BYTES * 2);
+    /*
+     * ⚠ AND THE SINGLE-REQUEST PATH'S LIMIT IS STILL REAL, which is why 1 MB is
+     * named here rather than deleted. `replaceLeads()` next door posts its rows
+     * as ONE Server Action body and is still capped by it; what changed is that
+     * the STAGED path no longer goes anywhere near a Server Action. A budget
+     * above the body limit would therefore be fine for staging and is pinned
+     * anyway, because the two paths share this slicer.
+     */
+    const BODY_LIMIT = 1_048_576;
+    expect(UPLOAD_CHUNK_BYTES).toBeLessThan(BODY_LIMIT);
   });
 
   /*

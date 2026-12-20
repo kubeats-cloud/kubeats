@@ -179,35 +179,45 @@ suite("a real large file, measured end to end", () => {
       const largest = Math.max(...sliceBytes);
 
       /*
-       * ⚠ THE MEASUREMENT, AND THE ASSERTION IS AGAINST THE REAL LIMIT, not
-       * against the budget. Checking `largest <= UPLOAD_CHUNK_BYTES` would only
-       * re-test the slicer, which `lead-parse.test.ts` already does; what
-       * matters here is the headroom under the 1 MB that actually refuses a
-       * request. Both are asserted, because they fail for different reasons.
+       * ⚠ THE MEASUREMENT, AND WHAT IT IS MEASURED AGAINST HAS MOVED. It used to
+       * be checked against Next's 1 MB Server Action body limit, because the
+       * slice travelled as one — and that limit no longer applies to this path
+       * at all: the rows go straight to PostgREST now. What is asserted instead
+       * is the slicer's own budget, and the SLICE COUNT, which is the number the
+       * second wall was about: ~322 requests drew an HTTP 403 from Cloudflare's
+       * edge and ~95 never did, so a file of this size staying under a couple of
+       * hundred is the property worth pinning.
        */
-      const ONE_MB = 1_048_576;
       expect(largest).toBeLessThanOrEqual(UPLOAD_CHUNK_BYTES);
-      expect(largest).toBeLessThan(ONE_MB / 2);
+      expect(slices.length).toBeLessThan(250);
+      // And still inside 0092's 2,000-slice backstop, by a wide margin.
+      expect(slices.length).toBeLessThan(2_000);
 
-      /* ---- the server's half: begin, append, commit ----------------- */
+      /* ---- the database half: begin, insert, commit ----------------- */
       const begun = await admin.rpc("lead_upload_begin");
       expect(begun.error).toBeNull();
       const batch = begun.data as string;
 
       /*
-       * ⚠ EVERY SLICE CARRIES ITS OWN NUMBER, as the form posts it since
-       * migration 0101 — `p_seq: index`. Measured on the path that actually
-       * ships: the two-argument compatibility branch is exercised by
-       * `leads.test.ts`'s 0092 block, and measuring one while shipping the
-       * other is how a timing becomes a number about nothing.
+       * ⚠ THE SLICES GO IN BY DIRECT INSERT, WHICH IS THE PATH THAT NOW SHIPS.
+       * `lead_upload_append()` is still installed and still tested by
+       * `leads.test.ts`, but the browser no longer calls it: the rows went
+       * through a Next server action on a Cloudflare Worker, and that is the one
+       * thing this upload could not survive. Measuring the RPC while shipping
+       * the insert is how a timing becomes a number about nothing.
+       *
+       * ⚠ EVERY SLICE STILL CARRIES ITS OWN NUMBER — part `i` as `seq = i`, as
+       * migration 0101 made possible and `stageSliceDirect()` keeps doing. The
+       * `ignoreDuplicates` upsert is PostgREST's spelling of the RPC's
+       * `on conflict on constraint … do nothing`, so the guarantee is the same
+       * one reached through a different dialect.
        *
        * ⚠ AND ONE SLICE IS SENT TWICE, which is what makes this a test of the
-       * RESILIENCE fix rather than only of the slicing. The client's upload kept
-       * stopping on one request out of three hundred-odd; the retry that now
-       * covers that is only safe because a re-send writes nothing. Doing it here
-       * at full scale proves the `on conflict do nothing` holds against a real
-       * file, and the row count at the foot proves it wrote nothing — a doubled
-       * slice would show up as `rows + 250` in the snapshot.
+       * RESILIENCE fix rather than only of the slicing. One request in eighty
+       * can still meet a dropped pooler connection; the retry that covers it is
+       * only safe because a re-send writes nothing. Doing it here at full scale
+       * proves that against a real file, and the row count at the foot proves it
+       * wrote nothing — a doubled slice would show up as `rows + 1,000`.
        */
       const resentAt = Math.floor(slices.length / 2);
 
@@ -215,19 +225,23 @@ suite("a real large file, measured end to end", () => {
       for (let index = 0; index < slices.length; index += 1) {
         const attempts = index === resentAt ? 2 : 1;
         for (let attempt = 0; attempt < attempts; attempt += 1) {
-          const appended = await admin.rpc("lead_upload_append", {
-            p_batch: batch,
-            p_rows: slices[index],
-            p_seq: index,
-          });
-          expect(appended.error).toBeNull();
+          const inserted = await admin
+            .from("lead_upload_chunks")
+            .upsert(
+              { batch_id: batch, seq: index, rows: slices[index] },
+              { onConflict: "batch_id,seq", ignoreDuplicates: true },
+            );
+          expect(
+            inserted.error,
+            `part ${index + 1}/${slices.length} was refused`,
+          ).toBeNull();
         }
       }
       const appendMs = Date.now() - uploadStart;
 
       // The re-sent slice staged nothing extra, so the batch holds exactly one
       // row per part and the commit reassembles the file rather than the file
-      // plus 250 rows.
+      // plus a thousand rows.
       const stagedCount = await service
         .from("lead_upload_chunks")
         .select("*", { count: "exact", head: true })
@@ -299,13 +313,13 @@ suite("a real large file, measured end to end", () => {
           `  parse (read + map):   ${parseMs} ms`,
           `  slices:               ${slices.length}`,
           `  largest slice:        ${(largest / 1024).toFixed(1)} KiB` +
-            ` (${((largest / ONE_MB) * 100).toFixed(1)}% of the 1 MB body limit)`,
+            ` (${((largest / UPLOAD_CHUNK_BYTES) * 100).toFixed(1)}% of the slice budget)`,
           `  median slice:         ${(
             sliceBytes.slice().sort((a, b) => a - b)[
               Math.floor(sliceBytes.length / 2)
             ] / 1024
           ).toFixed(1)} KiB`,
-          `  appends:              ${appendMs} ms` +
+          `  direct inserts:       ${appendMs} ms` +
             ` (${slices.length + 1} requests — part ${resentAt + 1} sent twice)`,
           `  commit:               ${commitMs} ms`,
           `  receipt:              ${JSON.stringify(receipt)}`,

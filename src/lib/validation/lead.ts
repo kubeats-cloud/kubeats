@@ -638,74 +638,83 @@ export const MAX_UPLOAD_ROWS = 200_000;
  * is a few hundred KB" was the obvious reading and it is wrong on a full file:
  * a nineteen-column row with every column populated — a real name, a real
  * email, a programme title, a counsellor — serialises to about 620 bytes, so
- * 1,500 of them is 928 KB. That is 7% under the 1 MB Server Action body limit,
- * which is to say it is the SAME BUG with a higher threshold: it would work on
- * the client's current sparse export and fail the first time somebody sent a
- * file whose columns were all filled in. `lead-parse.test.ts` measures exactly
- * that and is what caught it.
+ * 1,500 of them is 928 KB. So the slicer packs to a MEASURED byte budget and
+ * the row count below is only a backstop. `lead-parse.test.ts` drives
+ * pathological rows through it, which is what caught the first attempt.
  *
- * So the slicer packs to a measured byte budget and the row count below is only
- * a backstop.
+ * ⚠ 768 KB, AND THIS NUMBER HAS NOW BEEN SET BY THREE DIFFERENT LIMITS IN
+ * TURN. Read the history or the value looks arbitrary and the next person
+ * "tunes" it straight back into one of the two walls:
  *
- * ⚠ 128 KB, NOT 500 KB, AND THE BODY LIMIT IS NO LONGER WHAT SETS IT. 500 KB
- * was chosen as "half of 1 MB" and it held that promise perfectly — every
- * append measured ~488 KB, comfortably inside Next's cap. The client's 81,381-
- * row file failed anyway, stopping after eight or nine appends every single
- * time, and the reason was not the body limit at all: it was MEMORY.
+ *   500 KB — chosen as half of Next's 1 MB Server Action body limit. It kept
+ *            that promise exactly: every append measured ~488 KB. The client's
+ *            81,381-row file failed anyway, after eight or nine appends, EVERY
+ *            time. The limit it met was MEMORY — a buffered body, decoded into
+ *            ~862 row objects, cloned again by the server's re-validation and
+ *            re-serialised for PostgREST, against the **128 MB a Cloudflare
+ *            Worker isolate gets on every plan**.
+ *   128 KB — set by what one request may ALLOCATE rather than what it may post,
+ *            which fixed the memory wall and walked into the opposite one. ~322
+ *            appends is a BURST of rapid POSTs at one endpoint behind
+ *            Cloudflare, and from about part 220 every attempt came back HTTP
+ *            **403** — the edge refusing the burst. Migration 0101's retry
+ *            could not help: all five attempts met the same 403.
+ *   768 KB — this one, and it is not a fourth guess at the same trade-off. The
+ *            rows no longer travel through the Worker at all: the browser
+ *            inserts each slice straight into `lead_upload_chunks` under the
+ *            admin's own session and 0092 §2's RLS policy, so the body limit is
+ *            gone, the isolate's 128 MB is gone, and the burst is gone with
+ *            them. See `lead-upload-direct.ts`.
  *
- * A 488 KB append is buffered whole, decoded into ~862 row objects of nineteen
- * strings each, cloned a second time by `leadChunkSchema`'s re-validation, then
- * re-serialised for PostgREST — several MB of transient heap per request,
- * against the **128 MB per-isolate limit a Cloudflare Worker has on every
- * plan**. Nine or ten of those in one warm isolate exhausted it; the isolate was
- * terminated, the request came back 500, the Server Action THREW, and the form's
- * catch reported "that upload did not finish" with nothing in it. A retry got a
- * fresh isolate, accumulated identically and died at the same count — which is
- * what made it look like a bad row at position 8,000 rather than a ceiling.
+ * ⚠ SO THE BUDGET IS NOW SET BY ROUND TRIPS, AND IT IS THE ROW CAP BELOW THAT
+ * ACTUALLY BINDS. 768 KB is chosen to sit just ABOVE a thousand fully-populated
+ * rows (~620 KB) so that the row cap bites on a sparse export and on a dense
+ * one alike, and the byte budget only takes over for a file whose cells are
+ * fatter than any yet seen. What it still guarantees is the thing a budget is
+ * for: one request's payload is bounded by measurement rather than by an
+ * average somebody reasoned about.
  *
- * So the budget is now set by what one request may ALLOCATE, not by what it may
- * POST: ~125 KB on the wire, roughly a quarter of the heap per append, and
- * about 12% of the body limit rather than 47%. The cost is round trips — ~370
- * for the client's file instead of ~95 — which the sequential loop and the
- * progress bar already handle, and which `MAX_CHUNK_BYTES` below is what
- * actually bounds.
- *
- * ⚠ AND IT STAYS UNDER 0092'S SLICE BACKSTOP. `v_max_chunks` in
- * `lead_upload_append()` is 2,000. At this budget the client's file is ~370
- * slices and a fully-populated 200,000-row file — the app's own cap — is ~970.
- * Both are comfortably inside it, which is why this change needs no migration.
+ * ⚠ AND IT STAYS FAR UNDER 0092'S SLICE BACKSTOP, WHICH IS WHY THIS NEEDS NO
+ * MIGRATION. `v_max_chunks` is 2,000. At this pair the client's 80,013-row
+ * export is ~81 slices, 100,000 rows is ~100, and a fully-populated 200,000-row
+ * file — the app's own cap — is ~200. `lead-parse.test.ts` asserts the
+ * extrapolation so "no migration needed" cannot quietly stop being true.
  */
-export const UPLOAD_CHUNK_BYTES = 128_000;
+export const UPLOAD_CHUNK_BYTES = 768_000;
 
 /**
  * How many rows go up in one request, at most.
  *
- * The backstop on `UPLOAD_CHUNK_BYTES` rather than the control: with the
- * client's current export — where Programs, Admission Status and all eight
- * Format columns arrive empty — a row is nearer 250 bytes, so the byte budget
- * alone would put five hundred of them in a slice and there is no reason to go
- * that far. It also bounds the number of ROWS one `lead_upload_append()` has to
- * validate, which is work done per request rather than per byte — and since
- * that validation CLONES every row into a second object graph, it is the half
- * of the per-request heap the byte budget does not already bound.
+ * ⚠ 1,000, UP FROM 250, AND THE REASON IS THE ONE `UPLOAD_CHUNK_BYTES` RECORDS
+ * ABOVE: the slice no longer passes through a Cloudflare Worker, so neither of
+ * the two things that forced it down to 250 still applies. 250 existed to bound
+ * the ROWS one `lead_upload_append()` had to buffer, decode, clone and
+ * re-serialise inside a 128 MB isolate — work done per request rather than per
+ * byte, and the half of the per-request heap the byte budget did not bound. A
+ * browser tab has no such ceiling, and the only remaining consumer of a slice is
+ * Postgres, which stores it as one `jsonb` value.
  *
- * ⚠ 250, DOWN FROM 1,000, FOR THE REASON `UPLOAD_CHUNK_BYTES` RECORDS ABOVE.
- * Both bounds are live at this pair of numbers and that is deliberate: the
- * client's ~580-byte row hits the byte budget first (~220 rows a slice), a
- * sparse 250-byte export hits this one first. Whichever bites, one append never
- * holds more than a few hundred rows at once.
+ * ⚠ AND RAISING IT IS THE WHOLE FIX FOR THE SECOND WALL. 250 rows a slice is
+ * ~322 requests for the client's export; 1,000 is ~81. Fewer, larger requests
+ * is the shape that scales — 100,000 rows is ~100 and the app's 200,000-row cap
+ * is ~200, where the old pair would have been ~800.
  *
- * ⚠ `appendLeadUpload()` CAPS A SLICE AT THIS SAME CONSTANT, so the browser's
- * slicing and the server's bound are one number. Two would drift: a server
- * bound below it refuses every upload past the first slice, and one above it
- * lets a forged caller reintroduce the failure. Lowering it is therefore
- * DEPLOY-SAFE IN ONE DIRECTION ONLY — a browser holding the previous build
- * would post 1,000-row slices at a server that now caps at 250 and be refused
- * with "An upload slice may carry at most 250 rows." That is a cached page
- * reloading, not a data risk: nothing is written until the commit, and the
- * message names the problem.
+ * ⚠ WHICH BOUND BITES IS DELIBERATE AND IS THIS ONE. At ~250 bytes a row the
+ * client's sparse export fills a thousand rows in ~250 KB, and even a
+ * fully-populated file at ~620 bytes reaches ~620 KB — both under the budget,
+ * so a slice is a round thousand rows in every file anybody has seen. The byte
+ * budget is the guarantee; this is the control.
+ *
+ * ⚠ IT IS NO LONGER A WIRE CONTRACT WITH A SERVER ACTION, AND THAT RETIRES THE
+ * ONE-DIRECTION DEPLOY RULE. It used to be two numbers that had to agree —
+ * `appendLeadUpload()` capped a slice at this same constant — so LOWERING it
+ * refused a cached page's larger slices by name. The browser now both slices and
+ * inserts, so there is one reader and the two cannot drift. `leadChunkSchema`
+ * still enforces it (`lead-upload-direct.ts` checks every slice before posting
+ * it), which is what keeps the bound on the data actually sent rather than only
+ * on the slicer that produced it.
  */
-export const UPLOAD_CHUNK_ROWS = 250;
+export const UPLOAD_CHUNK_ROWS = 1_000;
 
 /**
  * Cut parsed rows into slices small enough for one Server Action body each.
@@ -782,16 +791,21 @@ export function sliceBytes(slice: readonly LeadRow[]): number {
  * than intended; above it, it is a request that cannot be served, and the
  * failure would arrive as an HTTP 500 part-way through a file.
  *
- * 256 KiB — twice the budget, and a quarter of the 1 MB body limit, so a slice
- * at the ceiling is still a request Next will accept and a Worker can hold. It
- * is deliberately NOT set to the body limit: the point is to catch a row that
- * has no business being this big while there is still room to report it.
+ * 1.5 MiB — twice the budget, kept in step with it. It read 256 KiB while the
+ * budget was 128 KB and the slice travelled as a Server Action body; the rows
+ * go straight to PostgREST now (see `lead-upload-direct.ts`), so the 1 MB body
+ * limit this used to be measured against no longer applies to this path at all.
+ * What has NOT changed is the ratio or the job: twice the budget, so a slice at
+ * the ceiling is a request the database will still take, and deliberately not
+ * set to whatever the transport's own limit happens to be — the point is to
+ * catch a row that has no business being this big while there is still room to
+ * report it.
  *
  * Nothing a real file produces comes near. With `MAX_CELL_LENGTH` at 500 the
  * widest conceivable row is about 28 KB, so this is a guard on the CONSTANTS
  * rather than on the client's data — see `oversizedRowIn()`.
  */
-export const MAX_CHUNK_BYTES = 262_144;
+export const MAX_CHUNK_BYTES = 1_572_864;
 
 export function sliceLeadRows(
   rows: readonly LeadRow[],
@@ -960,7 +974,18 @@ export const TOO_MANY_ROWS_MESSAGE =
   `That spreadsheet has more than ${MAX_UPLOAD_ROWS.toLocaleString("en-IN")} rows, ` +
   "which is more than one upload can replace. Check you exported the right report.";
 
-/** One slice of a staged upload, as `appendLeadUpload()` validates it. */
+/**
+ * One slice of a staged upload, as `stageSliceDirect()` validates it before
+ * inserting it.
+ *
+ * ⚠ THE CHECK MOVED FROM THE SERVER TO THE BROWSER WITH THE INSERT, AND ITS
+ * REASON NARROWED. `appendLeadUpload()` re-ran this because a Server Action is a
+ * forgeable JSON body that never went near a form. There is no such wire now —
+ * the browser posts straight to PostgREST — so what is left is that the browser
+ * writes the `rows` jsonb COLUMN itself and nothing downstream will strip a
+ * stray key or an over-long cell: `replace_leads()` reads every field with `->>`
+ * and stores whatever it finds. Same schema, same row cap, one reader.
+ */
 export const leadChunkSchema = z.object({
   rows: z
     .array(leadRowSchema)
