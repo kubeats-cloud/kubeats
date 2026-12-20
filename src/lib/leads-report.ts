@@ -7,14 +7,16 @@ import { logError } from "@/lib/errors";
  * The staff leads summary: per rep, per source, how many and what split.
  *
  * ⚠ THIS FILE NEVER SEES A LEAD. `leads_report()` (migration 0079, widened by
- * 0082) returns eight columns — two identifiers and six integers — and there is
- * no contact detail anywhere in the shape to withhold, mask or forget to
- * withhold. That is the whole reason a team lead may read this at all, and it is
- * why the report is a separate RPC rather than a grouping applied to
- * `my_leads()` or to a widened policy on `leads`: either of those would have put
- * four hundred and eighty phone numbers into the payload of a screen that
- * renders counts. 0082 widened the shape by two INTEGERS and that property is
- * unchanged — its §4c re-asserts the negative check 0079 wrote.
+ * 0082, one predicate corrected by 0098) returns eight columns — two
+ * identifiers and six integers — and there is no contact detail anywhere in the
+ * shape to withhold, mask or forget to withhold. That is the whole reason a team
+ * lead may read this at all, and it is why the report is a separate RPC rather
+ * than a grouping applied to `my_leads()` or to a widened policy on `leads`:
+ * either of those would have put four hundred and eighty phone numbers into the
+ * payload of a screen that renders counts. 0082 widened the shape by two
+ * INTEGERS and 0098 changed one predicate inside it, so that property is
+ * unchanged throughout — 0082 §4c and 0098 §4d each re-assert the negative check
+ * 0079 wrote.
  *
  * SCOPING IS THE RPC's, AND NOTHING HERE RE-FILTERS. `leads_report()` is
  * SECURITY DEFINER with `where public.supervises(m.rep_id)` as its only
@@ -65,21 +67,42 @@ export interface LeadsReportRow {
    * The two counts migration 0082 added, and they are NOT a payment split.
    *
    * `admission` counts `leads.admission_status ilike 'Admitted'` (the column is
-   * 0078's) and `verified` counts `leads.verification_status ilike 'Verified'`
-   * (0081's). Neither predicate mentions `payment_status`: a lead may be
-   * Admitted with payment still pending, so these are different questions about
-   * the same person and neither is derivable from `approved`.
+   * 0078's) and `verified` counts the three positive values of
+   * `leads.verification_status` (0081's). Neither predicate mentions
+   * `payment_status`: a lead may be Admitted with payment still pending, so
+   * these are different questions about the same person and neither is
+   * derivable from `approved`.
    *
-   * ⚠ BOTH READ 0 UNTIL THE CLIENT'S EXPORT CARRIES THOSE COLUMNS, and that is
-   * the expected state rather than a bug — both are free text out of their CRM
-   * and both are empty in every environment today. A zero means "the upload did
-   * not carry that value". The one wrong fix is pointing either at
-   * `payment_status` because that column has data; 0082 §4e asserts in SQL that
-   * nobody has.
+   * ⚠ THE TWO NO LONGER BEHAVE ALIKE, AND MIGRATION 0098 IS WHY. 0082 wrote
+   * both as `ilike` on a bare literal and predicted both would read 0 —
+   * truthfully, against the 480-row sample of the day. The client's real export
+   * then arrived carrying `verification_status` on all 80,012 rows, and the
+   * word it carries is never "Verified" on its own:
    *
-   * Like the payment pair they are `ilike` on a bare literal with no wildcards,
-   * so anything unrecognised is in `total` and in neither — `admission <= total`
-   * and `verified <= total` always. Unlike the payment pair the remainder is NOT
+   *     NOT VERIFIED   67,842 · BOTH VERIFIED 4,804
+   *     MOBILE VERIFIED 4,528 · EMAIL VERIFIED 2,838
+   *
+   * So `ilike 'Verified'` matched nothing and the screen read 0 while 12,170
+   * leads were verified — a wrong figure wearing an empty one's clothes, which
+   * is why it survived: 0082's header had already supplied a reason to expect
+   * the zero. 0098 counts the three POSITIVE values instead, folded with
+   * `upper(btrim(...))` and compared as an `in` list. They do not overlap —
+   * the client's own rule emits `BOTH VERIFIED` when both channels are — so the
+   * sum is "at least one channel verified", which is what the tile says.
+   *
+   * ⚠ `admission` STILL READS 0, AND THAT ZERO IS HONEST. The client's
+   * fourteen-column export has no Admission Status column at all, so the field
+   * is null on every row and no predicate could make the count non-zero. It is
+   * not a sibling bug to fix here: what it needs is to render as "Data Not
+   * Available" rather than as a figure, which is a screen change. 0098 §4h
+   * asserts in SQL that nobody "finished the job" by widening it too, and both
+   * 0082 §4e and 0098 §4h assert that neither count has been pointed at
+   * `payment_status` — the tempting fix for a column of zeros, because that
+   * column has data, and the one that answers a different question under this
+   * one's name.
+   *
+   * Nothing unrecognised is counted by either, so `admission <= total` and
+   * `verified <= total` always. Unlike the payment pair the remainder is NOT
    * surfaced: see `LeadsReportSource` for why there is no `other` twin here.
    */
   admission: number;
@@ -246,18 +269,117 @@ export function shapeLeadsReport(
   };
 }
 
+/**
+ * How many rows one `leads_report()` request asks for.
+ *
+ * ⚠ THIS IS POSTGREST'S OWN CAP, NOT A CHOICE, and it is the same cap and the
+ * same reasoning as `MY_LEADS_PAGE` in `lib/leads.ts`. A set-returning RPC is
+ * capped at `max_rows` (1,000 on Supabase and in `supabase/config.toml`) and
+ * the cap is SILENT — no error, no header this client inspects, just a thousand
+ * rows. So the page size is not something to tune: asking for more than the cap
+ * gets the cap, and asking for less wastes a round trip.
+ *
+ * `.range(from, to)` is INCLUSIVE at both ends, which is why the arithmetic
+ * below is `from + PAGE - 1` and the "short page" test is `< PAGE`.
+ */
+const REPORT_PAGE = 1_000;
+
+/**
+ * The most rows `getLeadsReport()` will assemble before it stops asking.
+ *
+ * ⚠ A CEILING, NOT A BUDGET. One row here is one `(source, rep)` MAPPING, not
+ * one lead — `leads_report()` groups by rep and source, so the row count is
+ * `lead_source_reps` narrowed by `supervises()`, however many leads sit behind
+ * it. The client's current catalogue is about 500 sources; at twenty reps and a
+ * source each that is ~500 rows, and it would take every source mapped to forty
+ * reps apiece to reach this. So hitting it means a mapping mistake, not a large
+ * company, and 20,000 is ten pages — far enough away to be unreachable in
+ * practice and near enough to stop a pathological mapping turning one page
+ * render into a hundred sequential requests.
+ */
+const REPORT_CEILING = 20_000;
+
+/**
+ * Every row of `leads_report()` the caller is allowed to read.
+ *
+ * ⚠ PAGED, BECAUSE A SET-RETURNING RPC IS SILENTLY TRUNCATED AT 1,000 ROWS.
+ * This used to be one bare `rpc("leads_report")` on the premise — never stated,
+ * but implied by the 480-row snapshot the feature was built against — that the
+ * mapping table was small. `lead_source_reps` is MANY-TO-MANY (0078 §2: a
+ * source may be worked by several reps, and `set_source_reps()` writes one row
+ * per rep in one call), so its row count is sources × reps-per-source and has
+ * nothing to do with how many leads were uploaded.
+ *
+ * Past 1,000 of those, PostgREST returns exactly 1,000 with no error and no
+ * header, and because this screen groups the array below, EVERYTHING
+ * downstream inherits the truncation: whole reps vanish from the page, the
+ * summary tiles and the grand total are short by whatever was cut, and the
+ * printout agrees with the screen while both disagree with the database. There
+ * is nothing on the page that could say so.
+ *
+ * This is the same bug `myLeads()` was fixed for (`lib/leads.ts:147-180`) and
+ * the fix is deliberately the same shape, down to the constants' names, so the
+ * two read as one pattern rather than two solutions.
+ *
+ * ⚠ AND `leads_report()` KEEPS ITS EMPTY SIGNATURE. The RPC still takes no
+ * arguments: a limit or an offset parameter on a SECURITY DEFINER function is
+ * the one knob this schema is better off without, and `.range()` pushes the
+ * window into PostgREST's own `Range` header instead — outside the function,
+ * where it can narrow what comes back and cannot widen what the function would
+ * return. The `supervises()` scoping stays entirely in SQL.
+ *
+ * ⚠ SEQUENTIAL, NOT PARALLEL, and the RPC's own `order by` is what makes that
+ * safe. Each page's bound depends on whether the previous one was short, so
+ * there is no count to fan out against — and `leads_report()` ends with
+ * `order by p.name nulls last, m.source_name`, which is a TOTAL order over the
+ * grouping key, so consecutive windows cannot overlap or skip a row. An
+ * unordered paged read is the classic way to assemble a list with duplicates in
+ * it and holes where rows used to be.
+ *
+ * The loop stops on the first SHORT page, so the common case — a few hundred
+ * mappings — is exactly one request, as it always was.
+ */
 export async function getLeadsReport(): Promise<LeadsReportResult> {
   const supabase = await createClient();
-  const { data, error } = await supabase.rpc("leads_report");
 
-  if (error) {
-    logError("leads:report", error);
-    return {
-      ok: false,
-      error:
-        "We could not load the leads report just now. Please try again in a moment.",
-    };
+  const rows: LeadsReportRow[] = [];
+
+  for (let from = 0; from < REPORT_CEILING; from += REPORT_PAGE) {
+    const { data, error } = await supabase
+      .rpc("leads_report")
+      .range(from, from + REPORT_PAGE - 1);
+
+    if (error) {
+      logError("leads:report", error);
+      return {
+        ok: false,
+        error:
+          "We could not load the leads report just now. Please try again in a moment.",
+      };
+    }
+
+    const page = (data ?? []) as LeadsReportRow[];
+    rows.push(...page);
+
+    // A short page is the end of the set. An EMPTY page ends it too and is the
+    // ordinary case when the total is an exact multiple of the page size.
+    if (page.length < REPORT_PAGE) {
+      return { ok: true, model: shapeLeadsReport(rows) };
+    }
   }
 
-  return { ok: true, model: shapeLeadsReport((data ?? []) as LeadsReportRow[]) };
+  /*
+   * The ceiling. Reported as a successful read of what was assembled, because
+   * the alternative — an error — would take a supervisor's whole report away
+   * over a tail that can only exist if the mapping is wrong. Logged so it is a
+   * fact somebody can go and look at rather than a silent truncation of exactly
+   * the kind this function was rewritten to stop being.
+   */
+  logError(
+    "leads:report",
+    new Error(
+      `leads_report() returned at least ${REPORT_CEILING} rows; stopped paging. That is ${REPORT_CEILING} (source, rep) mappings in scope — check lead_source_reps.`,
+    ),
+  );
+  return { ok: true, model: shapeLeadsReport(rows) };
 }

@@ -274,7 +274,9 @@ describe("shapeLeadsReport — admission and verified", () => {
    * Nothing in the model may reconcile the two — the wrong change this guards
    * against is somebody "fixing" a column of zeros by deriving it from
    * `approved`, which is exactly the shape of mistake that reads plausible on a
-   * screen. Migration 0082 §4e asserts the same thing against the SQL body.
+   * screen. Migrations 0082 §4e and 0098 §4h both assert the same thing against
+   * the SQL body — 0098 because it rewrote that body and so had to re-declare
+   * every property 0082 had checked.
    */
   it("does not reconcile either count against the payment split", () => {
     const model = shapeLeadsReport([
@@ -326,12 +328,25 @@ describe("shapeLeadsReport — admission and verified", () => {
   });
 
   /*
-   * ⚠ ZERO IS THE EXPECTED STATE TODAY, NOT AN EMPTY ONE. Both columns are free
-   * text out of the client's CRM and neither carries a value in any environment
-   * yet, so this is what the live screen renders: real totals, two zeros. They
-   * must come through as the number 0 rather than as null or undefined, because
-   * the page formats them with `toLocaleString` and `undefined` renders "NaN" —
+   * ⚠ ZERO MUST COME THROUGH AS THE NUMBER 0, NOT AS NULL OR UNDEFINED. The
+   * page formats these with `toLocaleString` and `undefined` renders "NaN" —
    * which is how a correct zero would reach a client's PDF looking like a bug.
+   *
+   * The two columns no longer read zero for the same reason, and the difference
+   * is worth knowing while reading this:
+   *
+   *   `verified`   USED to read 0 everywhere because 0082's predicate compared
+   *                against the bare word "Verified", which no Meritto export
+   *                contains. Migration 0098 corrected it, and on the client's
+   *                real file it now reads 12,170 of 80,012. So a zero here is a
+   *                fixture choice, not a description of production.
+   *   `admission`  still reads 0, and honestly: the client's fourteen-column
+   *                export has no Admission Status column at all, so the field
+   *                is null on every row. No predicate could change that; what
+   *                it needs is "Data Not Available" on the screen.
+   *
+   * Either way the SHAPING is the same arithmetic, which is all this file
+   * tests — it never sees a predicate.
    */
   it("carries a genuine zero rather than a missing figure", () => {
     const model = shapeLeadsReport([

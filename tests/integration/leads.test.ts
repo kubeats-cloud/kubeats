@@ -699,16 +699,40 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
      * because deriving one from the other is the plausible-looking wrong change
      * these counts exist to be protected from.
      *
-     * Three properties of the predicates ride along in the data rather than in
-     * a test of their own:
+     * ⚠ THE VERIFICATION VALUES ARE THE CLIENT'S OWN, SINCE MIGRATION 0098.
+     * They used to be the bare word "Verified", which is what 0082's predicate
+     * compared against and what no Meritto export has ever contained. Measured
+     * on their real file — 80,012 rows — the column holds exactly four values:
+     * `NOT VERIFIED`, `BOTH VERIFIED`, `MOBILE VERIFIED`, `EMAIL VERIFIED`.
+     * `ilike 'Verified'` matched none of them, so the report read 0 while
+     * 12,170 leads were verified. 0098 counts the three POSITIVE values,
+     * folded with `upper(btrim(...))`, and this fixture is now written in that
+     * vocabulary — one row per positive value, plus the negative that must not
+     * count.
      *
-     *   - `ilike` IS CASE-INSENSITIVE. `B two` carries a lowercase "admitted"
-     *     and must count; the client's CRM is free text and their report author
-     *     may type anything.
-     *   - `ilike` HAS NO WILDCARDS, so it is EQUALITY. "Not Admitted" and
-     *     "Not Verified" must NOT count — a `%Admitted%` pattern would match
-     *     both and silently report the opposite of the truth, which is the
-     *     single worst way this could be wrong.
+     * ⚠ THE FIGURES ARE UNCHANGED ON PURPOSE: 1 for SOURCE_A, 2 for SOURCE_B,
+     * 3 in total, exactly as before. Every assertion around this seed therefore
+     * still describes the same fixture, and a diff of this file shows the
+     * VOCABULARY moving and not the arithmetic — which is what a predicate fix
+     * should look like.
+     *
+     * Four properties of the predicates ride along in the data rather than in
+     * tests of their own:
+     *
+     *   - CASE IS FOLDED ON BOTH SIDES. `B two` carries a lowercase "admitted"
+     *     for `ilike`, `A one` a mixed-case "Mobile Verified" and `B three` a
+     *     lowercase "email verified" for 0098's `upper(btrim(...))`. The
+     *     client's CRM is free text and their report author may type anything.
+     *   - NEITHER PREDICATE IS A SUBSTRING MATCH. "Not Admitted" and
+     *     "NOT VERIFIED" must NOT count — `%Admitted%` and `%VERIFIED%` would
+     *     each match both sides and silently report the opposite of the truth,
+     *     which is the single worst way this could be wrong. `NOT VERIFIED` is
+     *     85% of the client's real file, so a wildcard here would report every
+     *     lead as verified.
+     *   - ALL THREE POSITIVE VALUES COUNT, AND THEY DO NOT OVERLAP. The
+     *     client's own rule emits `BOTH VERIFIED` when both channels are, so
+     *     `MOBILE VERIFIED` already means "mobile and not email" and summing
+     *     the three is a count of leads, never of channels.
      *   - `replace_leads()` BTRIMS EVERY CELL. `B three`'s verification arrives
      *     padded with spaces and must still count.
      *
@@ -720,19 +744,21 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
       const replaced = await admin.rpc("replace_leads", {
         p_rows: [
           // SOURCE_A — masked. One approved, one pending. Both admitted; one
-          // verified. Masking must move none of the four.
-          { source_name: SOURCE_A, name: "A one", mobile: "9000000001", payment_status: "Payment Approved", admission_status: "Admitted", verification_status: "Verified" },
+          // verified, by MOBILE and in mixed case. Masking must move none of
+          // the four.
+          { source_name: SOURCE_A, name: "A one", mobile: "9000000001", payment_status: "Payment Approved", admission_status: "Admitted", verification_status: "Mobile Verified" },
           { source_name: SOURCE_A, name: "A two", mobile: "9000000002", payment_status: "Payment Pending", admission_status: "Admitted" },
           // SOURCE_B — not masked. One approved, one pending, and one with a
           // THIRD status, which must land in total and in neither split.
-          { source_name: SOURCE_B, name: "B one", mobile: "9000000003", payment_status: "Payment Approved", admission_status: "Not Admitted", verification_status: "Verified" },
-          { source_name: SOURCE_B, name: "B two", mobile: "9000000004", payment_status: "Payment Pending", admission_status: "admitted", verification_status: "Not Verified" },
-          { source_name: SOURCE_B, name: "B three", mobile: "9000000005", payment_status: "Refund Initiated", verification_status: "   Verified   " },
+          // Verification covers the other two positives and the negative.
+          { source_name: SOURCE_B, name: "B one", mobile: "9000000003", payment_status: "Payment Approved", admission_status: "Not Admitted", verification_status: "BOTH VERIFIED" },
+          { source_name: SOURCE_B, name: "B two", mobile: "9000000004", payment_status: "Payment Pending", admission_status: "admitted", verification_status: "NOT VERIFIED" },
+          { source_name: SOURCE_B, name: "B three", mobile: "9000000005", payment_status: "Refund Initiated", verification_status: "   email verified   " },
           // No source at all. It belongs to nobody, so it must appear in NO
           // rep's row — the report joins through the mapping, and a null
           // source joins to nothing. Admitted AND verified, so a broken join
           // would overstate both new counts and not just `total`.
-          { source_name: "", name: "Orphan", mobile: "9000000006", payment_status: "Payment Approved", admission_status: "Admitted", verification_status: "Verified" },
+          { source_name: "", name: "Orphan", mobile: "9000000006", payment_status: "Payment Approved", admission_status: "Admitted", verification_status: "BOTH VERIFIED" },
         ],
         p_masked_sources: [SOURCE_A],
       });
@@ -812,6 +838,8 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
       expect(bySource.get(SOURCE_A)).toMatchObject({
         total: 2,
         admission: 2,
+        // "Mobile Verified" counts, folded for case by 0098's
+        // upper(btrim(...)); the row with no verification value does not.
         verified: 1,
       });
       expect(bySource.get(SOURCE_B)).toMatchObject({
@@ -819,10 +847,44 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
         // "admitted" counts (ilike is case-insensitive); "Not Admitted" does
         // NOT (ilike with no wildcard is equality, not a substring match).
         admission: 1,
-        // "Verified" and "   Verified   " both count — replace_leads() btrims
-        // every cell — and "Not Verified" does not.
+        // "BOTH VERIFIED" and "   email verified   " both count — 0098 folds
+        // case and replace_leads() btrims every cell — and "NOT VERIFIED"
+        // does not, because the predicate is an `in` list and never a
+        // wildcard.
         verified: 2,
       });
+    });
+
+    /*
+     * ⚠ THE REGRESSION MIGRATION 0098 EXISTS FOR, STATED AS ITS OWN TEST.
+     *
+     * 0082 compared `verification_status` against the bare word "Verified",
+     * which matches NONE of the four values the client's export holds — so the
+     * report read 0 for every rep while 12,170 of their 80,012 leads were
+     * verified. A zero that means "wrong predicate" and a zero that means "no
+     * data" look identical on a screen, and 0082's own header had supplied a
+     * reason to expect the second, which is how it survived.
+     *
+     * So this asserts the count is non-zero on a fixture whose verification
+     * values are all written in the client's vocabulary and none of which is
+     * the bare word. Written separately from the figures above because THOSE
+     * would still pass if somebody restored the old predicate and changed the
+     * fixture back to match it; this one says what the fixture is for.
+     */
+    it("counts the verification values the client's export actually holds", async () => {
+      const report = await admin.rpc("leads_report");
+      const rows = mine((report.data ?? []) as ReportRow[]);
+
+      // Not one row of the fixture carries the bare word "Verified", so a
+      // report that still compared against it would read 0 everywhere.
+      expect(rows.reduce((sum, r) => sum + r.verified, 0)).toBe(3);
+      expect(rows.every((r) => r.verified === 0)).toBe(false);
+
+      // ⚠ AND THE NEGATIVE, WHICH IS THE WORSE HALF. "NOT VERIFIED" ends with
+      // the word, so `like '%VERIFIED%'` — the tempting one-character fix —
+      // would match it too. SOURCE_B has three leads and exactly one of them
+      // is NOT VERIFIED, so a wildcard would report 3 here rather than 2.
+      expect(rows.find((r) => r.source_name === SOURCE_B)?.verified).toBe(2);
     });
 
     /*
@@ -1095,7 +1157,11 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
     /** The eight, as `my_leads()` returns them, with the values seeded below. */
     const EXPECTED: Record<string, string> = {
       registration_date: "28/11/2026",
-      verification_status: "Verified",
+      // ⚠ ONE OF THE CLIENT'S OWN FOUR VALUES, SINCE 0098. It was the bare
+      // word "Verified" — which `my_leads()` round-trips happily, but which the
+      // report's `verified` count can no longer match, because no Meritto
+      // export has ever contained it. See the leads_report fixture above.
+      verification_status: "BOTH VERIFIED",
       form_initiated: "Yes",
       application_id: "APP-1001",
       counsellor_status: "Contacted",
@@ -1333,11 +1399,13 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
       /*
        * ⚠ AND THE REPORT'S `verified` READS THE SAME COLUMN `my_leads()` JUST
        * RETURNED. This block's own fixture puts `verification_status:
-       * "Verified"` on SOURCE_A's single lead and nothing on SOURCE_B's, so one
-       * and zero is the only pair of answers that can come from 0081's column.
-       * It is the one place in the suite where the format column and the count
-       * of it are asserted against the same seeded row, which is what would
-       * catch 0082 having been pointed at the wrong column entirely.
+       * "BOTH VERIFIED"` on SOURCE_A's single lead and nothing on SOURCE_B's,
+       * so one and zero is the only pair of answers that can come from 0081's
+       * column. It is the one place in the suite where the format column and
+       * the count of it are asserted against the same seeded row, which is what
+       * would catch 0082 having been pointed at the wrong column entirely —
+       * and, since 0098, the count being pointed at the right column with a
+       * predicate that cannot match anything in it.
        */
       expect(bySource.get(SOURCE_A)).toMatchObject({ verified: 1 });
       expect(bySource.get(SOURCE_B)).toMatchObject({ verified: 0 });
