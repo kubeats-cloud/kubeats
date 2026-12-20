@@ -56,6 +56,20 @@ import {
  * under vitest; vitest.config.mts explains why that does not weaken the guard.
  */
 import { buildTargetAchievementExport } from "@/lib/exports/target-achievement-export";
+/*
+ * ⚠ PASS 3's DRILL-DOWN LAYER, AND IT IS IMPORTABLE HERE FOR THE SAME REASON
+ * the export builder above is: every one of these TAKES a Supabase client and
+ * creates none of its own. `leads-drilldown.ts` has no `server-only` at all —
+ * the panel fetches from the browser — so handing it one of this suite's
+ * authenticated sessions exercises the real RPC, the real server paging and the
+ * real .xlsx writer end to end.
+ */
+import {
+  getAllLeadRows,
+  getLeadRows,
+  type LeadDrillScope,
+} from "@/lib/leads-drilldown";
+import { buildLeadsDetailExport } from "@/lib/exports/leads-detail-export";
 
 /**
  * Migration 0078's behavioural half.
@@ -6064,6 +6078,308 @@ suite("0099 the rep-wise x source-wise leads report", () => {
       "total_leads",
       "verification_not_set",
     ]);
+  });
+
+
+  /* ---------------------------------------------------------------- */
+  /* Pass 3 — the drill-down's data layer and its download              */
+  /* ---------------------------------------------------------------- */
+
+  /**
+   * ⚠ THE REAL BUILDERS AGAINST THE REAL RPC. `leadDrillArgs()` is unit-tested
+   * for the arguments it produces and `buildLeadsDetailSheet()` for the cells it
+   * writes; neither proves that the arguments a clicked cell produces actually
+   * reach the right rows, which is the one thing the whole feature rests on.
+   * These drive the screen's own functions through an authenticated session.
+   *
+   * `getAllLeadRows` and `buildLeadsDetailExport` both TAKE a client — they
+   * create none of their own, which is the route's job — so handing them one of
+   * this suite's sessions exercises the real RPC, the real paging and the real
+   * .xlsx writer end to end.
+   */
+  describe("the drill-down behind a clicked figure", () => {
+    it("reaches the same rows the grid counted, through the screen's own builder", async () => {
+      const row = ours(await grid(admin)).find(
+        (r) => r.source_name === V2_SHARED && r.rep_id === repAId,
+      );
+      expect(row).toBeDefined();
+      if (!row) return;
+
+      const result = await getLeadRows(
+        admin,
+        {
+          title: "",
+          rep: repAId,
+          source: V2_SHARED,
+          field: null,
+          value: null,
+          valueNull: false,
+          expected: row.total,
+        },
+        {},
+        { limit: 100, offset: 0 },
+      );
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      // ⚠ THE CHECK THE PANEL ITSELF MAKES, through the same code path.
+      expect(result.page.total).toBe(row.total);
+      expect(result.page.rows).toHaveLength(row.total);
+    });
+
+    it("opens a dynamic column on the raw value and the blank one on the flag", async () => {
+      const row = ours(await grid(admin)).find(
+        (r) => r.source_name === V2_SHARED && r.rep_id === repAId,
+      );
+      expect(row).toBeDefined();
+      if (!row) return;
+
+      const scope = (over: Partial<LeadDrillScope>): LeadDrillScope => ({
+        title: "",
+        rep: repAId,
+        source: V2_SHARED,
+        field: "counsellor_status",
+        value: null,
+        valueNull: false,
+        expected: 0,
+        ...over,
+      });
+
+      const named = await getLeadRows(
+        admin,
+        scope({ value: "Not Interested" }),
+        {},
+        { limit: 100, offset: 0 },
+      );
+      expect(named.ok && named.page.total).toBe(
+        row.counsellor_statuses["Not Interested"],
+      );
+
+      /*
+       * ⚠ AND THE SENTINEL AS A VALUE FINDS NOTHING. "(not set)" is a LABEL;
+       * matching it would be matching a counsellor status literally spelled
+       * that way. This is the assertion that would fail if the panel ever sent
+       * the column's key instead of its `rawValue`.
+       */
+      const bySentinel = await getLeadRows(
+        admin,
+        scope({ value: "(not set)" }),
+        {},
+        { limit: 100, offset: 0 },
+      );
+      expect(bySentinel.ok && bySentinel.page.total).toBe(0);
+
+      const byFlag = await getLeadRows(
+        admin,
+        scope({ valueNull: true }),
+        {},
+        { limit: 100, offset: 0 },
+      );
+      expect(byFlag.ok && byFlag.page.total).toBe(
+        row.counsellor_statuses["(not set)"],
+      );
+    });
+
+    it("pages on the server, carrying the whole total on every page", async () => {
+      const first = await getLeadRows(
+        admin,
+        {
+          title: "",
+          rep: repAId,
+          source: V2_SHARED,
+          field: null,
+          value: null,
+          valueNull: false,
+          expected: 0,
+        },
+        {},
+        { limit: 2, offset: 0 },
+      );
+      const second = await getLeadRows(
+        admin,
+        {
+          title: "",
+          rep: repAId,
+          source: V2_SHARED,
+          field: null,
+          value: null,
+          valueNull: false,
+          expected: 0,
+        },
+        {},
+        { limit: 2, offset: 2 },
+      );
+
+      expect(first.ok && first.page.rows).toHaveLength(2);
+      // The size of the SET, not of the page — which is what lets the panel
+      // show "page 1 of N" without a second query.
+      expect(first.ok && first.page.total).toBe(4);
+      expect(second.ok && second.page.total).toBe(4);
+      // Disjoint windows, because the RPC's order is TOTAL.
+      const ids = [
+        ...(first.ok ? first.page.rows : []),
+        ...(second.ok ? second.page.rows : []),
+      ].map((r) => r.id);
+      expect(new Set(ids).size).toBe(ids.length);
+    });
+
+    it("assembles a whole scope for the download, across pages", async () => {
+      const all = await getAllLeadRows(
+        admin,
+        {
+          title: "",
+          rep: repAId,
+          source: null,
+          field: null,
+          value: null,
+          valueNull: false,
+          expected: 0,
+        },
+        {},
+      );
+      expect(all.ok).toBe(true);
+      if (!all.ok) return;
+      // Rep A's six leads: SHARED's four and SOLO's two. `source: null` is
+      // "every source of this rep", not "no source filter".
+      expect(all.rows).toHaveLength(6);
+      expect(all.total).toBe(6);
+      expect(all.truncated).toBe(false);
+    });
+
+    /*
+     * ⚠ THE DOWNLOAD CARRIES NO CONTACT DETAIL FOR A TEAM LEAD, and that is the
+     * assertion worth having in SQL's own company rather than only as a string
+     * check on a builder. A spreadsheet is the one artefact that outlives the
+     * session and gets forwarded, so the rule CLAUDE.md states — a supervisor
+     * sees figures, never a phone number — has to hold here or it holds
+     * nowhere.
+     */
+    it("writes a real .xlsx whose contact columns a team lead cannot read", async () => {
+      const assigned = await service
+        .from("profiles")
+        .update({ team_lead_id: leadId })
+        .eq("id", repAId);
+      expect(assigned.error).toBeNull();
+
+      try {
+        const built = await buildLeadsDetailExport(
+          lead,
+          {
+            title: "",
+            rep: repAId,
+            // The UNMASKED source, so `leads.masked` cannot be what hides this.
+            source: V2_SOLO,
+            field: null,
+            value: null,
+            valueNull: false,
+            expected: 0,
+          },
+          {},
+          V2_SOLO,
+        );
+
+        expect(built.ok).toBe(true);
+        if (!built.ok) return;
+        expect(built.filename).toMatch(/\.xlsx$/);
+
+        // A real workbook, opened rather than trusted.
+        const sheet = strFromU8(
+          unzipSync(built.bytes)["xl/worksheets/sheet1.xml"],
+        );
+        const shared = strFromU8(unzipSync(built.bytes)["xl/sharedStrings.xml"]);
+        const text = `${sheet}${shared}`;
+
+        // The rows are theirs to read…
+        expect(text).toContain("Solo Esha");
+        expect(text).toContain("Vadodara");
+        // …and the contact pair is not, in either column.
+        expect(text).not.toContain("esha@example.test");
+        expect(text).not.toContain("9111100005");
+        // ⚠ "Withheld" RATHER THAN A BLANK CELL. A blank would read as "this
+        // lead has no number", which is a different claim about the data.
+        expect(text).toContain("Withheld");
+      } finally {
+        await service
+          .from("profiles")
+          .update({ team_lead_id: null })
+          .eq("id", repAId);
+      }
+    });
+
+    it("gives an admin the contact detail of an unmasked source in the same file", async () => {
+      const built = await buildLeadsDetailExport(
+        admin,
+        {
+          title: "",
+          rep: repAId,
+          source: V2_SOLO,
+          field: null,
+          value: null,
+          valueNull: false,
+          expected: 0,
+        },
+        {},
+        V2_SOLO,
+      );
+      expect(built.ok).toBe(true);
+      if (!built.ok) return;
+
+      const bytes = unzipSync(built.bytes);
+      const text = `${strFromU8(bytes["xl/worksheets/sheet1.xml"])}${strFromU8(
+        bytes["xl/sharedStrings.xml"],
+      )}`;
+      // The whole difference the mask makes, from the other side.
+      expect(text).toContain("esha@example.test");
+      expect(text).toContain("9111100005");
+    });
+
+    it("masks the contact pair for an admin too when the SOURCE was masked", async () => {
+      const built = await buildLeadsDetailExport(
+        admin,
+        {
+          title: "",
+          rep: repAId,
+          source: V2_SHARED,
+          field: null,
+          value: null,
+          valueNull: false,
+          expected: 0,
+        },
+        {},
+        V2_SHARED,
+      );
+      expect(built.ok).toBe(true);
+      if (!built.ok) return;
+
+      const bytes = unzipSync(built.bytes);
+      const text = `${strFromU8(bytes["xl/worksheets/sheet1.xml"])}${strFromU8(
+        bytes["xl/sharedStrings.xml"],
+      )}`;
+      expect(text).toContain("Shared Asha");
+      expect(text).not.toContain("asha@example.test");
+      expect(text).toContain("Withheld");
+    });
+
+    it("refuses a rep the whole drill-down, download included", async () => {
+      const result = await getLeadRows(
+        repA,
+        {
+          title: "",
+          rep: null,
+          source: V2_SOLO,
+          field: null,
+          value: null,
+          valueNull: false,
+          expected: 0,
+        },
+        {},
+        { limit: 10, offset: 0 },
+      );
+      // The data layer turns the raise into a sentence rather than throwing —
+      // but it is a FAILURE, not an empty list, which is the distinction that
+      // keeps "a rep cannot open this" from reading as "this cell is empty".
+      expect(result.ok).toBe(false);
+    });
   });
 
   it("leaves 0079's report standing, so the live screen keeps working", async () => {

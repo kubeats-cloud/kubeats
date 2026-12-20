@@ -150,14 +150,42 @@ describe("the print pages", () => {
   });
 
   /*
-   * ⚠ THE GRID IS TWO COMPONENTS AND THE PAGE HOLDS NO TABLE. Both are wrapped
-   * in `TableFrame`, which is what makes the printout release its height cap —
-   * see the first block of this file and the inventory in table-frame.test.ts.
+   * ⚠ THE PAGE HOLDS NO TABLE AT ALL. It renders `LeadsReportView`, the client
+   * boundary that owns the open drill-down, and that renders the grid and the
+   * grand total — both wrapped in `TableFrame`, which is what makes the
+   * printout release its height cap. See the first block of this file and the
+   * inventory in table-frame.test.ts.
+   *
+   * ⚠ THE BOUNDARY IS DRAWN AT THE VIEW AND NOT AT THE PAGE. The header, the
+   * tiles and the notes stay server-rendered; only the two tables and the sheet
+   * ship as client code. A `"use client"` on the page itself would pull the
+   * whole report — `requireStaff()` included — across the boundary.
    */
-  it("renders the grid and the grand total through the two wrapped components", () => {
-    expect(staffReport).toContain("LeadsReportGrid");
-    expect(staffReport).toContain("LeadsReportTotals");
+  it("renders the grid through the client view and holds no table itself", () => {
+    expect(staffReport).toContain("LeadsReportView");
     expect(staffReport).not.toContain("<table");
+    expect(staffReport).not.toContain('"use client"');
+
+    const view = src("components/report/leads-report-view.tsx");
+    expect(view).toContain("LeadsReportGrid");
+    expect(view).toContain("LeadsReportTotals");
+    expect(view).toContain("LeadsDrilldownPanel");
+  });
+
+  /*
+   * ⚠ THE DRILL-DOWN IS THE ONE PLACE A LEAD ROW EXISTS, AND IT NEVER UN-MASKS.
+   * `lead_rows()` nulls email and mobile in SQL for a masked row OR a non-admin
+   * caller, so there is no value in the payload to reveal — the panel's job is
+   * to say WHY a field is empty. A dash would read as "this lead has no
+   * number", which is a different fact.
+   */
+  it("keeps the drill-down's mask in SQL and says Withheld rather than blank", () => {
+    const panel = src("components/report/leads-drilldown-panel.tsx");
+    expect(panel).toContain("Withheld");
+    // No second read of `leads`, and nothing that could re-derive a contact
+    // field the RPC withheld.
+    expect(panel).not.toContain('from("leads")');
+    expect(panel).toContain("getLeadRows");
   });
 
   it("gates the staff report on requireStaff and the rep's print on a rep", () => {

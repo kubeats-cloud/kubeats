@@ -7,6 +7,7 @@ import {
   leadsReportGroups,
   type LeadsReportV2Model,
 } from "@/lib/leads-report-v2";
+import type { LeadDrillScope } from "@/lib/leads-drilldown";
 
 /**
  * Every rep's card, and the one column set they all share.
@@ -41,11 +42,13 @@ export function LeadsReportGrid({
 }: {
   model: LeadsReportV2Model;
   /**
-   * Pass 3 wires the drill-down through here. Null until then, which disables
-   * every count: the table stays correct and simply offers no doors — the same
-   * contract `FieldActivityTable` documents for its own `onOpen`.
+   * Open the drill-down for what was clicked.
+   *
+   * Optional, and null disables every count: the table stays correct and simply
+   * offers no doors — the same contract `FieldActivityTable` documents for its
+   * own `onOpen`, and what a future print-only or read-only view would pass.
    */
-  onOpen?: null;
+  onOpen?: ((scope: LeadDrillScope) => void) | null;
 }) {
   const groups = leadsReportGroups(model);
 

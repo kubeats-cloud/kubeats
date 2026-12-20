@@ -6,8 +6,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { EmptyState, ErrorState } from "@/components/states";
 import { PrintButton } from "@/components/leads/print-button";
 import { ReportToggle } from "@/components/leads/report-toggle";
-import { LeadsReportGrid } from "@/components/report/leads-report-grid";
-import { LeadsReportTotals } from "@/components/report/leads-report-totals";
+import { LeadsReportView } from "@/components/report/leads-report-view";
 import { requireStaff } from "@/lib/admin";
 import { getLeadsReportV2, reconcilesVerification } from "@/lib/leads-report-v2";
 import { formatDateTime } from "@/lib/dates";
@@ -243,9 +242,7 @@ export default async function LeadsReportPage() {
             </p>
           )}
 
-          <LeadsReportGrid model={result.model} />
-
-          <LeadsReportTotals model={result.model} />
+          <LeadsReportView model={result.model} />
 
           <p className="text-muted-foreground no-print mt-4 text-xs">
             A source mapped to a rep with no leads in the current list shows as
