@@ -2065,12 +2065,16 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
     });
 
     /*
-     * ⚠ AND THE RETRY'S READ-BACK, WHICH IS WHAT STOPS THE CASE THE CONSTRAINT
-     * ABOVE CANNOT CATCH. A re-sent slice does NOT arrive at the same seq: the
-     * RPC numbers it `max(seq) + 1`, so it inserts cleanly as the next one and
-     * the snapshot silently carries those rows twice. The test above proves the
-     * constraint; this proves the only thing that actually covers a retry —
-     * asking the database how many slices it is holding before posting again.
+     * ⚠ AND THE STAGED COUNT, WHICH MIGRATION 0101 REPURPOSED RATHER THAN
+     * RETIRED. It used to be the retry's read-back, and it had to be: a re-sent
+     * slice did NOT arrive at the same seq, because the RPC numbered it
+     * `max(seq) + 1`, so it inserted cleanly as the next one and the snapshot
+     * silently carried those rows twice. 0101 moves the number to the caller and
+     * adds `on conflict do nothing`, so a re-send is a no-op and the read-back
+     * is gone from that path — see the 0101 block below. What this count answers
+     * NOW is the other half: whether every slice the browser sent is actually
+     * there, asked once before the irreversible commit, because a caller naming
+     * its own numbers is a caller that could leave a GAP.
      *
      * ⚠ THE QUERY SHAPE IS `countStagedSlices()`'S, VERBATIM, and that is the
      * point of testing it here rather than trusting the action. It is a
@@ -2106,8 +2110,10 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
         expect(appended.error).toBeNull();
       }
 
-      // Three staged, so `resumeDecision(3, 3)` says re-send the fourth and
-      // `resumeDecision(3, 2)` says the third is already there.
+      // Three staged. Since migration 0101 that answers the COMPLETENESS check
+      // rather than the retry: `stagedBatchIsComplete(3, 3)` lets a three-slice
+      // upload commit and `stagedBatchIsComplete(2, 3)` refuses one missing a
+      // slice. See the 0101 block below for why the retry no longer asks.
       const counted = await countFor(admin);
       expect(counted.error).toBeNull();
       expect(counted.count).toBe(3);
@@ -2122,6 +2128,386 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
       // upload safe to walk away from.
       const afterCancel = await countFor(admin);
       expect(afterCancel.count).toBe(0);
+    });
+
+    /* ---- 5b. 0101: an idempotent append --------------------------- */
+
+    /**
+     * Migration 0101's behavioural half.
+     *
+     * ⚠ WHAT IT IS FOR. The upload kept stopping part way through the client's
+     * 80,000-row export — at 7,999 rows, then at 53,646, then at 80,012, then at
+     * 54,496 (part 220 of 322). The position MOVES, which is the whole
+     * diagnosis: a data wall fails at the same row every time, so a position
+     * that wanders across attempts on one unchanged file means one request out
+     * of three hundred-odd met a Worker isolate being recycled. Nothing was
+     * behind that request, so the whole upload died with it.
+     *
+     * ⚠ AND A RETRY COULD NOT SAFELY BE ADDED, which is what the migration
+     * fixes. `lead_upload_append()` numbered each slice `max(seq) + 1` ITSELF
+     * (0092 §4c) — so a re-sent slice arrived as the NEXT number, inserted
+     * cleanly, and `lead_upload_chunks_seq_unique` had nothing to refuse. The
+     * commit wrote those rows TWICE with a receipt that agreed with itself. The
+     * app worked around it by reading the staged count back and inferring; 0101
+     * makes the caller name the slice and inserts `on conflict on constraint
+     * lead_upload_chunks_seq_unique do nothing`, so the question is unaskable.
+     *
+     * ⚠ THE 0092 BLOCK ABOVE IS NOW ALSO THE BACKWARD-COMPATIBILITY TEST, and
+     * deliberately left alone for that. `stagedUpload()` and every append in
+     * section 5 call the RPC with TWO arguments, exactly as the build that is
+     * live today does, and they pass — which is the whole of 0101's claim to be
+     * migration-first safe. If `p_seq`'s default were ever dropped, or a second
+     * overload added, those tests go red before any of this block does.
+     */
+    describe("0101 lead_upload_append is idempotent", () => {
+      /*
+       * ⚠ THE TWO END-TO-END TESTS BELOW COMMIT, SO THEY REPLACE THE SNAPSHOT,
+       * and section 6 reads the one `beforeAll` staged. `replace_leads()` is a
+       * full replace by design — that is the feature — so the only honest
+       * cleanup is to put the fixture back rather than to delete what these
+       * wrote. Restored here rather than in the block's own teardown so the
+       * order is explicit: these tests run, then the snapshot is the fixture's
+       * again, then section 6 counts it.
+       */
+      afterAll(async () => {
+        if (!configured) return;
+        await stagedUpload(admin, parsedRows, [CHUNK_A]);
+      });
+
+      const seqsIn = async (batch: string) => {
+        const rows = await admin
+          .from("lead_upload_chunks")
+          .select("seq")
+          .eq("batch_id", batch)
+          .order("seq");
+        expect(rows.error).toBeNull();
+        return (rows.data ?? []).map((row) => row.seq as number);
+      };
+
+      /*
+       * ⚠ THE CALLER'S NUMBER IS THE SLICE'S NUMBER, which is the change. Posted
+       * out of order on purpose: `max(seq) + 1` would have renumbered them 0, 1,
+       * 2 and the assertion would pass for the wrong reason.
+       */
+      it("stages a slice at the sequence the caller named", async () => {
+        const begun = await admin.rpc("lead_upload_begin");
+        const batch = begun.data as string;
+
+        for (const seq of [2, 0, 1]) {
+          const appended = await admin.rpc("lead_upload_append", {
+            p_batch: batch,
+            p_rows: [{ source_name: CHUNK_B, name: `Slice ${seq}` }],
+            p_seq: seq,
+          });
+          expect(appended.error).toBeNull();
+        }
+
+        expect(await seqsIn(batch)).toEqual([0, 1, 2]);
+        await admin.rpc("lead_upload_cancel", { p_batch: batch });
+      });
+
+      /*
+       * ⚠ THE ASSERTION THE MIGRATION EXISTS FOR. An isolate terminated after
+       * its insert committed and before its response was written looks exactly
+       * like a request that never arrived, so the browser posts the same slice
+       * again. It must write nothing, and it must not report an error either —
+       * a 23505 here would stop the upload just as surely as the duplicate
+       * would corrupt it.
+       */
+      it("makes a re-sent slice a no-op rather than a second copy", async () => {
+        const begun = await admin.rpc("lead_upload_begin");
+        const batch = begun.data as string;
+
+        const send = () =>
+          admin.rpc("lead_upload_append", {
+            p_batch: batch,
+            p_rows: [{ source_name: CHUNK_B, name: "Sent Once" }],
+            p_seq: 0,
+          });
+
+        const first = await send();
+        expect(first.error).toBeNull();
+
+        // Four more times, as a retry chain would. Every one a no-op.
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          const again = await send();
+          expect(again.error, "a re-sent slice was refused").toBeNull();
+        }
+
+        expect(await seqsIn(batch)).toEqual([0]);
+        await admin.rpc("lead_upload_cancel", { p_batch: batch });
+      });
+
+      /*
+       * ⚠ AND THE ROWS OF A RE-SENT SLICE ARE NOT MERGED. `do nothing` keeps the
+       * row that is already there, so a retry carrying different rows at the
+       * same seq leaves the FIRST ones staged. That is the correct behaviour for
+       * this caller — the browser re-sends the identical slice — and it is
+       * asserted so that a future `do update` could not be mistaken for a
+       * refinement.
+       */
+      it("keeps the slice already staged rather than overwriting it", async () => {
+        const begun = await admin.rpc("lead_upload_begin");
+        const batch = begun.data as string;
+
+        await admin.rpc("lead_upload_append", {
+          p_batch: batch,
+          p_rows: [{ source_name: CHUNK_B, name: "The Original" }],
+          p_seq: 0,
+        });
+        const overwrite = await admin.rpc("lead_upload_append", {
+          p_batch: batch,
+          p_rows: [{ source_name: CHUNK_B, name: "The Impostor" }],
+          p_seq: 0,
+        });
+        expect(overwrite.error).toBeNull();
+
+        const stored = await admin
+          .from("lead_upload_chunks")
+          .select("rows")
+          .eq("batch_id", batch)
+          .eq("seq", 0)
+          .single();
+        expect(stored.error).toBeNull();
+        const staged = stored.data?.rows as { name: string }[];
+        expect(staged).toHaveLength(1);
+        expect(staged[0].name).toBe("The Original");
+
+        await admin.rpc("lead_upload_cancel", { p_batch: batch });
+      });
+
+      /*
+       * ⚠ BOTH CALL SHAPES RESOLVE, WHICH IS THE PGRST203 CHECK. A second
+       * overload beside the defaulted one would make a two-argument call
+       * ambiguous and break the build that is live today on its first append.
+       * The two are mixed in ONE batch here, which also proves the compatibility
+       * branch's arithmetic still counts from what the named slices left behind.
+       */
+      it("still accepts the two-argument call the previous build makes", async () => {
+        const begun = await admin.rpc("lead_upload_begin");
+        const batch = begun.data as string;
+
+        const old = await admin.rpc("lead_upload_append", {
+          p_batch: batch,
+          p_rows: [{ source_name: CHUNK_B, name: "Unmigrated Caller" }],
+        });
+        expect(old.error, "the two-argument call was refused").toBeNull();
+        expect(await seqsIn(batch)).toEqual([0]);
+
+        // A null p_seq spelled out explicitly — what a client would send if it
+        // passed the parameter without a value — takes the same branch.
+        const explicitNull = await admin.rpc("lead_upload_append", {
+          p_batch: batch,
+          p_rows: [{ source_name: CHUNK_B, name: "Null Sequence" }],
+          p_seq: null,
+        });
+        expect(explicitNull.error).toBeNull();
+        expect(await seqsIn(batch)).toEqual([0, 1]);
+
+        // And a named slice after them, at the next number, which is what a
+        // browser mid-upload across a deploy would do.
+        const named = await admin.rpc("lead_upload_append", {
+          p_batch: batch,
+          p_rows: [{ source_name: CHUNK_B, name: "Migrated Caller" }],
+          p_seq: 2,
+        });
+        expect(named.error).toBeNull();
+        expect(await seqsIn(batch)).toEqual([0, 1, 2]);
+
+        await admin.rpc("lead_upload_cancel", { p_batch: batch });
+      });
+
+      /*
+       * ⚠ p_seq IS CHECKED, NOT TRUSTED, and both bounds raise a
+       * `check_violation` rather than a raw constraint name from inside the
+       * insert. The upper bound is the one 0092 could not supply on this branch:
+       * it bounded `max(seq)`, which a caller naming 50,000 never goes near.
+       */
+      it("refuses a sequence outside the slice bounds", async () => {
+        const begun = await admin.rpc("lead_upload_begin");
+        const batch = begun.data as string;
+
+        const negative = await admin.rpc("lead_upload_append", {
+          p_batch: batch,
+          p_rows: [{ source_name: CHUNK_B, name: "Below Zero" }],
+          p_seq: -1,
+        });
+        expect(negative.error?.code).toBe("23514");
+
+        // v_max_chunks is 2,000, so 2,000 is the first refused number.
+        const past = await admin.rpc("lead_upload_append", {
+          p_batch: batch,
+          p_rows: [{ source_name: CHUNK_B, name: "Past The Backstop" }],
+          p_seq: 2_000,
+        });
+        expect(past.error?.code).toBe("23514");
+
+        // And 1,999 is fine, so the bound is where it says it is.
+        const last = await admin.rpc("lead_upload_append", {
+          p_batch: batch,
+          p_rows: [{ source_name: CHUNK_B, name: "The Last Slice" }],
+          p_seq: 1_999,
+        });
+        expect(last.error).toBeNull();
+
+        expect(await seqsIn(batch)).toEqual([1_999]);
+        await admin.rpc("lead_upload_cancel", { p_batch: batch });
+      });
+
+      /*
+       * ⚠ EVERY 0092 GATE STILL FIRES ON THE NEW BRANCH. The migration promises
+       * it reproduced them; a `create function` that lost one would be invisible
+       * until somebody who should not have been able to upload did.
+       */
+      it("keeps 0092's gates on the client-assigned branch", async () => {
+        const begun = await admin.rpc("lead_upload_begin");
+        const batch = begun.data as string;
+
+        // Not the batch's owner.
+        const stranger = await other.rpc("lead_upload_append", {
+          p_batch: batch,
+          p_rows: [{ source_name: CHUNK_B, name: "Smuggled In" }],
+          p_seq: 0,
+        });
+        expect(stranger.error, "another admin appended to this batch").not.toBeNull();
+
+        // Not an array.
+        const notAnArray = await admin.rpc("lead_upload_append", {
+          p_batch: batch,
+          p_rows: { source_name: CHUNK_B, name: "Not A List" },
+          p_seq: 0,
+        });
+        expect(notAnArray.error?.code).toBe("23514");
+
+        // Not a batch at all.
+        const noBatch = await admin.rpc("lead_upload_append", {
+          p_batch: crypto.randomUUID(),
+          p_rows: [{ source_name: CHUNK_B, name: "Nowhere" }],
+          p_seq: 0,
+        });
+        expect(
+          noBatch.error,
+          "a slice landed in a batch that does not exist",
+        ).not.toBeNull();
+
+        // A rep cannot append at all.
+        const asRep = await repA.rpc("lead_upload_append", {
+          p_batch: batch,
+          p_rows: [{ source_name: CHUNK_B, name: "By A Rep" }],
+          p_seq: 0,
+        });
+        expect(asRep.error, "a rep staged a slice").not.toBeNull();
+
+        expect(await seqsIn(batch)).toEqual([]);
+        await admin.rpc("lead_upload_cancel", { p_batch: batch });
+      });
+
+      /*
+       * ⚠ AND THE WHOLE THING END TO END: an upload in which one slice is sent
+       * twice commits exactly once. This is the assertion the client's failure
+       * needed — not that the append returns cleanly, but that the SNAPSHOT
+       * carries each row once after a retry chain has run through it.
+       *
+       * It replaces the snapshot, like every other test in this block, which is
+       * why the suite's header says to point it at a local Supabase only.
+       */
+      it("commits each row exactly once after a slice was re-sent", async () => {
+        const rows = Array.from({ length: 12 }, (_, index) => ({
+          source_name: index % 2 === 0 ? CHUNK_A : CHUNK_B,
+          name: `Retry Row ${index}`,
+          candidate_id: `retry-${index}`,
+        }));
+
+        const begun = await admin.rpc("lead_upload_begin");
+        const batch = begun.data as string;
+
+        // Four slices of three, and slice 1 goes up three times — once for the
+        // attempt whose response was "lost", twice for the retries.
+        const slices = [
+          rows.slice(0, 3),
+          rows.slice(3, 6),
+          rows.slice(6, 9),
+          rows.slice(9),
+        ];
+        let requests = 0;
+        for (let index = 0; index < slices.length; index += 1) {
+          const attempts = index === 1 ? 3 : 1;
+          for (let attempt = 0; attempt < attempts; attempt += 1) {
+            requests += 1;
+            const appended = await admin.rpc("lead_upload_append", {
+              p_batch: batch,
+              p_rows: slices[index],
+              p_seq: index,
+            });
+            expect(appended.error).toBeNull();
+          }
+        }
+
+        // Six requests for four slices, and the batch holds four.
+        expect(requests).toBe(6);
+        expect(await seqsIn(batch)).toEqual([0, 1, 2, 3]);
+
+        const committed = await admin.rpc("lead_upload_commit", {
+          p_batch: batch,
+          p_masked_sources: [],
+        });
+        expect(committed.error).toBeNull();
+        expect((committed.data as LeadReceipt).total).toBe(rows.length);
+
+        /*
+         * ⚠ AND THE RECEIPT IS NOT THE PROOF — THE ROWS ARE. A receipt counts
+         * what the insert said it wrote, which is exactly the number a doubled
+         * slice would make agree with itself. So the snapshot is read back and
+         * every name checked for uniqueness.
+         */
+        const stored = await service
+          .from("leads")
+          .select("candidate_id, name")
+          .like("candidate_id", "retry-%");
+        expect(stored.error).toBeNull();
+        const names = (stored.data ?? []).map((row) => row.name as string).sort();
+        expect(names).toHaveLength(rows.length);
+        expect(new Set(names).size).toBe(rows.length);
+      });
+
+      /*
+       * ⚠ AND THE ONE THING A CLIENT-ASSIGNED SEQUENCE GIVES UP, proved rather
+       * than argued: a batch with a GAP commits SHORT, with a receipt that looks
+       * like a success. `max(seq) + 1` could not produce this. It is why
+       * `replaceAll()` asks `stagedBatchIsComplete()` once, after the last
+       * append and before the irreversible swap — nothing in the database will
+       * refuse it.
+       */
+      it("commits a gapped batch short, which is what the form's check prevents", async () => {
+        const begun = await admin.rpc("lead_upload_begin");
+        const batch = begun.data as string;
+
+        for (const seq of [0, 2]) {
+          const appended = await admin.rpc("lead_upload_append", {
+            p_batch: batch,
+            p_rows: [
+              {
+                source_name: CHUNK_B,
+                name: `Gapped ${seq}`,
+                candidate_id: `gap-${seq}`,
+              },
+            ],
+            p_seq: seq,
+          });
+          expect(appended.error).toBeNull();
+        }
+
+        // Two slices staged where the caller meant three — and the database is
+        // perfectly happy, which is the point.
+        expect(await seqsIn(batch)).toEqual([0, 2]);
+
+        const committed = await admin.rpc("lead_upload_commit", {
+          p_batch: batch,
+          p_masked_sources: [],
+        });
+        expect(committed.error).toBeNull();
+        expect((committed.data as LeadReceipt).total).toBe(2);
+      });
     });
 
     /* ---- 6. the counts the admin screen reads --------------------- */

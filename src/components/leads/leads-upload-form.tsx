@@ -24,13 +24,18 @@ import {
 } from "@/lib/lead-upload-actions";
 import type { AdminState } from "@/lib/admin-form-state";
 import {
+  APPEND_YIELD_MS,
+  stageWithRetry,
+  type StageOutcome,
+} from "@/lib/lead-upload-retry";
+import {
   MAX_UPLOAD_ROWS,
   TOO_MANY_ROWS_MESSAGE,
   UPLOAD_CHUNK_ROWS,
   parseLeadSheet,
-  resumeDecision,
   sliceBytes,
   sliceLeadRows,
+  stagedBatchIsComplete,
   type LeadRow,
 } from "@/lib/validation/lead";
 import { readSheetGrid, XlsxReadError } from "@/lib/xlsx-read";
@@ -91,46 +96,25 @@ import { readSheetGrid, XlsxReadError } from "@/lib/xlsx-read";
 const EMPTY_SOURCES: readonly string[] = [];
 
 /**
- * How many times one slice is posted before the upload gives up.
+ * A pause, and the one place in this file that uses one.
  *
- * ⚠ THIS IS A SAFETY NET FOR A FAILURE THAT SHOULD NO LONGER HAPPEN, and it is
- * here because the fix for that failure made it MORE likely, not less. Shrinking
- * `UPLOAD_CHUNK_BYTES` to keep one append inside a Worker's memory turned the
- * client's file from ~95 requests into ~370, and a single dropped connection
- * anywhere in a chain of 370 used to cost the whole upload. Over that many round
- * trips one blip stops being an unlucky day and becomes a Tuesday.
- *
- * Three is enough: a slice either goes up on the next try or something is wrong
- * that waiting will not fix, and a longer chain mostly delays the sentence the
- * admin needs to read.
+ * The RETRY's backoff is `lead-upload-retry.ts`'s own and uses its own clock;
+ * this is only `APPEND_YIELD_MS` between appends. See that module for why the
+ * retry's sleep is an injected hole and this one is not: nothing here needs to
+ * be asserted, it just has to happen.
  */
-const APPEND_ATTEMPTS = 3;
-
-/**
- * How long to wait before each RETRY — so two gaps for three attempts, which is
- * why there are two numbers here and not three.
- */
-const APPEND_BACKOFF_MS = [1_000, 2_000];
-
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-/** What became of one slice. See `stageOneSlice()`. */
-type StageOutcome =
-  /** It is staged — either this attempt put it there, or an earlier one had. */
-  | { kind: "staged" }
-  /** The server ANSWERED no. Its sentence is the one to show. */
-  | { kind: "refused"; state: AdminState }
-  /** The transport gave up, or resuming could not be made safe. */
-  | { kind: "stopped" };
 
 /**
  * How many slices the batch is holding, or null if that could not be
  * established.
  *
  * ⚠ NULL AND ZERO MUST NOT BE CONFLATED, which is the whole reason this wrapper
- * exists. "None staged" means re-send; "could not tell" means stop. Reading a
- * failure as a zero would re-send a slice that might already be there, which is
- * exactly the duplicate `resumeDecision()` is written to prevent.
+ * exists. It is read once per upload now — see the completeness check in
+ * `replaceAll()` — and "the batch holds nothing" and "we could not ask" lead to
+ * different decisions there: the first is a batch that lost every slice and must
+ * not be committed, the second is a failed HEAD request that says nothing about
+ * what is staged.
  */
 async function stagedSliceCount(batchId: string): Promise<number | null> {
   try {
@@ -143,29 +127,30 @@ async function stagedSliceCount(batchId: string): Promise<number | null> {
 }
 
 /**
- * Post one slice, retrying a TRANSPORT failure and nothing else.
+ * Post one slice, with the retry policy and the logging label.
  *
- * ⚠ ONLY A THROW IS RETRIED, AND THAT DISTINCTION IS THE WHOLE RETRY POLICY.
- * A returned `{ ok: false }` is an ANSWER — a zod rejection, a schema the
- * database has not got, an expired batch, a lost session — reached by our own
- * code after reading the request, and posting it again produces the same answer
- * a second later. A THROW is the transport: a 500 from a terminated isolate, a
- * dropped connection, a response that never arrived. That is the only kind of
- * failure another attempt can fix, and splitting on "did the action return or
- * throw" gets it exactly right without matching on any message text.
+ * ⚠ THE POLICY ITSELF LIVES IN `lead-upload-retry.ts`, AND MOVING IT THERE WAS
+ * THE POINT. "An append that fails once is retried and the slice lands exactly
+ * once" is the whole of this change, and nothing in a "use client" component can
+ * prove it — this project has no DOM environment on purpose, so the best a test
+ * could do from here is check that certain lines are present in this file.
+ * `stageWithRetry()` takes its `post` and its `sleep` as arguments, so a test can
+ * fail a chosen attempt and assert what happened. What stays HERE is the half
+ * that is genuinely this screen's: which action to call, and what to write in the
+ * log.
  *
- * ⚠ AND A THROW IS AMBIGUOUS ABOUT WHETHER THE WRITE LANDED, which is why there
- * is a database read between the failure and the retry. See `resumeDecision()`:
- * `lead_upload_append()` numbers its own slices, so a re-sent one arrives as the
- * NEXT seq rather than as a duplicate, and the unique constraint cannot save us.
- * An isolate killed after its insert committed but before its response was
- * written is precisely this case, and it is the case that would silently double
- * rows in the snapshot.
+ * ⚠ THE SLICE CARRIES ITS OWN NUMBER, AND THAT IS WHAT MAKES RETRYING SAFE.
+ * `appendLeadUpload(batchId, slice, index)` posts part `i` as `seq = i`, and
+ * migration 0101's RPC inserts `on conflict on constraint
+ * lead_upload_chunks_seq_unique do nothing` — so re-sending a slice that already
+ * landed writes nothing at all. There is no read-back and nothing to infer; the
+ * three-way `resumeDecision()` the previous version needed is gone with the
+ * problem it solved.
  *
- * Everything here goes to `console.error` with the batch id, the part number,
- * the row count and the measured bytes. The admin gets a sentence; whoever is
- * sent to find out WHY gets the line that names which of three hundred and
- * seventy requests it was, which is what the previous bare `catch` could not do.
+ * Everything here goes to `console.error` with the batch id, the part number, the
+ * slice number, the row count and the measured bytes. The admin gets a sentence;
+ * whoever is sent to find out WHY gets the line that names which of three hundred
+ * and seventy requests it was, and whether it was attempt one or attempt five.
  */
 async function stageOneSlice(
   batchId: string,
@@ -181,57 +166,23 @@ async function stageOneSlice(
    * seconds of main thread for nothing.
    */
   const where = () =>
-    `part ${index + 1}/${parts} batch=${batchId} ` +
+    `part ${index + 1}/${parts} seq=${index} batch=${batchId} ` +
     `rows=${slice.length} bytes=${sliceBytes(slice)}`;
 
-  for (let attempt = 1; attempt <= APPEND_ATTEMPTS; attempt += 1) {
-    let answered: AdminState;
-
-    try {
-      answered = await appendLeadUpload(batchId, slice);
-    } catch (error) {
+  return stageWithRetry(() => appendLeadUpload(batchId, slice, index), {
+    onAttemptFailed: ({ attempt, attempts, thrown, state, willRetry }) => {
+      const which = `attempt ${attempt}/${attempts}`;
+      if (state === null) {
+        console.error(`[leads:upload] ${where()} ${which} threw`, thrown);
+        return;
+      }
       console.error(
-        `[leads:upload] ${where()} attempt ${attempt}/${APPEND_ATTEMPTS} threw`,
-        error,
+        `[leads:upload] ${where()} ${which} ` +
+          `${willRetry ? "failed (retrying)" : "refused"} — ` +
+          `${state.error ?? "no reason given"}`,
       );
-
-      const staged = await stagedSliceCount(batchId);
-      if (staged === null) {
-        console.error(`[leads:upload] ${where()} cannot confirm what landed — stopping`);
-        return { kind: "stopped" };
-      }
-
-      const decision = resumeDecision(staged, index);
-      if (decision === "already-staged") {
-        // The insert committed and only the acknowledgement was lost. Posting it
-        // again here is the duplicate this whole read exists to avoid.
-        console.error(`[leads:upload] ${where()} was already staged — continuing`);
-        return { kind: "staged" };
-      }
-      if (decision === "inconsistent") {
-        console.error(
-          `[leads:upload] ${where()} found ${staged} slices staged, expected ${index} — ` +
-            "stopping rather than guessing",
-        );
-        return { kind: "stopped" };
-      }
-
-      if (attempt === APPEND_ATTEMPTS) return { kind: "stopped" };
-      await wait(APPEND_BACKOFF_MS[attempt - 1] ?? 2_000);
-      continue;
-    }
-
-    if (!answered.ok) {
-      console.error(
-        `[leads:upload] ${where()} refused — ${answered.error ?? "no reason given"}`,
-      );
-      return { kind: "refused", state: answered };
-    }
-
-    return { kind: "staged" };
-  }
-
-  return { kind: "stopped" };
+    },
+  });
 }
 
 /**
@@ -540,6 +491,61 @@ export function LeadsUploadForm({
 
         sent += slices[index].length;
         setProgress({ sent, total: rows.length });
+
+        // See APPEND_YIELD_MS. Not after the last slice — the commit follows it.
+        if (index + 1 < slices.length) await wait(APPEND_YIELD_MS);
+      }
+
+      /*
+       * ⚠ THE COMPLETENESS CHECK, AND IT STANDS IN FRONT OF THE ONE STEP THAT
+       * CANNOT BE UNDONE.
+       *
+       * Migration 0101 moved the slice NUMBER from the database to the browser,
+       * which is what makes a retry a no-op instead of a duplicate. The one
+       * thing it gives up is contiguity: `max(seq) + 1` could not leave a gap
+       * and a caller naming its own numbers could. `lead_upload_commit()`
+       * aggregates whatever is staged in `seq` order, so a batch missing slice
+       * 140 commits as a snapshot quietly SHORT by 250 rows, with a receipt the
+       * admin would have to check against a row count they may not have — the
+       * worst shape a failure can take, because it looks like a success.
+       *
+       * Every append above answered `ok` and slices go up strictly in order, so
+       * after N of them the batch must hold exactly N. Asked once, here, for a
+       * few hundred bytes.
+       *
+       * ⚠ IT SHOULD NEVER FIRE, AND IS WORTH ITS LINE ANYWAY. There is no route
+       * through this file that produces a gap — a retry re-sends the same index
+       * and never skips one. It is the check that would catch a route nobody has
+       * thought of, at a moment when catching it still costs nothing.
+       *
+       * ⚠ AND A FAILED READ IS NOT A FAILED CHECK. `null` means the HEAD request
+       * did not come back, which says nothing about what is staged; refusing on
+       * it would throw away a whole upload every time one trivial read blips, at
+       * the very end, after every slice has already landed. Logged and allowed
+       * through — the evidence that matters (every append said ok) is already in
+       * hand.
+       */
+      const staged = await stagedSliceCount(batchId);
+      if (staged !== null && !stagedBatchIsComplete(staged, slices.length)) {
+        console.error(
+          `[leads:upload] batch=${batchId} staged ${staged} slices, sent ${slices.length} — ` +
+            "refusing to commit an incomplete batch",
+        );
+        await cancelLeadUpload(batchId).catch(() => {});
+        setResult({
+          error:
+            `That upload sent all ${rows.length.toLocaleString("en-IN")} rows but the server ` +
+            `is holding ${staged.toLocaleString("en-IN")} of ${slices.length.toLocaleString("en-IN")} parts, ` +
+            "so it was not applied. The previous list is unchanged — try again.",
+          fieldErrors: {},
+        });
+        return;
+      }
+      if (staged === null) {
+        console.error(
+          `[leads:upload] batch=${batchId} could not confirm the staged count before committing ` +
+            `${slices.length} parts — every append reported ok, so committing anyway`,
+        );
       }
 
       const committed = await commitLeadUpload(batchId, maskedNow);

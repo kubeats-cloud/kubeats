@@ -377,7 +377,35 @@ function gridFrom(sheetXml: string, shared: string[]): string[][] {
 
   if (rows.size === 0) return [];
 
-  const highest = Math.max(...rows.keys());
+  /*
+   * ⚠ A LOOP, NOT `Math.max(...rows.keys())`, AND THE SPREAD WAS A CLIFF AT
+   * ABOUT 125,000 ROWS.
+   *
+   * Spreading an iterable into a call turns every element into a separate
+   * ARGUMENT, and an engine's argument list is bounded by its call stack — V8
+   * throws `RangeError: Maximum call stack size exceeded` somewhere around
+   * 125,000 of them, with the exact figure depending on how much stack the
+   * frame below happens to be using. So the parser worked perfectly on every
+   * file anyone had tried and would have died, with a message about a call
+   * stack, on the first spreadsheet past that count: no row named, nothing to
+   * act on, and nothing in the message to connect it to a spreadsheet at all.
+   *
+   * ⚠ AND THE CEILING WAS BELOW THE APP'S OWN CAP, which is what makes it a bug
+   * rather than a theoretical one. `MAX_UPLOAD_ROWS` is 200,000 and the message
+   * for a file over it names the limit; between ~125,000 and 200,000 this threw
+   * first, so a file the app says it accepts was refused by an implementation
+   * detail. The client's current export is ~80,000 and the ask is 100,000 —
+   * close enough that growth, not abuse, would have reached it.
+   *
+   * One pass over the same keys, no intermediate array, no argument list. The
+   * map is keyed by row number and the keys are positive integers, so a plain
+   * comparison is the whole of it.
+   */
+  let highest = 0;
+  for (const rowNumber of rows.keys()) {
+    if (rowNumber > highest) highest = rowNumber;
+  }
+
   const grid: string[][] = [];
   for (let rowNumber = 1; rowNumber <= highest; rowNumber += 1) {
     const cells = rows.get(rowNumber) ?? [];

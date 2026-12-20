@@ -50,6 +50,16 @@ import { readSheetGrid } from "@/lib/xlsx-read";
  * the real size; it does not prove the memory fix, and the figure to watch in its
  * output is the slice COUNT against 0092's 2,000-slice backstop as much as the
  * largest slice against the body limit.
+ *
+ * ⚠ AND SINCE MIGRATION 0101 IT ALSO PROVES IDEMPOTENCY AT FULL SCALE. The
+ * budget held and the client's file still stopped part way — at 7,999 rows, then
+ * 53,646, then 80,012, then 54,496 — with the position MOVING between attempts,
+ * which is a transient request rather than a wall. The fix is a retry, and a
+ * retry is only safe because a re-sent slice now writes nothing. So the append
+ * loop below deliberately sends one slice TWICE, and the row count at the foot
+ * is what proves it: a doubled slice would read as `rows + 250`. That is the one
+ * thing this suite CAN prove about the failure, as against the memory ceiling it
+ * still cannot see.
  */
 
 const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -184,15 +194,46 @@ suite("a real large file, measured end to end", () => {
       expect(begun.error).toBeNull();
       const batch = begun.data as string;
 
+      /*
+       * ⚠ EVERY SLICE CARRIES ITS OWN NUMBER, as the form posts it since
+       * migration 0101 — `p_seq: index`. Measured on the path that actually
+       * ships: the two-argument compatibility branch is exercised by
+       * `leads.test.ts`'s 0092 block, and measuring one while shipping the
+       * other is how a timing becomes a number about nothing.
+       *
+       * ⚠ AND ONE SLICE IS SENT TWICE, which is what makes this a test of the
+       * RESILIENCE fix rather than only of the slicing. The client's upload kept
+       * stopping on one request out of three hundred-odd; the retry that now
+       * covers that is only safe because a re-send writes nothing. Doing it here
+       * at full scale proves the `on conflict do nothing` holds against a real
+       * file, and the row count at the foot proves it wrote nothing — a doubled
+       * slice would show up as `rows + 250` in the snapshot.
+       */
+      const resentAt = Math.floor(slices.length / 2);
+
       const uploadStart = Date.now();
-      for (const slice of slices) {
-        const appended = await admin.rpc("lead_upload_append", {
-          p_batch: batch,
-          p_rows: slice,
-        });
-        expect(appended.error).toBeNull();
+      for (let index = 0; index < slices.length; index += 1) {
+        const attempts = index === resentAt ? 2 : 1;
+        for (let attempt = 0; attempt < attempts; attempt += 1) {
+          const appended = await admin.rpc("lead_upload_append", {
+            p_batch: batch,
+            p_rows: slices[index],
+            p_seq: index,
+          });
+          expect(appended.error).toBeNull();
+        }
       }
       const appendMs = Date.now() - uploadStart;
+
+      // The re-sent slice staged nothing extra, so the batch holds exactly one
+      // row per part and the commit reassembles the file rather than the file
+      // plus 250 rows.
+      const stagedCount = await service
+        .from("lead_upload_chunks")
+        .select("*", { count: "exact", head: true })
+        .eq("batch_id", batch);
+      expect(stagedCount.error).toBeNull();
+      expect(stagedCount.count).toBe(slices.length);
 
       const maskedSource = parsed.sources[0];
       learned = [...new Set([...learned, ...parsed.sources])];
@@ -264,10 +305,12 @@ suite("a real large file, measured end to end", () => {
               Math.floor(sliceBytes.length / 2)
             ] / 1024
           ).toFixed(1)} KiB`,
-          `  appends:              ${appendMs} ms`,
+          `  appends:              ${appendMs} ms` +
+            ` (${slices.length + 1} requests — part ${resentAt + 1} sent twice)`,
           `  commit:               ${commitMs} ms`,
           `  receipt:              ${JSON.stringify(receipt)}`,
-          `  rows in the database: ${counted.count}`,
+          `  rows in the database: ${counted.count}` +
+            ` (a re-sent slice added none)`,
         ].join("\n"),
       );
     },

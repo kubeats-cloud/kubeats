@@ -883,52 +883,41 @@ export function oversizedRowIn(
 }
 
 /**
- * What a retry should do with a slice whose append threw, given how many
- * slices the database says it is actually holding.
+ * Whether a batch holding `stagedCount` slices is holding ALL of the `sent` the
+ * browser posted.
  *
- * ⚠ THIS IS THE WHOLE IDEMPOTENCY GUARD, AND WITHOUT IT A RETRY CAN DOUBLE
- * ROWS IN THE SNAPSHOT. `lead_upload_append()` numbers each slice `max(seq) + 1`
- * itself (0092 §4c) — deliberately, so that a client cannot renumber one — and
- * the unique `(batch_id, seq)` constraint therefore cannot catch a RE-SENT
- * slice: it arrives as the next number, not as a duplicate of the last. So a
- * request that committed its insert and then lost its RESPONSE — which is
- * precisely what an isolate terminated after the write looks like — would be
- * sent again and staged TWICE, and the commit would happily write both. The
- * receipt would agree with itself and the admin would have no way to tell.
+ * ⚠ THIS REPLACES `resumeDecision()`, AND THE REASON IS MIGRATION 0101. That
+ * function answered "did the append that threw already commit its insert?",
+ * because `lead_upload_append()` numbered each slice `max(seq) + 1` ITSELF
+ * (0092 §4c) — so a re-sent slice arrived as the NEXT number, inserted cleanly,
+ * and the unique `(batch_id, seq)` constraint had nothing to refuse. A request
+ * whose insert committed and whose response was then lost, which is exactly what
+ * a terminated isolate looks like, would be staged TWICE and written twice into
+ * the snapshot. The only way to tell was to count what was there and infer,
+ * which is what `resumeDecision()` did.
  *
- * ⚠ THE ONE FACT THAT MAKES THIS DECIDABLE IS THAT SLICES GO UP IN ORDER. The
- * form posts them strictly sequentially and waits for each, so after `n`
- * successful appends the batch holds exactly slices 0…n-1 and `max(seq) + 1` is
- * `n`. "How many are staged" therefore answers "which one is next" exactly,
- * with no bookkeeping of our own to get wrong.
+ * 0101 makes the CALLER number the slice and inserts `on conflict do nothing`,
+ * so a re-send of slice 219 is a no-op whatever has happened before it. The
+ * question is unaskable and the three-way answer is gone with it.
  *
- * SO THERE ARE ONLY THREE ANSWERS, and the third is the important one:
+ * ⚠ WHAT 0101 GIVES UP IN EXCHANGE IS CONTIGUITY, WHICH IS WHAT THIS CHECKS.
+ * `max(seq) + 1` could not leave a GAP; a caller naming its own numbers can, and
+ * `lead_upload_commit()` aggregates whatever is staged in `seq` order — so a
+ * batch missing slice 140 commits as a snapshot quietly SHORT by 250 rows, with
+ * a receipt that looks like a success. The form therefore asks ONCE, after the
+ * last append and before the irreversible swap, and refuses on a mismatch.
  *
- *   `already-staged` — the batch holds index + 1 slices, so THIS one landed and
- *                      only its acknowledgement was lost. Count it as sent and
- *                      move on. Re-sending here is the bug this exists to stop.
- *   `resend`         — the batch holds exactly index slices, so this one did not
- *                      land. Safe to post again.
- *   `inconsistent`   — anything else. Two uploads sharing a batch, a swept
- *                      batch, a slice counted that we never sent. There is no
- *                      safe guess, so the retry gives up and the admin starts
- *                      again rather than being handed a snapshot that might be
- *                      missing a slice or carrying one twice.
+ * A count rather than `max(seq)`, for the same reason: `max(seq)` would answer
+ * "369" to a question about whether all 370 are there, and a missing slice 140
+ * would pass.
  *
- * Pure and exported so the decision can be TESTED rather than trusted: the
- * failure it guards against cannot be reproduced by hand, and "we thought about
- * it" is not a guarantee.
+ * Pure and exported so the decision can be TESTED rather than trusted — the same
+ * reason `resumeDecision()` was, and the only part of it worth keeping.
  */
-export type ResumeDecision = "already-staged" | "resend" | "inconsistent";
-
-export function resumeDecision(
-  stagedCount: number,
-  index: number,
-): ResumeDecision {
-  if (!Number.isInteger(stagedCount) || stagedCount < 0) return "inconsistent";
-  if (stagedCount === index + 1) return "already-staged";
-  if (stagedCount === index) return "resend";
-  return "inconsistent";
+export function stagedBatchIsComplete(stagedCount: number, sent: number): boolean {
+  if (!Number.isInteger(stagedCount) || stagedCount < 0) return false;
+  if (!Number.isInteger(sent) || sent < 0) return false;
+  return stagedCount === sent;
 }
 
 /**

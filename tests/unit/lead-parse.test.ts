@@ -18,11 +18,11 @@ import {
   normaliseHeader,
   oversizedRowIn,
   parseLeadSheet,
-  resumeDecision,
   rowBytes,
   rowIsOversized,
   sheetIsLeadSheet,
   sliceLeadRows,
+  stagedBatchIsComplete,
   stripLeadingBacktick,
   stripUnstorableCharacters,
   type LeadField,
@@ -759,6 +759,103 @@ describe("readSheetGrid", () => {
     expect(columnIndex("AA")).toBe(26);
     expect(columnIndex("AB")).toBe(27);
   });
+});
+
+/* ------------------------------------------------------------------ */
+/* A file taller than an argument list                                 */
+/* ------------------------------------------------------------------ */
+
+/**
+ * A tall workbook, built as cheaply as one can be.
+ *
+ * ⚠ NOT `buildWorkbook()`, AND THE REASON IS ITS SHARED-STRING TABLE.
+ * `workbookOf()` interns every distinct value with `shared.indexOf(value)` — a
+ * linear scan — which is exactly right for an eleven-row fixture and quadratic
+ * at a hundred thousand. `inlineStr` cells carry their text in the cell, so this
+ * writes no `sharedStrings.xml` at all and the reader's `t="inlineStr"` branch
+ * handles them. The subject is how many ROWS the grid assembler can be handed,
+ * so the columns are the two minimum the sheet picker needs and no more.
+ */
+function tallWorkbook(rowCount: number): Uint8Array {
+  /*
+   * TWO columns, because `sheetIsLeadSheet()` chooses a tab on SOU plus a name
+   * or an email. One column would be a workbook the sheet picker refuses, and
+   * the failure would look like the thing being tested.
+   */
+  const rows: string[] = [
+    '<row r="1">' +
+      '<c r="A1" t="inlineStr"><is><t>Registered Name</t></is></c>' +
+      '<c r="B1" t="inlineStr"><is><t>SOU</t></is></c>' +
+      "</row>",
+  ];
+  for (let n = 2; n <= rowCount + 1; n += 1) {
+    rows.push(
+      `<row r="${n}">` +
+        `<c r="A${n}" t="inlineStr"><is><t>Lead ${n}</t></is></c>` +
+        `<c r="B${n}" t="inlineStr"><is><t>Google</t></is></c>` +
+        "</row>",
+    );
+  }
+
+  return zipSync({
+    "xl/workbook.xml": [
+      strToU8(
+        '<?xml version="1.0"?><workbook><sheets>' +
+          '<sheet name="Sheet1" sheetId="1" r:id="rId1"/>' +
+          "</sheets></workbook>",
+      ),
+      { level: 0 },
+    ],
+    "xl/_rels/workbook.xml.rels": [
+      strToU8(
+        '<?xml version="1.0"?><Relationships>' +
+          '<Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/>' +
+          "</Relationships>",
+      ),
+      { level: 0 },
+    ],
+    "xl/worksheets/sheet1.xml": [
+      strToU8(
+        `<?xml version="1.0"?><worksheet><sheetData>${rows.join("")}</sheetData></worksheet>`,
+      ),
+      { level: 0 },
+    ],
+  });
+}
+
+/**
+ * ⚠ THE PARSER HAD A CLIFF AT ABOUT 125,000 ROWS AND NOTHING ANYWHERE SAID SO.
+ *
+ * `readSheetGrid()` assembled its grid from `Math.max(...rows.keys())`. A spread
+ * into a call turns every element into a separate ARGUMENT and an engine's
+ * argument list is bounded by its call stack, so somewhere around 125,000 of
+ * them V8 throws `RangeError: Maximum call stack size exceeded` — with the exact
+ * figure depending on how much stack the frame below happens to be using, which
+ * is why it is not a number anything can be pinned to.
+ *
+ * ⚠ AND THE CEILING SAT BELOW THE APP'S OWN CAP, which is what made it a bug
+ * rather than a curiosity. `MAX_UPLOAD_ROWS` is 200,000 and a file over it is
+ * refused by a sentence that names the limit; between ~125,000 and 200,000 this
+ * threw first, with a message about a call stack and no mention of a
+ * spreadsheet. The client's export is ~80,000 today and the ask is 100,000, so
+ * growth would have reached it, not abuse.
+ *
+ * ⚠ 130,000 IS CHOSEN TO BE PAST THE CLIFF AND INSIDE THE CAP. Below ~125,000
+ * the old code passed; above 200,000 the row cap would refuse the file for a
+ * different and legitimate reason, so the assertion would pass either way and
+ * prove nothing.
+ */
+describe("readSheetGrid at 130,000 rows", () => {
+  it("builds the grid without a RangeError", () => {
+    const rows = 130_000;
+    const grid = readSheetGrid(tallWorkbook(rows));
+
+    // The header plus every data row, and the last one is the last one.
+    expect(grid).toHaveLength(rows + 1);
+    expect(grid[0][0]).toBe("Registered Name");
+    expect(grid[1][0]).toBe("Lead 2");
+    expect(grid[rows][0]).toBe(`Lead ${rows + 1}`);
+  }, 60_000);
 });
 
 /* ------------------------------------------------------------------ */
@@ -2405,88 +2502,112 @@ describe("parseLeadSheet: rows that were cleaned", () => {
 });
 
 /* ------------------------------------------------------------------ */
-/* Resuming a slice whose append threw                                  */
+/* A staged batch is complete before it is committed                    */
 /* ------------------------------------------------------------------ */
 
 /**
- * The retry's idempotency guard.
+ * The one thing migration 0101 gives up, and the check that covers it.
  *
- * ⚠ WITHOUT THIS, A RETRY CAN DOUBLE ROWS IN THE SNAPSHOT, and the unique
- * constraint cannot stop it. `lead_upload_append()` numbers each slice
- * `max(seq) + 1` ITSELF (0092 §4c) — deliberately, so a client cannot renumber
- * one — so a re-sent slice arrives as the NEXT number rather than as a duplicate
- * of the last, inserts cleanly, and the commit writes both copies. The receipt
- * would agree with itself and nothing on any screen would say otherwise.
+ * ⚠ THIS REPLACES `resumeDecision()`, WHOSE PROBLEM 0101 DELETED RATHER THAN
+ * SOLVED. That guard answered "did the append that threw already commit its
+ * insert?", because `lead_upload_append()` numbered each slice `max(seq) + 1`
+ * ITSELF (0092 §4c) — so a re-sent slice arrived as the NEXT number, inserted
+ * cleanly, and the unique `(batch_id, seq)` constraint had nothing to refuse.
+ * An isolate terminated AFTER its insert committed and BEFORE its response was
+ * written would be staged twice and written twice into the snapshot, with a
+ * receipt that agreed with itself.
  *
- * The case that causes it is specific and is exactly the one the chunk-size fix
- * is about: an isolate terminated AFTER its insert committed and BEFORE its
- * response was written. The browser sees a throw and cannot tell that from a
- * request that never arrived.
+ * 0101 moves the number to the CALLER and inserts `on conflict on constraint
+ * lead_upload_chunks_seq_unique do nothing`, so a re-send of slice 219 writes
+ * nothing whatever has happened before it. The question is unaskable, the
+ * read-back is gone from the retry path, and the retry is a plain loop.
  *
- * ⚠ THE ONE FACT THAT MAKES IT DECIDABLE is that slices go up strictly in order
- * and one at a time, so after `n` successful appends the batch holds exactly
- * slices 0…n-1. "How many are staged" therefore answers "which one is next"
- * exactly — no bookkeeping of ours to get wrong.
+ * ⚠ WHAT IT GIVES UP IS CONTIGUITY. `max(seq) + 1` could not leave a GAP; a
+ * caller naming its own numbers can, and `lead_upload_commit()` aggregates
+ * whatever is staged in `seq` order — so a batch missing slice 140 commits as a
+ * snapshot quietly SHORT by 250 rows. That is the worst shape a failure can
+ * take, because it looks like a success. The form asks once, after the last
+ * append and before the irreversible swap.
  *
- * Tested rather than reasoned about because the failure cannot be reproduced by
- * hand, and a guard nobody can exercise is a guard nobody can trust.
+ * Tested rather than reasoned about for `resumeDecision()`'s reason: the failure
+ * cannot be reproduced by hand, and a guard nobody can exercise is a guard
+ * nobody can trust.
  */
-describe("resumeDecision", () => {
-  it("treats a slice the database already holds as done", () => {
-    // The insert committed; only the acknowledgement was lost. Re-sending here
-    // is the duplicate this exists to prevent.
-    expect(resumeDecision(1, 0)).toBe("already-staged");
-    expect(resumeDecision(219, 218)).toBe("already-staged");
+describe("stagedBatchIsComplete", () => {
+  it("accepts a batch holding exactly what was sent", () => {
+    expect(stagedBatchIsComplete(0, 0)).toBe(true);
+    expect(stagedBatchIsComplete(1, 1)).toBe(true);
+    expect(stagedBatchIsComplete(370, 370)).toBe(true);
   });
 
-  it("re-sends a slice that never landed", () => {
-    expect(resumeDecision(0, 0)).toBe("resend");
-    expect(resumeDecision(218, 218)).toBe("resend");
+  it("refuses a batch missing a slice", () => {
+    // The gap a client-assigned sequence makes possible, and the whole reason
+    // this is asked before the commit rather than after it.
+    expect(stagedBatchIsComplete(369, 370)).toBe(false);
+    expect(stagedBatchIsComplete(0, 1)).toBe(false);
+    expect(stagedBatchIsComplete(0, 370)).toBe(false);
   });
 
-  it("refuses to guess at anything else", () => {
-    // Two uploads sharing a batch, a swept batch, a slice counted that we never
-    // sent. There is no safe answer, and inventing one risks a snapshot either
-    // missing a slice or carrying one twice.
-    expect(resumeDecision(5, 0)).toBe("inconsistent");
-    expect(resumeDecision(0, 3)).toBe("inconsistent");
-    expect(resumeDecision(220, 218)).toBe("inconsistent");
+  it("refuses a batch holding more than was sent", () => {
+    // Two uploads sharing a batch, or a slice counted that we never posted.
+    // There is no safe reading of it, and committing would write somebody
+    // else's rows into this snapshot.
+    expect(stagedBatchIsComplete(371, 370)).toBe(false);
+    expect(stagedBatchIsComplete(5, 0)).toBe(false);
   });
 
   it("refuses a count that is not a whole number of slices", () => {
-    // A null or a NaN from the read-back must not be read as a zero: "none
-    // staged" and "could not tell" lead to opposite decisions.
-    expect(resumeDecision(Number.NaN, 0)).toBe("inconsistent");
-    expect(resumeDecision(-1, 0)).toBe("inconsistent");
-    expect(resumeDecision(1.5, 1)).toBe("inconsistent");
+    // A NaN must never be read as a match: "could not tell" and "all there"
+    // lead to opposite decisions about an irreversible replace.
+    expect(stagedBatchIsComplete(Number.NaN, 0)).toBe(false);
+    expect(stagedBatchIsComplete(0, Number.NaN)).toBe(false);
+    expect(stagedBatchIsComplete(-1, -1)).toBe(false);
+    expect(stagedBatchIsComplete(1.5, 1.5)).toBe(false);
   });
 
   /*
-   * ⚠ THE WHOLE POINT, AS A SEQUENCE: an append throws on part k, the slice HAD
-   * landed, and the upload must carry on from k+1 without posting k again. Walked
-   * end to end here because the three answers above are only correct together.
+   * ⚠ THE WHOLE POINT, AS A SEQUENCE: an append fails on part k, is retried,
+   * and the slice lands exactly once however many attempts it took — so the
+   * count at the end equals the number of parts and the check passes. Walked
+   * end to end because "idempotent append" and "complete batch" are only
+   * correct together.
    */
-  it("never re-sends a committed slice over a run of lost responses", () => {
+  it("passes after a run of retried appends that each landed once", () => {
     const parts = 6;
-    let staged = 0;
-    const posted: number[] = [];
+    const staged = new Set<number>();
+    let requests = 0;
 
     for (let index = 0; index < parts; index += 1) {
-      // Every append "throws", and every other one had in fact committed.
-      const landed = index % 2 === 0;
-      if (landed) staged += 1;
-
-      const decision = resumeDecision(staged, index);
-      if (decision === "resend") {
-        posted.push(index);
-        staged += 1;
+      // Every other part "fails" twice before succeeding. Each attempt posts
+      // the SAME seq, and 0101's `on conflict do nothing` makes a repeat a
+      // no-op — modelled here by a Set, which is exactly what a unique
+      // constraint is.
+      const attempts = index % 2 === 0 ? 3 : 1;
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        requests += 1;
+        staged.add(index);
       }
-      expect(decision).not.toBe("inconsistent");
     }
 
-    // Exactly the three that did not land were posted again, and the batch
-    // holds one slice per part — never two.
-    expect(posted).toEqual([1, 3, 5]);
-    expect(staged).toBe(parts);
+    // Twelve requests, six slices: three parts took three attempts each and
+    // three took one. The six repeats wrote nothing.
+    expect(requests).toBe(3 * 3 + 3 * 1);
+    expect(staged.size).toBe(parts);
+    expect(stagedBatchIsComplete(staged.size, parts)).toBe(true);
+  });
+
+  /*
+   * ⚠ AND THE SAME WALK WITH ONE SLICE LOST — the gap this check exists for.
+   * Nothing in the form produces it, which is why it is modelled here rather
+   * than waited for.
+   */
+  it("refuses when one slice of the run never landed", () => {
+    const parts = 6;
+    const staged = new Set<number>();
+    for (let index = 0; index < parts; index += 1) {
+      if (index !== 3) staged.add(index);
+    }
+    expect(staged.size).toBe(parts - 1);
+    expect(stagedBatchIsComplete(staged.size, parts)).toBe(false);
   });
 });
