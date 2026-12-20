@@ -307,8 +307,9 @@ describe("what the report does not filter by", () => {
    */
   it("offers no campus filter anywhere", () => {
     expect(LEADS_REPORT_FILTERS.map((d) => d.key)).not.toContain("campus");
-    const module = src("lib/validation/leads-report-filters.ts");
-    expect(module).not.toContain("p_campus");
+    // Not `module` — Next refuses that identifier (no-assign-module-variable).
+    const filterModule = src("lib/validation/leads-report-filters.ts");
+    expect(filterModule).not.toContain("p_campus");
     expect(src("components/report/leads-report-filters.tsx")).not.toContain(
       "Campus",
     );

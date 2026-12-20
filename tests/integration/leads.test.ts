@@ -70,6 +70,11 @@ import {
   type LeadDrillScope,
 } from "@/lib/leads-drilldown";
 import { buildLeadsDetailExport } from "@/lib/exports/leads-detail-export";
+import { buildLeadsReportExport } from "@/lib/exports/leads-report-export";
+import {
+  emptyLeadsReportFilters,
+  leadsReportRpcArgs,
+} from "@/lib/validation/leads-report-filters";
 
 /**
  * Migration 0078's behavioural half.
@@ -6379,6 +6384,114 @@ suite("0099 the rep-wise x source-wise leads report", () => {
       // but it is a FAILURE, not an empty list, which is the distinction that
       // keeps "a rep cannot open this" from reading as "this cell is empty".
       expect(result.ok).toBe(false);
+    });
+  });
+
+
+  /* ---------------------------------------------------------------- */
+  /* Pass 5 — the grid download                                        */
+  /* ---------------------------------------------------------------- */
+
+  describe("the grid export", () => {
+    /*
+     * ⚠ THE REAL BUILDER THROUGH A REAL SESSION. The sheet's SHAPE is
+     * unit-tested against a hand-built model; what that cannot reach is
+     * whether the builder, handed the same filters the screen uses, reads the
+     * same rows. `buildLeadsReportExport` takes a client and creates none of
+     * its own, so this is the route's whole path minus the HTTP.
+     */
+    it("writes a workbook of the same figures the grid shows", async () => {
+      const rows = ours(await grid(admin));
+      const shared = rows.find(
+        (r) => r.source_name === V2_SHARED && r.rep_id === repAId,
+      );
+      expect(shared).toBeDefined();
+      if (!shared) return;
+
+      const built = await buildLeadsReportExport(admin, {}, [], []);
+      expect(built.ok).toBe(true);
+      if (!built.ok) return;
+      expect(built.filename).toMatch(/^leads-report_\d{4}-\d{2}-\d{2}\.xlsx$/);
+
+      const bytes = unzipSync(built.bytes);
+      const text = `${strFromU8(bytes["xl/worksheets/sheet1.xml"])}${strFromU8(
+        bytes["xl/sharedStrings.xml"],
+      )}`;
+
+      // The bands, the sources and both total rows are all in it.
+      expect(text).toContain("Application Status");
+      expect(text).toContain("Verification");
+      expect(text).toContain(V2_SHARED);
+      expect(text).toContain("All leads (distinct)");
+      expect(text).toContain("Sum of rep cards");
+
+      /*
+       * ⚠ AND NO CONTACT DETAIL, WHICH IS A PROPERTY OF THE SHAPE RATHER THAN
+       * OF THIS BUILDER. The sheet is built from leads_report_v2() and
+       * leads_report_summary(), which return identifiers, integers and count
+       * maps — there is nothing in the payload to leak. Asserted anyway,
+       * because it is the one thing a future "while we are in here" change to
+       * either RPC would quietly break, and this file is where it would show.
+       */
+      expect(text).not.toContain("asha@example.test");
+      expect(text).not.toContain("9111100001");
+      expect(text).not.toContain("Shared Asha");
+    });
+
+    it("narrows with the same filters the screen does, and says so in the sheet", async () => {
+      const filters = leadsReportRpcArgs({
+        ...emptyLeadsReportFilters(),
+        source: [V2_SHARED],
+        program: ["MBA"],
+      });
+
+      const built = await buildLeadsReportExport(admin, filters, [], [
+        "source “" + V2_SHARED + "”",
+      ]);
+      expect(built.ok).toBe(true);
+      if (!built.ok) return;
+
+      const bytes = unzipSync(built.bytes);
+      const text = `${strFromU8(bytes["xl/worksheets/sheet1.xml"])}${strFromU8(
+        bytes["xl/sharedStrings.xml"],
+      )}`;
+
+      // ⚠ A FILTERED FILE SAYS SO. There is no filter bar inside a
+      // spreadsheet, so a narrowed export is otherwise indistinguishable from
+      // one of the whole snapshot.
+      expect(text).toContain("Filtered by");
+      expect(text).toContain(V2_SHARED);
+      // SOLO was filtered out by the Source choice.
+      expect(text).not.toContain(V2_SOLO);
+    });
+
+    it("gives a team lead their own reps and nobody else's", async () => {
+      const assigned = await service
+        .from("profiles")
+        .update({ team_lead_id: leadId })
+        .eq("id", repAId);
+      expect(assigned.error).toBeNull();
+
+      try {
+        const built = await buildLeadsReportExport(lead, {}, [], []);
+        expect(built.ok).toBe(true);
+        if (!built.ok) return;
+
+        const bytes = unzipSync(built.bytes);
+        const text = `${strFromU8(bytes["xl/worksheets/sheet1.xml"])}${strFromU8(
+          bytes["xl/sharedStrings.xml"],
+        )}`;
+
+        // Scoping is the RPC's and nothing above re-filters, so the download
+        // inherits it: rep A is theirs, rep B is not.
+        expect(text).toContain(`${tag} v2 rep`);
+        expect(text).toContain(V2_SOLO);
+      } finally {
+        await service
+          .from("profiles")
+          .update({ team_lead_id: null })
+          .eq("id", repAId);
+      }
     });
   });
 

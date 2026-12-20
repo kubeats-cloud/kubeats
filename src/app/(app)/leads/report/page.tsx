@@ -1,5 +1,10 @@
 import Link from "next/link";
-import { ArrowLeftIcon, TriangleAlertIcon, UsersRoundIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  FileSpreadsheetIcon,
+  TriangleAlertIcon,
+  UsersRoundIcon,
+} from "lucide-react";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -12,6 +17,8 @@ import { requireStaff } from "@/lib/admin";
 import {
   getLeadsReportScope,
   getLeadsReportV2,
+  leadsReportColumnCount,
+  leadsReportGroups,
   narrowRowsToReps,
   reconcilesVerification,
 } from "@/lib/leads-report-v2";
@@ -122,6 +129,11 @@ export default async function LeadsReportPage({
    * report would otherwise be indistinguishable from one of the whole snapshot
    * — the same argument the rep's own printed header makes.
    */
+  /*
+   * How wide the grid is, for the printed note below. Read off the same bands
+   * the table renders, so it cannot claim a width the sheet does not have.
+   */
+  const columnCount = leadsReportColumnCount(leadsReportGroups(result.model));
   const applied = describeLeadsReportFilters(filters, {
     reps: Object.fromEntries(scope.reps.map((rep) => [rep.id, rep.name])),
     teamLeads: Object.fromEntries(
@@ -208,6 +220,26 @@ export default async function LeadsReportPage({
             {/* The other leads report — Target vs Achievement is a sibling
                 route and not a seventh nav tab. See `REPORT_TABS`. */}
             <ReportToggle active="leads" />
+            {/*
+              ⚠ THE SAME QUERY STRING THE SCREEN IS ON, WITH THE PATH SWAPPED.
+              The route reads it back through the one shared reader, so the file
+              narrows exactly as the page does — there is no second builder and
+              nothing to keep in step. An empty query gives the whole report,
+              which is what an unfiltered page shows.
+            */}
+            <Button asChild variant="outline" className="no-print h-10">
+              <a
+                href={`/api/export/leads-report${
+                  filterParams.length > 0
+                    ? `?${new URLSearchParams(filterParams).toString()}`
+                    : ""
+                }`}
+                download
+              >
+                <FileSpreadsheetIcon className="size-4" aria-hidden />
+                Download Excel
+              </a>
+            </Button>
             <PrintButton />
             {gate.isAdmin && (
               <Button asChild variant="outline" className="no-print h-10">
@@ -324,6 +356,24 @@ export default async function LeadsReportPage({
             filterParams={filterParams}
             repFiltered={scope.repIds.length > 0}
           />
+
+          {/*
+            ⚠ PRINT-ONLY, AND IT NAMES THE ARTEFACT THAT ALWAYS FITS. This grid
+            is Source, Total, three payment columns, six verification columns
+            and then one per counsellor status and per form-initiation value —
+            twenty-three on the client's current data and growing whenever
+            their report author adds a value. The @media print block tightens
+            the type and releases the frozen columns' reserved widths, which
+            buys room; it cannot promise room, and a printer has no scrollbar,
+            so past some width columns are CUT OFF silently. Saying so on the
+            sheet, beside the name of the download that has every column, is
+            the honest answer. See the leads-landscape rule in globals.css.
+          */}
+          <p className="print-only mt-4 text-xs">
+            {columnCount} columns. If any are missing from the right-hand edge
+            of this sheet, use Download Excel on the report — it carries every
+            column whatever the width.
+          </p>
 
           <p className="text-muted-foreground no-print mt-4 text-xs">
             A source mapped to a rep with no leads in the current list shows as

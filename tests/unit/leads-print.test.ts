@@ -188,6 +188,59 @@ describe("the print pages", () => {
     expect(panel).toContain("getLeadRows");
   });
 
+
+  /*
+   * ⚠ A MINIMISED REP CARD MUST NOT VANISH FROM THE PRINTOUT.
+   * `CollapsibleSection` hides its children with the `hidden` ATTRIBUTE, which
+   * is `display: none`, and a printer honours that exactly as a screen does —
+   * so a reader who minimises a rep and then prints gets the rep's NAME and no
+   * table, with nothing on the sheet to say a table was ever there. That is the
+   * worst kind of missing data, because it looks like a finished document.
+   *
+   * The grid therefore opts into `[data-print-expand]`, the same rule the
+   * Target-vs-Achievement report uses. Both halves are asserted, because
+   * either alone is silent: the attribute with no rule, or the rule with no
+   * attribute, both print the same wrong sheet.
+   */
+  it("un-hides a minimised rep card on paper, by attribute and by rule", () => {
+    expect(src("components/report/leads-report-grid.tsx")).toContain(
+      "data-print-expand",
+    );
+    expect(print).toContain("[data-print-expand] [hidden]");
+    expect(print).toContain("display: revert !important");
+  });
+
+  /*
+   * ⚠ LANDSCAPE IS NO LONGER ENOUGH ON ITS OWN. The staff report was SEVEN
+   * columns when it opted into `leads-landscape`; the v2 grid is Source,
+   * Total, three payment columns, six verification columns and then one per
+   * counsellor status and per form-initiation value — twenty-plus on the
+   * client's data. 277mm does not stretch, so the print block tightens the
+   * type and releases the two frozen columns' reserved widths, which are spent
+   * for nothing on a sheet where nothing is sticky.
+   */
+  it("tightens the wide grid on paper and releases the frozen columns' widths", () => {
+    const dense = print.slice(print.indexOf("[data-print-landscape] .table-frame"));
+    expect(dense).toContain("font-size: 9px");
+    // The frozen cells are `p-0` with an inner span carrying the width, so the
+    // cell padding rule cannot reach them and this one must.
+    expect(dense).toContain("width: auto !important");
+  });
+
+  /*
+   * ⚠ AND THE SHEET SAYS SO, BECAUSE THE CSS CANNOT PROMISE. There is no column
+   * count at which the tightening stops working gracefully and starts cutting
+   * columns off — it simply gets tighter until it does, silently, because a
+   * printer has no scrollbar. A print-only line naming the Excel download is
+   * the honest answer, and it must be `print-only` rather than always visible:
+   * on screen the frame scrolls and there is nothing to warn about.
+   */
+  it("names the Excel download on the printed sheet, print-only", () => {
+    expect(staffReport).toContain('className="print-only mt-4 text-xs"');
+    expect(staffReport).toContain("Download Excel");
+    expect(staffReport).toContain("columnCount");
+  });
+
   it("gates the staff report on requireStaff and the rep's print on a rep", () => {
     expect(staffReport).toContain("requireStaff()");
     // The rep page's own second layer, behind REP_ONLY_PATHS at the edge.

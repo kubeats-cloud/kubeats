@@ -53,7 +53,25 @@ export function LeadsReportGrid({
   const groups = leadsReportGroups(model);
 
   return (
-    <div className="space-y-6">
+    /*
+      ⚠ `data-print-expand` IS LOAD-BEARING AND ITS OTHER HALF IS IN CSS.
+      `CollapsibleSection` hides its children with the `hidden` ATTRIBUTE,
+      which is `display: none` — and a printer honours that exactly as a
+      screen does. So a reader who minimises a rep and then prints gets the
+      rep's NAME and no table, with nothing on the sheet to say a table was
+      ever there: the worst kind of missing data, because it looks like a
+      finished document. The `[data-print-expand] [hidden]` rule in
+      globals.css un-hides them, and it is opt-in rather than global because
+      `hidden` is also how half the app says "not now" — a closed dialog, an
+      inactive tab, the second shell of every Combobox — and un-hiding all of
+      that on paper would print it on top of the content.
+
+      The Target-vs-Achievement report carries the same attribute for the same
+      reason. Not setting `defaultCollapsed` is the first half of the
+      guarantee; this is the half that holds after somebody has touched the
+      control.
+    */
+    <div className="space-y-6" data-print-expand>
       {model.reps.map((rep) => (
         // `data-print-block` keeps a rep's sources on one sheet where they fit
         // — see the `break-inside` rule in globals.css.
