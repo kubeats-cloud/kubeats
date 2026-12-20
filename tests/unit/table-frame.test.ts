@@ -58,7 +58,18 @@ const TABLES = [
    * of them.
    */
   "app/(app)/leads/print/page.tsx",
-  "app/(app)/leads/report/page.tsx",
+  /*
+   * ⚠ `/leads/report` IS NO LONGER ON THIS LIST, AND THAT IS THE v2 REWORK
+   * RATHER THAN A TABLE ESCAPING THE FRAME. The staff report used to render its
+   * `<table>` inline; the grid is now `components/report/leads-report-table.tsx`
+   * (one card per rep) and `components/report/leads-report-totals.tsx` (the
+   * grand total), both below, both wrapped. The page itself holds no table at
+   * all, which is why it has to come OFF the list — the first assertion in this
+   * block is an exact match against every file containing `<table`, so a stale
+   * entry fails just as loudly as a missing one. The print surface it still is
+   * loses nothing: `@media print` releases the frame's height cap wherever the
+   * frame is.
+   */
   "app/(app)/missed/page.tsx",
   "app/(app)/pending/follow-ups/page.tsx",
   "components/admin/visit-review.tsx",
@@ -153,6 +164,22 @@ const TABLES = [
    */
   "components/report/field-activity-table.tsx",
   "components/report/institute-presence-table.tsx",
+  /*
+   * The leads report v2's two tables, and the SECOND AND THIRD in the app to
+   * need BOTH frozen columns — Source and Total, pinned beside each other while
+   * twenty-plus count columns scroll past, which is `FieldActivityTable`'s
+   * problem with Rep Name and Total Meetings pointed at a different grid. Both
+   * take the frame's two flags and hand-pin nothing, and both keep the frozen
+   * cells `p-0` with an inner span of `--tf-col-1-w` / `--tf-col-2-w`: the
+   * second column's offset is measured from the first's WIDTH, so padding on
+   * either cell makes the two overlap.
+   *
+   * Two files rather than one because a total is not one of the rows it sums.
+   * See `leads-report-totals.tsx` for why the grand total is a card of its own
+   * rather than a last row inside whichever rep happens to sort last.
+   */
+  "components/report/leads-report-table.tsx",
+  "components/report/leads-report-totals.tsx",
   "components/report/institute-status-activity-table.tsx",
   "components/report/rep-institute-table.tsx",
   "components/settings/team-panel.tsx",

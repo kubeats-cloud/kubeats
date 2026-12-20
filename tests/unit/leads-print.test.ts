@@ -109,14 +109,55 @@ describe("the print pages", () => {
 
   /*
    * ⚠ AND THE STAFF REPORT MUST NOT READ LEADS AT ALL. It goes through
-   * `leads_report()` (0079, widened to eight columns by 0082), none of which
-   * carry contact detail — which is the entire reason a team lead may be on
-   * that screen. 0082 added two integers and §4c of it re-asserts that in SQL.
+   * `leads_report_v2()` and `leads_report_summary()` (migration 0099), which
+   * return identifiers, integers and jsonb COUNT MAPS — no contact detail in
+   * either shape, which is the entire reason a team lead may be on that screen.
+   * 0099 §8b asserts the negative in SQL for both, exactly as 0079 §3b and 0082
+   * §4c did for the report this replaced.
+   *
+   * ⚠ `getLeadsReportV2`, NAMED IN FULL, BECAUSE THE OLD ASSERTION PASSED BY
+   * ACCIDENT. It read `toContain("getLeadsReport")`, and "getLeadsReportV2"
+   * contains that string — so the rework would have gone green here whether or
+   * not the page had been changed at all. A substring check on a name that is a
+   * prefix of its own successor proves nothing, which is worth a sentence
+   * because the next rename will be in the same shape.
+   *
+   * The drill-down IS a lead read and is deliberately not on this page: it
+   * lives behind `lead_rows()`, which masks email and mobile in SQL for a
+   * masked row or a non-admin caller.
    */
   it("builds the staff report from counts only", () => {
-    expect(staffReport).toContain("getLeadsReport");
+    expect(staffReport).toContain("getLeadsReportV2");
     expect(staffReport).not.toContain("myLeads");
     expect(staffReport).not.toContain('from("leads")');
+    // The report this replaced, by its exact call, so a revert is visible here.
+    expect(staffReport).not.toMatch(/getLeadsReport\(/);
+  });
+
+  /*
+   * ⚠ ADMISSIONS RENDER A SENTENCE, NOT A ZERO. The client's fourteen-column
+   * export carries no Admission Status column, so the count is 0 on every row
+   * and no predicate could change that — migration 0098 refused to point it at
+   * `payment_status` to make the zero go away, and recorded that what it needed
+   * was a SCREEN change. This is that change, and it reads the BOOLEAN: a
+   * populated column with nobody admitted is a true 0 and must still print as
+   * one, which `admission > 0` could not tell apart.
+   */
+  it("prints Data Not Available for Admissions off the availability flag", () => {
+    expect(staffReport).toContain("Data Not Available");
+    expect(staffReport).toContain("admissionAvailable");
+    expect(staffReport).not.toContain("admission > 0");
+  });
+
+  /*
+   * ⚠ THE GRID IS TWO COMPONENTS AND THE PAGE HOLDS NO TABLE. Both are wrapped
+   * in `TableFrame`, which is what makes the printout release its height cap —
+   * see the first block of this file and the inventory in table-frame.test.ts.
+   */
+  it("renders the grid and the grand total through the two wrapped components", () => {
+    expect(staffReport).toContain("LeadsReportGrid");
+    expect(staffReport).toContain("LeadsReportTotals");
+    expect(staffReport).not.toContain("<table");
   });
 
   it("gates the staff report on requireStaff and the rep's print on a rep", () => {
