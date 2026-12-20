@@ -40,19 +40,34 @@ export function LeadsReportView({
   model,
   filters = {},
   filterParams = [],
+  repFiltered = false,
 }: {
   model: LeadsReportV2Model;
   /** The report's filters, as `lead_rows()`' own argument names. */
   filters?: Record<string, unknown>;
   /** The same filters as URL pairs, for the panel's download. */
   filterParams?: readonly (readonly [string, string])[];
+  /**
+   * Whether a rep or team-lead filter is narrowing the cards.
+   *
+   * ⚠ IT SUPPRESSES THE "counted under more than one rep" COUNT, and that is
+   * not cosmetic. `multi_rep_leads` counts supervised reps per source, which
+   * the rep filter narrows through `p_sources` but NOT by rep — so under one
+   * it counts reps whose cards are not on screen and would explain a gap the
+   * reader cannot see.
+   */
+  repFiltered?: boolean;
 }) {
   const [scope, setScope] = useState<LeadDrillScope | null>(null);
 
   return (
     <>
       <LeadsReportGrid model={model} onOpen={setScope} />
-      <LeadsReportTotals model={model} onOpen={setScope} />
+      <LeadsReportTotals
+        model={model}
+        onOpen={setScope}
+        repFiltered={repFiltered}
+      />
       <LeadsDrilldownPanel
         scope={scope}
         filters={filters}

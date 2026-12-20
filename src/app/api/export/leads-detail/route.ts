@@ -2,6 +2,11 @@ import { NextResponse, type NextRequest } from "next/server";
 import { requireStaff } from "@/lib/admin";
 import { buildLeadsDetailExport } from "@/lib/exports/leads-detail-export";
 import { leadDrillScopeFrom } from "@/lib/leads-drilldown";
+import { getLeadsReportScope } from "@/lib/leads-report-v2";
+import {
+  leadsReportFiltersFrom,
+  leadsReportRpcArgs,
+} from "@/lib/validation/leads-report-filters";
 
 /**
  * One leads drill-down, as an .xlsx download.
@@ -76,7 +81,28 @@ export async function GET(request: NextRequest) {
     .filter((part): part is string => Boolean(part))
     .join(" · ");
 
-  const result = await buildLeadsDetailExport(gate.supabase, scope, {}, label);
+  /*
+   * ⚠ THE REPORT's FILTERS, REBUILT FROM THIS ROUTE's OWN QUERY STRING THROUGH
+   * THE SAME READER THE PAGE USES. The panel's Download link appends
+   * `leadsReportFilterParams()` to the scope, so the file and the screen it
+   * came from narrow identically — and the only way they could diverge is a
+   * different reader, which is why there is only one.
+   *
+   * The rep and team-lead halves are resolved here too, for the reason the page
+   * resolves them: neither is a column on `leads`, so both become sources. A
+   * download that skipped that step would hand back every rep's leads under a
+   * heading that named one.
+   */
+  const filters = leadsReportFiltersFrom(params);
+  const repScope = await getLeadsReportScope(gate.supabase, filters);
+  const rpcArgs = leadsReportRpcArgs(filters, repScope.sources);
+
+  const result = await buildLeadsDetailExport(
+    gate.supabase,
+    scope,
+    rpcArgs,
+    label,
+  );
 
   if (!result.ok) {
     return NextResponse.json({ error: result.error }, { status: 422 });

@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { logError } from "@/lib/errors";
+import type { LeadsReportFilters } from "@/lib/validation/leads-report-filters";
 
 /**
  * The leads report, rep-wise x source-wise: shaping, and the two reads.
@@ -644,6 +645,19 @@ export async function getLeadsReportSummary(
 export async function getLeadsReportV2(
   supabase: SupabaseClient,
   filters: Record<string, unknown> = {},
+  /**
+   * A last narrowing of the rows, applied BEFORE shaping.
+   *
+   * ⚠ THIS IS THE REP FILTER's SECOND HALF AND IT HAS TO RUN HERE, not after
+   * the model is built. The dynamic column set is discovered from the rows, so
+   * narrowing afterwards would leave columns on screen that no visible card has
+   * a figure in — a counsellor status nobody selected still owning a column of
+   * zeros across every card.
+   *
+   * It is a callback rather than a parameter because the thing being filtered
+   * is not a predicate over leads at all: see `narrowRowsToReps()`.
+   */
+  narrow: (rows: LeadsReportV2Row[]) => LeadsReportV2Row[] = (rows) => rows,
 ): Promise<LeadsReportV2Result> {
   const [grid, summary] = await Promise.all([
     getLeadsReportV2Rows(supabase, filters),
@@ -653,7 +667,10 @@ export async function getLeadsReportV2(
   if (!grid.ok) return grid;
   if (!summary.ok) return summary;
 
-  return { ok: true, model: shapeLeadsReportV2(grid.rows, summary.summary) };
+  return {
+    ok: true,
+    model: shapeLeadsReportV2(narrow(grid.rows), summary.summary),
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -942,4 +959,158 @@ export function leadsReportColumnCount(
     LEADS_REPORT_LEADING_COLUMNS +
     groups.reduce((sum, group) => sum + group.columns.length, 0)
   );
+}
+
+/* ------------------------------------------------------------------ */
+/* The rep and team-lead filter, resolved                              */
+/* ------------------------------------------------------------------ */
+
+/** A rep the filter bar can offer, and the lead they sit under. */
+export interface LeadsReportRepOption {
+  id: string;
+  name: string;
+  teamLeadId: string | null;
+}
+
+export interface LeadsReportScope {
+  /** Every rep in the caller's own scope, for the picker. */
+  reps: LeadsReportRepOption[];
+  /** Every team lead in it, for the other picker. */
+  teamLeads: { id: string; name: string }[];
+  /**
+   * The sources the CHOSEN reps work, or null when no rep or team lead is
+   * chosen.
+   *
+   * ⚠ NULL AND EMPTY MEAN DIFFERENT THINGS HERE. Null is "no rep filter"; an
+   * empty array is "a rep filter that resolved to no sources", which must
+   * narrow the report to nothing rather than to everything.
+   * `leadsReportRpcArgs()` turns the second into an impossible source value,
+   * for the reason its own comment gives.
+   */
+  sources: string[] | null;
+  /** The chosen rep ids, for narrowing the grid's rows. Empty when none. */
+  repIds: string[];
+}
+
+/**
+ * Who the caller may filter by, and what the chosen reps' sources are.
+ *
+ * ⚠ THIS READS THE MAPPING, NOT THE LEADS, and that is what keeps it cheap and
+ * keeps it inside the report's own guarantee. `lead_source_reps` is a few
+ * hundred rows and carries no lead data at all; `lead_source_reps_select` is
+ * `is_admin() or is_team_lead() or rep_id = auth.uid()` (0078 §4), so a staff
+ * caller reads the whole mapping — which `leads-report.ts` records as
+ * deliberate: a source NAME and a rep ID are the shape of the team, and the
+ * FIGURES are scoped one function away.
+ *
+ * ⚠ AND THE REP LIST IS RLS's, NOT A ROLE CHECK HERE. `profiles` is read
+ * through the caller's own session, so an admin sees every rep and a team lead
+ * sees the ones their policies allow. Nothing in this function decides who is
+ * visible — the same division the RPCs keep.
+ *
+ * ⚠ A TEAM LEAD CHOICE IS FOLDED INTO THE REP SET, not applied beside it.
+ * Choosing a lead means "their reps", and choosing a lead AND one of their reps
+ * means that rep — so the two intersect rather than stacking as separate
+ * predicates. Choosing a lead and a rep who is NOT theirs resolves to nobody,
+ * which is the honest answer and is why the empty case has to narrow to
+ * nothing.
+ */
+export async function getLeadsReportScope(
+  supabase: SupabaseClient,
+  filters: Pick<LeadsReportFilters, "reps" | "teamLead">,
+): Promise<LeadsReportScope> {
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("id, name, role, team_lead_id")
+    .in("role", ["rep", "team_lead"])
+    .order("name");
+
+  if (error) {
+    logError("leads:report-scope", error);
+    // A failed read must not silently widen the report. With no rep list the
+    // pickers render empty and no rep filter can be applied, which is the safe
+    // failure: the figures are still the RPCs' own and still scoped.
+    return { reps: [], teamLeads: [], sources: null, repIds: [] };
+  }
+
+  const rows = (data ?? []) as {
+    id: string;
+    name: string | null;
+    role: string;
+    team_lead_id: string | null;
+  }[];
+
+  const reps: LeadsReportRepOption[] = rows
+    .filter((row) => row.role === "rep")
+    .map((row) => ({
+      id: row.id,
+      name: row.name?.trim() || "Unnamed member",
+      teamLeadId: row.team_lead_id,
+    }));
+  const teamLeads = rows
+    .filter((row) => row.role === "team_lead")
+    .map((row) => ({ id: row.id, name: row.name?.trim() || "Unnamed member" }));
+
+  const chosenLead = filters.teamLead;
+  const chosenReps = new Set(filters.reps);
+
+  if (!chosenLead && chosenReps.size === 0) {
+    return { reps, teamLeads, sources: null, repIds: [] };
+  }
+
+  const repIds = reps
+    .filter((rep) => {
+      if (chosenLead && rep.teamLeadId !== chosenLead) return false;
+      if (chosenReps.size > 0 && !chosenReps.has(rep.id)) return false;
+      return true;
+    })
+    .map((rep) => rep.id);
+
+  if (repIds.length === 0) {
+    // A filter that matches nobody narrows to nothing. See `LeadsReportScope`.
+    return { reps, teamLeads, sources: [], repIds: [] };
+  }
+
+  const mapping = await supabase
+    .from("lead_source_reps")
+    .select("source_name, rep_id")
+    .in("rep_id", repIds);
+
+  if (mapping.error) {
+    logError("leads:report-scope", mapping.error);
+    return { reps, teamLeads, sources: [], repIds };
+  }
+
+  const sources = [
+    ...new Set(
+      ((mapping.data ?? []) as { source_name: string }[]).map(
+        (row) => row.source_name,
+      ),
+    ),
+  ];
+
+  return { reps, teamLeads, sources, repIds };
+}
+
+/**
+ * The grid's rows, narrowed to the chosen reps.
+ *
+ * ⚠ THE SECOND HALF OF THE REP FILTER, AND IT MUST TRAVEL WITH THE FIRST.
+ * `getLeadsReportScope()` narrows `p_sources` so the TILES count the right
+ * leads; this narrows the ROWS so the CARDS are the right reps'. Without it the
+ * screen shows every rep who happens to share one of the chosen reps' sources,
+ * under tiles that counted only those sources — and the two disagree, which is
+ * the one failure this report exists to avoid.
+ *
+ * Applied to the raw rows, before shaping, so the dynamic column set is
+ * discovered over the rows that will actually be rendered. Discovering it first
+ * would leave columns on screen that no visible card has a figure in.
+ */
+export function narrowRowsToReps(
+  rows: readonly LeadsReportV2Row[],
+  repIds: readonly string[],
+): LeadsReportV2Row[] {
+  if (repIds.length === 0) return [...rows];
+  const chosen = new Set(repIds);
+  return rows.filter((row) => chosen.has(row.rep_id));
 }

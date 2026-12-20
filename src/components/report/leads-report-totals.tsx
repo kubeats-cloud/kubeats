@@ -69,13 +69,34 @@ const TOTAL_W = "w-[var(--tf-col-2-w)]";
 export function LeadsReportTotals({
   model,
   onOpen,
+  repFiltered = false,
 }: {
   model: LeadsReportV2Model;
-  /** Pass 3 wires the drill-down. Null disables every count. */
+  /** Open the drill-down. Null disables every count. */
   onOpen?: ((scope: LeadDrillScope) => void) | null;
+  /**
+   * Whether a rep or team-lead filter is narrowing which cards are on screen.
+   *
+   * ⚠ IT SUPPRESSES THE COUNT IN THE NOTE, AND THAT IS A CORRECTNESS FIX RATHER
+   * THAN A TIDY-UP. `multi_rep_leads` counts how many in-scope leads sit on a
+   * source worked by more than one SUPERVISED rep. A rep filter narrows the
+   * report through `p_sources` and by dropping rows — it does not narrow that
+   * count, because the other reps are still supervised and still on the source.
+   * So under a rep filter the figure counts reps whose cards are not on screen,
+   * and printing it would explain a gap the reader cannot see. The GAP itself
+   * is always true, so that is what the note falls back to.
+   */
+  repFiltered?: boolean;
 }) {
   const groups = leadsReportGroups(model);
   const { summary, cardSum } = model;
+  /*
+   * ⚠ THE NOTE BRANCHES ON THE GAP THAT IS ACTUALLY ON SCREEN, never on
+   * `multiRepLeads` alone. The two agree exactly when no rep filter is applied;
+   * under one they do not, and a note claiming a discrepancy a reader cannot
+   * see is worse than no note. See `repFiltered`.
+   */
+  const gap = cardSum.total - summary.totalLeads;
   // Normalised once: the prop is optional so pass 2 can omit it, and `Count`
   // takes `null` rather than `undefined` so a missing handler and a column with
   // no bucket are the same state at the cell.
@@ -320,7 +341,7 @@ export function LeadsReportTotals({
           than leaving them to wonder whether the note failed to render.
         */}
         <p className="text-muted-foreground px-4 py-3 text-xs">
-          {summary.multiRepLeads > 0 ? (
+          {gap > 0 && !repFiltered && summary.multiRepLeads > 0 ? (
             <>
               <strong className="text-foreground font-medium">
                 {figure(summary.multiRepLeads)}
@@ -337,10 +358,26 @@ export function LeadsReportTotals({
               question: how many leads there are, and how many each
               representative is working.
             </>
+          ) : gap > 0 ? (
+            /*
+              The filtered case. The gap is real and visible; the COUNT behind
+              it is not something this payload can give under a rep filter, so
+              the sentence states what is certainly true and no more.
+            */
+            <>
+              <strong className="text-foreground font-medium">All leads</strong>{" "}
+              ({figure(summary.totalLeads)}) is smaller than{" "}
+              <strong className="text-foreground font-medium">
+                Sum of rep cards
+              </strong>{" "}
+              ({figure(cardSum.total)}) because some leads&rsquo; sources are
+              worked by more than one of the representatives shown. Each figure
+              is correct for its own question.
+            </>
           ) : (
             <>
-              No lead is counted under more than one representative, so{" "}
-              <strong className="text-foreground font-medium">All leads</strong>{" "}
+              No lead is counted under more than one representative shown here,
+              so <strong className="text-foreground font-medium">All leads</strong>{" "}
               and <strong className="text-foreground font-medium">Sum of
               rep cards</strong> agree at {figure(summary.totalLeads)}.
             </>

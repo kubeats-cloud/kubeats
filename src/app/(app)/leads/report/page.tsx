@@ -7,8 +7,21 @@ import { EmptyState, ErrorState } from "@/components/states";
 import { PrintButton } from "@/components/leads/print-button";
 import { ReportToggle } from "@/components/leads/report-toggle";
 import { LeadsReportView } from "@/components/report/leads-report-view";
+import { LeadsReportFilterBar } from "@/components/report/leads-report-filters";
 import { requireStaff } from "@/lib/admin";
-import { getLeadsReportV2, reconcilesVerification } from "@/lib/leads-report-v2";
+import {
+  getLeadsReportScope,
+  getLeadsReportV2,
+  narrowRowsToReps,
+  reconcilesVerification,
+} from "@/lib/leads-report-v2";
+import {
+  describeLeadsReportFilters,
+  leadsReportFilterParams,
+  leadsReportFiltersActive,
+  leadsReportRpcArgs,
+  readLeadsReportFilters,
+} from "@/lib/validation/leads-report-filters";
 import { formatDateTime } from "@/lib/dates";
 import { cn } from "@/lib/utils";
 
@@ -55,7 +68,11 @@ const figure = (value: number) => value.toLocaleString("en-IN");
  * ⚠ AND IT PRINTS LANDSCAPE. See `data-print-landscape` below: the old report
  * needed it at SEVEN columns, and this grid is twenty or more.
  */
-export default async function LeadsReportPage() {
+export default async function LeadsReportPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   const gate = await requireStaff();
   if (!gate.ok) {
     return (
@@ -66,7 +83,28 @@ export default async function LeadsReportPage() {
     );
   }
 
-  const result = await getLeadsReportV2(gate.supabase);
+  /*
+   * ⚠ THE FILTERS ARE READ ONCE AND USED FOUR TIMES: for the two RPC calls, for
+   * the filter bar's own state, for the drill-down the view hands the panel,
+   * and for the download links. One reader and one builder, so the screen and
+   * every file taken off it cannot answer different questions.
+   */
+  const filters = readLeadsReportFilters(await searchParams);
+
+  /*
+   * ⚠ REP AND TEAM LEAD ARE RESOLVED BEFORE THE REPORT IS READ, because neither
+   * is a column on `public.leads`. A lead has a SOURCE, and the mapping names
+   * reps — so a rep filter becomes the SOURCES those reps work, intersected
+   * with any explicit Source choice, plus a narrowing of the grid's own rows.
+   * Both halves or neither: see `LEADS_REPORT_REP_KEY` for what breaks if one
+   * ships without the other.
+   */
+  const scope = await getLeadsReportScope(gate.supabase, filters);
+  const rpcArgs = leadsReportRpcArgs(filters, scope.sources);
+
+  const result = await getLeadsReportV2(gate.supabase, rpcArgs, (rows) =>
+    narrowRowsToReps(rows, scope.repIds),
+  );
   if (!result.ok) {
     return (
       <>
@@ -77,6 +115,19 @@ export default async function LeadsReportPage() {
   }
 
   const { reps, summary, cardSum } = result.model;
+  const filtersActive = leadsReportFiltersActive(filters);
+  const filterParams = leadsReportFilterParams(filters);
+  /*
+   * Rendered on PAPER only. There is no filter bar on a printout, so a filtered
+   * report would otherwise be indistinguishable from one of the whole snapshot
+   * — the same argument the rep's own printed header makes.
+   */
+  const applied = describeLeadsReportFilters(filters, {
+    reps: Object.fromEntries(scope.reps.map((rep) => [rep.id, rep.name])),
+    teamLeads: Object.fromEntries(
+      scope.teamLeads.map((lead) => [lead.id, lead.name]),
+    ),
+  });
 
   /*
    * The tiles — the figures somebody opening the screen reads first, and all of
@@ -176,16 +227,41 @@ export default async function LeadsReportPage() {
         <p className="text-sm">
           {gate.user.name} · generated {formatDateTime(new Date())}
         </p>
+        {/*
+          ⚠ ON PAPER ONLY, AND IT IS NOT DECORATION. There is no filter bar on a
+          printout, so a filtered report is otherwise indistinguishable from one
+          of the whole snapshot — a client reading a PDF of one rep's figures
+          would have no way to know it was not the company's. The rep's own
+          printed header carries the same line for the same reason.
+        */}
+        {applied.length > 0 && (
+          <p className="text-sm">Filtered by {applied.join("; ")}</p>
+        )}
       </div>
+
+      {/*
+        ⚠ ABOVE THE EMPTY STATE RATHER THAN INSIDE THE RESULTS BRANCH. A filter
+        that matches nothing produces an empty report, and a bar rendered only
+        when there are rows would vanish at exactly the moment a reader needs it
+        to undo what they just did.
+      */}
+      <LeadsReportFilterBar
+        filters={filters}
+        options={summary.filterOptions}
+        reps={scope.reps}
+        teamLeads={scope.teamLeads}
+      />
 
       {reps.length === 0 ? (
         <EmptyState
           icon={UsersRoundIcon}
           title="Nothing to report yet"
           description={
-            gate.isAdmin
-              ? "This fills in once a lead list has been uploaded and at least one source is mapped to a rep."
-              : "This fills in once an admin has mapped a lead source to one of your reps."
+            filtersActive
+              ? "No representative matches these filters. Clear one and try again."
+              : gate.isAdmin
+                ? "This fills in once a lead list has been uploaded and at least one source is mapped to a rep."
+                : "This fills in once an admin has mapped a lead source to one of your reps."
           }
         />
       ) : (
@@ -242,7 +318,12 @@ export default async function LeadsReportPage() {
             </p>
           )}
 
-          <LeadsReportView model={result.model} />
+          <LeadsReportView
+            model={result.model}
+            filters={rpcArgs}
+            filterParams={filterParams}
+            repFiltered={scope.repIds.length > 0}
+          />
 
           <p className="text-muted-foreground no-print mt-4 text-xs">
             A source mapped to a rep with no leads in the current list shows as
