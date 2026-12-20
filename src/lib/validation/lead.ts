@@ -358,6 +358,116 @@ export function stripLeadingBacktick(value: string): string {
 }
 
 /**
+ * The characters `jsonb` cannot hold, and the one regex that finds them.
+ *
+ * ⚠ THIS IS NOT TIDINESS — A NUL IS THE ONE CELL VALUE THAT CAN FAIL AN
+ * UPLOAD. Postgres `text` cannot store a NUL, so `jsonb` refuses one outright:
+ * a slice carrying it comes back `22P05 unsupported Unicode escape sequence`
+ * from inside `lead_upload_append()`, which the admin reads as "We could not
+ * send part of that upload" with nothing to act on and no row named. Every
+ * other guard in this module truncates or normalises; this was the single hole
+ * through which a cell's CONTENT could still refuse a file.
+ *
+ * AND IT IS REACHABLE FROM A REAL FILE. `decodeXml()` (src/lib/xlsx-read.ts)
+ * expands numeric character references with `String.fromCodePoint`, so a cell
+ * written `&#x0;` arrives as an actual U+0000. Other C0 controls arrive the same
+ * way and are merely invisible rather than fatal — stripped anyway, because an
+ * invisible character in a name is a value nobody can search for and nothing is
+ * lost by removing it.
+ *
+ * ⚠ TAB, NEWLINE AND CARRIAGE RETURN ARE DELIBERATELY KEPT. They are real
+ * whitespace, `jsonb` stores them happily, and a multi-line address cell is a
+ * thing the client's exports contain. Removing them would change data rather
+ * than clean it.
+ *
+ * C1 (U+0080–U+009F) and DEL go too: they are control characters in Unicode
+ * whatever produced them, and the usual producer is a Windows-1252 string
+ * decoded as Latin-1 — in which case they stand in for punctuation that is
+ * already lost, not for text we would be destroying.
+ */
+const UNSTORABLE_CHARACTERS =
+  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
+
+/** The same class, global, for the replace. Two objects so neither carries `lastIndex` into the other's test. */
+const UNSTORABLE_CHARACTERS_GLOBAL = new RegExp(
+  UNSTORABLE_CHARACTERS.source,
+  "g",
+);
+
+/**
+ * A surrogate run: a WELL-FORMED PAIR FIRST, then any single surrogate.
+ *
+ * ⚠ THE ALTERNATION ORDER IS THE WHOLE ALGORITHM. A valid pair matches the
+ * first branch and is handed back untouched; anything left matching the second
+ * branch is a LONE surrogate, which is what gets dropped. Written the other way
+ * round it would split every emoji in half.
+ *
+ * ⚠ AND IT IS WRITTEN WITHOUT LOOKBEHIND ON PURPOSE. The obvious spelling is
+ * `(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]`, and lookbehind is a SYNTAX error on
+ * Safari before 16.4 — which would not fail this function, it would fail to
+ * PARSE the module, taking the whole app down on an older iPhone. Reps are on
+ * phones. The alternation above needs neither lookbehind nor lookahead.
+ *
+ * WHY A LONE SURROGATE MATTERS: `JSON.stringify` escapes one as `\udXXX`
+ * (well-formed stringify, ES2019), and Postgres rejects that with
+ * `invalid Unicode surrogate pair` — the same shape of failure as the NUL
+ * above, from the same source, `&#xD800;` in a cell.
+ */
+const SURROGATE_RUN = /[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g;
+
+/**
+ * Any surrogate at all, for the cheap test below.
+ *
+ * Hoisted to a module constant rather than written inline: a regex LITERAL
+ * builds a fresh RegExp every time it is evaluated, and this one is asked about
+ * every cell of every row — 1.1 million times on the client's file.
+ */
+const ANY_SURROGATE = /[\uD800-\uDFFF]/;
+
+/**
+ * Is there anything in this text the database could not store?
+ *
+ * Separate from the cleaning so `parseLeadSheet()` can COUNT the rows it
+ * cleaned without comparing a before and an after — see `cleaned` on
+ * `SheetParse`.
+ *
+ * ⚠ AN EMOJI MUST NOT COUNT, which is why the surrogate half is not simply
+ * `ANY_SURROGATE`. A well-formed pair is kept by the cleaner, so answering true
+ * for one would report "3 rows cleaned" about a file in which nothing was
+ * cleaned — a number that invents a problem is worse than no number. The exact
+ * answer is "does the strip change anything", and `ANY_SURROGATE` is the cheap
+ * pre-test that keeps all but a handful of cells from ever paying for it.
+ *
+ * Neither regex here is global, so neither carries a `lastIndex` into the next
+ * call — the trap that makes a shared `/g` regex answer differently on
+ * alternate invocations.
+ */
+export function hasUnstorableCharacters(value: string): boolean {
+  if (UNSTORABLE_CHARACTERS.test(value)) return true;
+  if (!ANY_SURROGATE.test(value)) return false;
+  return stripUnstorableCharacters(value) !== value;
+}
+
+/**
+ * The same text with the unstorable characters removed, and nothing else
+ * changed.
+ *
+ * ⚠ REMOVED, NOT REPLACED WITH A SPACE. A control character is not a word
+ * boundary — it is noise inside a value that was already one word — and
+ * substituting a space would turn a name broken by one invisible byte into
+ * two names where the export meant one.
+ *
+ * Note the surrogate test runs on every cell: a global `replace` over a string
+ * with no surrogates in it is one scan and no allocation, which is cheaper than
+ * branching on a separate test first.
+ */
+export function stripUnstorableCharacters(value: string): string {
+  return value
+    .replace(UNSTORABLE_CHARACTERS_GLOBAL, "")
+    .replace(SURROGATE_RUN, (run) => (run.length === 2 ? run : ""));
+}
+
+/**
  * How long a cell may be before it is truncated rather than refused.
  *
  * No column in the client's file comes close. The cap exists because this is an
@@ -395,9 +505,40 @@ const cell = z
   .optional()
   .transform((value) => {
     if (value === null || value === undefined) return null;
-    const text = stripLeadingBacktick(String(value).trim()).trim();
+    /*
+     * ⚠ THE STRIP COMES BEFORE THE LENGTH CAP, AND BEFORE THE FINAL TRIM. Both
+     * orderings matter:
+     *
+     *   BEFORE THE CAP, so the 500 characters that survive are 500 characters
+     *   of actual value rather than part of a budget spent on bytes that were
+     *   about to be removed anyway.
+     *
+     *   BEFORE THE FINAL TRIM, so a cell holding nothing but control characters
+     *   collapses to "" and then to null, rather than to a string of invisible
+     *   bytes that is neither blank nor useful. `trim()` does not remove a NUL.
+     */
+    const text = stripUnstorableCharacters(
+      stripLeadingBacktick(String(value).trim()),
+    ).trim();
     if (text === "") return null;
-    return text.length > MAX_CELL_LENGTH ? text.slice(0, MAX_CELL_LENGTH) : text;
+    if (text.length <= MAX_CELL_LENGTH) return text;
+    /*
+     * ⚠ THE CUT CAN MANUFACTURE THE VERY THING THE STRIP JUST REMOVED.
+     * `MAX_CELL_LENGTH` counts UTF-16 code units, and an emoji is two of them —
+     * so a cell whose 500th and 501st units are one character's pair is cut
+     * through the middle, leaving a LONE HIGH SURROGATE as the last unit. That
+     * is unstorable for exactly the reason a lone surrogate from `&#xD800;` is,
+     * and it would arrive from an ordinary name with an emoji in it rather than
+     * from a malformed file.
+     *
+     * Cheaper than re-running the strip: only the final unit can ever be
+     * affected, because every other pair in the slice is intact.
+     */
+    const capped = text.slice(0, MAX_CELL_LENGTH);
+    const last = capped.charCodeAt(MAX_CELL_LENGTH - 1);
+    return last >= 0xd800 && last <= 0xdbff
+      ? capped.slice(0, MAX_CELL_LENGTH - 1)
+      : capped;
   });
 
 /**
@@ -504,13 +645,37 @@ export const MAX_UPLOAD_ROWS = 200_000;
  * that and is what caught it.
  *
  * So the slicer packs to a measured byte budget and the row count below is only
- * a backstop. 500 KB leaves a 2x margin for everything else in the body — the
- * action id, the RSC envelope, the batch uuid — and the margin is the point:
- * the failure this replaces was an HTTP 500 that renders as a dead button, so
- * being well clear of the limit is worth a few more round trips. At 500 KB a
- * 100,000-row file is roughly a hundred requests either way, dense or sparse.
+ * a backstop.
+ *
+ * ⚠ 128 KB, NOT 500 KB, AND THE BODY LIMIT IS NO LONGER WHAT SETS IT. 500 KB
+ * was chosen as "half of 1 MB" and it held that promise perfectly — every
+ * append measured ~488 KB, comfortably inside Next's cap. The client's 81,381-
+ * row file failed anyway, stopping after eight or nine appends every single
+ * time, and the reason was not the body limit at all: it was MEMORY.
+ *
+ * A 488 KB append is buffered whole, decoded into ~862 row objects of nineteen
+ * strings each, cloned a second time by `leadChunkSchema`'s re-validation, then
+ * re-serialised for PostgREST — several MB of transient heap per request,
+ * against the **128 MB per-isolate limit a Cloudflare Worker has on every
+ * plan**. Nine or ten of those in one warm isolate exhausted it; the isolate was
+ * terminated, the request came back 500, the Server Action THREW, and the form's
+ * catch reported "that upload did not finish" with nothing in it. A retry got a
+ * fresh isolate, accumulated identically and died at the same count — which is
+ * what made it look like a bad row at position 8,000 rather than a ceiling.
+ *
+ * So the budget is now set by what one request may ALLOCATE, not by what it may
+ * POST: ~125 KB on the wire, roughly a quarter of the heap per append, and
+ * about 12% of the body limit rather than 47%. The cost is round trips — ~370
+ * for the client's file instead of ~95 — which the sequential loop and the
+ * progress bar already handle, and which `MAX_CHUNK_BYTES` below is what
+ * actually bounds.
+ *
+ * ⚠ AND IT STAYS UNDER 0092'S SLICE BACKSTOP. `v_max_chunks` in
+ * `lead_upload_append()` is 2,000. At this budget the client's file is ~370
+ * slices and a fully-populated 200,000-row file — the app's own cap — is ~970.
+ * Both are comfortably inside it, which is why this change needs no migration.
  */
-export const UPLOAD_CHUNK_BYTES = 500_000;
+export const UPLOAD_CHUNK_BYTES = 128_000;
 
 /**
  * How many rows go up in one request, at most.
@@ -518,16 +683,29 @@ export const UPLOAD_CHUNK_BYTES = 500_000;
  * The backstop on `UPLOAD_CHUNK_BYTES` rather than the control: with the
  * client's current export — where Programs, Admission Status and all eight
  * Format columns arrive empty — a row is nearer 250 bytes, so the byte budget
- * alone would put 2,000 of them in a slice and there is no reason to go that
- * far. It also bounds the number of ROWS one `lead_upload_append()` has to
- * validate, which is work done per request rather than per byte.
+ * alone would put five hundred of them in a slice and there is no reason to go
+ * that far. It also bounds the number of ROWS one `lead_upload_append()` has to
+ * validate, which is work done per request rather than per byte — and since
+ * that validation CLONES every row into a second object graph, it is the half
+ * of the per-request heap the byte budget does not already bound.
+ *
+ * ⚠ 250, DOWN FROM 1,000, FOR THE REASON `UPLOAD_CHUNK_BYTES` RECORDS ABOVE.
+ * Both bounds are live at this pair of numbers and that is deliberate: the
+ * client's ~580-byte row hits the byte budget first (~220 rows a slice), a
+ * sparse 250-byte export hits this one first. Whichever bites, one append never
+ * holds more than a few hundred rows at once.
  *
  * ⚠ `appendLeadUpload()` CAPS A SLICE AT THIS SAME CONSTANT, so the browser's
  * slicing and the server's bound are one number. Two would drift: a server
  * bound below it refuses every upload past the first slice, and one above it
- * lets a forged caller reintroduce the body-limit failure.
+ * lets a forged caller reintroduce the failure. Lowering it is therefore
+ * DEPLOY-SAFE IN ONE DIRECTION ONLY — a browser holding the previous build
+ * would post 1,000-row slices at a server that now caps at 250 and be refused
+ * with "An upload slice may carry at most 250 rows." That is a cached page
+ * reloading, not a data risk: nothing is written until the commit, and the
+ * message names the problem.
  */
-export const UPLOAD_CHUNK_ROWS = 1_000;
+export const UPLOAD_CHUNK_ROWS = 250;
 
 /**
  * Cut parsed rows into slices small enough for one Server Action body each.
@@ -540,10 +718,19 @@ export const UPLOAD_CHUNK_ROWS = 1_000;
  * average row sizes could do.
  *
  * TWO BOUNDS, WHICHEVER BITES FIRST: the byte budget and the row cap. A slice
- * always carries at least one row even if that row alone exceeds the budget —
- * it cannot, since a row is capped at 19 × `MAX_CELL_LENGTH` ≈ 9.5 KB, but a
- * loop that could emit an empty slice would never terminate, and "cannot
- * happen" is not a reason to write one that would.
+ * always carries at least one row even when that row alone exceeds the budget,
+ * because a loop that could emit an empty slice would never terminate.
+ *
+ * ⚠ THAT ONE-ROW EXCEPTION IS THE WHOLE OF `MAX_CHUNK_BYTES` AND
+ * `oversizedRowIn()` BELOW, AND IT USED TO BE WAVED AWAY HERE. This comment
+ * read "it cannot happen, since a row is capped at 19 × `MAX_CELL_LENGTH` ≈
+ * 9.5 KB" — which is 9.5 thousand CHARACTERS, not bytes, and the file this
+ * module exists for is full of text that is three bytes a character. The real
+ * worst case is nearer 28 KB, the reasoning was off by the exact factor the
+ * byte budget's own comment warns about two screens up, and the only thing
+ * standing between a future `MAX_CELL_LENGTH` and an unpostable slice was
+ * arithmetic nobody was checking. It is checked now, at parse time, before
+ * anything irreversible.
  *
  * The measurement is `JSON.stringify` on each row, which is what the action
  * body will contain. Per row rather than per candidate slice, so the cost is
@@ -562,6 +749,50 @@ export const UPLOAD_CHUNK_ROWS = 1_000;
  */
 const encoder = new TextEncoder();
 
+/**
+ * One row's contribution to a slice, in bytes of JSON.
+ *
+ * Exported so the slicer, the oversize check and the diagnostics the upload
+ * form prints on a failure all measure the same way. Three readers computing a
+ * size three times is how a guarantee comes to be stated in bytes and enforced
+ * in characters.
+ *
+ * The +1 is the comma that joins this row to the one before it — the only part
+ * of the array's own syntax that scales with the row count.
+ */
+export function rowBytes(row: LeadRow): number {
+  return encoder.encode(JSON.stringify(row)).length + 1;
+}
+
+/** The whole of one slice, measured the way `rowBytes()` measures a row. */
+export function sliceBytes(slice: readonly LeadRow[]): number {
+  let bytes = 0;
+  for (const row of slice) bytes += rowBytes(row);
+  return bytes;
+}
+
+/**
+ * The hard ceiling no slice may cross, whatever the budget is set to.
+ *
+ * ⚠ A CEILING, NOT A SECOND BUDGET, AND THE TWO DO DIFFERENT JOBS.
+ * `UPLOAD_CHUNK_BYTES` is what the packer AIMS at and it binds every slice that
+ * holds more than one row. This binds the one case the packer cannot: a slice
+ * carrying a single row too large for the budget, which it must still emit
+ * rather than loop forever. Below the ceiling such a slice is merely larger
+ * than intended; above it, it is a request that cannot be served, and the
+ * failure would arrive as an HTTP 500 part-way through a file.
+ *
+ * 256 KiB — twice the budget, and a quarter of the 1 MB body limit, so a slice
+ * at the ceiling is still a request Next will accept and a Worker can hold. It
+ * is deliberately NOT set to the body limit: the point is to catch a row that
+ * has no business being this big while there is still room to report it.
+ *
+ * Nothing a real file produces comes near. With `MAX_CELL_LENGTH` at 500 the
+ * widest conceivable row is about 28 KB, so this is a guard on the CONSTANTS
+ * rather than on the client's data — see `oversizedRowIn()`.
+ */
+export const MAX_CHUNK_BYTES = 262_144;
+
 export function sliceLeadRows(
   rows: readonly LeadRow[],
   budget = UPLOAD_CHUNK_BYTES,
@@ -572,9 +803,7 @@ export function sliceLeadRows(
   let bytes = 0;
 
   for (const row of rows) {
-    // +1 for the comma that joins it to the one before, which is the only part
-    // of the array's own syntax that scales with the row count.
-    const size = encoder.encode(JSON.stringify(row)).length + 1;
+    const size = rowBytes(row);
     if (
       current.length > 0 &&
       (bytes + size > budget || current.length >= maxRows)
@@ -589,6 +818,134 @@ export function sliceLeadRows(
 
   if (current.length > 0) slices.push(current);
   return slices;
+}
+
+/**
+ * The widest `{"key":"value",...}` scaffolding the nineteen fields can produce,
+ * rounded up generously. Only ever ADDED to a bound that is already loose, so
+ * being approximate costs nothing and being wrong in the safe direction is
+ * free.
+ */
+const ROW_SYNTAX_BYTES = 512;
+
+/**
+ * Is this row too large for any one request to carry?
+ *
+ * ⚠ CHEAP BECAUSE IT DOES NOT MEASURE MOST ROWS, which is what lets it be asked
+ * of every row of an 80,000-row file inside the parse loop rather than in a
+ * second pass. One UTF-16 code unit cannot serialise to more than SIX bytes of
+ * JSON, so a row whose cells total `n` units cannot exceed `6n` plus its own
+ * fixed syntax — and for every row in a real file that bound alone answers the
+ * question, so the `TextEncoder` never runs. Only a row within a factor of six
+ * of the ceiling is measured exactly, and there are none.
+ *
+ * ⚠ SIX, NOT THREE, AND THE DIFFERENCE IS SOUNDNESS RATHER THAN CAUTION. Three
+ * is the bound for TEXT — a 3-byte BMP character is one unit, an astral one is
+ * four bytes across two — and it is what this was first written with. But JSON
+ * escaping is the other half: a control character or a lone surrogate comes out
+ * as `\uXXXX`, which is six bytes for one unit. `cell` strips both, so inside
+ * this module three would in fact have held; the function is exported, though,
+ * and a bound that is only correct because of what some other function
+ * guarantees is a bound that breaks the day somebody calls this with a raw row.
+ * Six costs nothing — a real row is 580 units against a budget of 43,000.
+ *
+ * ⚠ AND IT IS ASKED AT PARSE TIME, WHICH IS THE ONLY PLACE IT IS ANY USE. Such
+ * a row cannot be posted at all, so the choice is between saying so when the
+ * file is opened and discovering it at slice 200 of 370 — after the admin has
+ * ticked their masking and pressed the irreversible button. `MAX_UPLOAD_ROWS`
+ * is asked early for exactly the same reason.
+ */
+export function rowIsOversized(row: LeadRow, ceiling = MAX_CHUNK_BYTES): boolean {
+  let units = 0;
+  for (const value of Object.values(row)) units += value?.length ?? 0;
+  // Certainly small enough: no exact measurement needed.
+  if (units <= Math.floor((ceiling - ROW_SYNTAX_BYTES) / 6)) return false;
+  return rowBytes(row) > ceiling;
+}
+
+/**
+ * The first row too large for one request, or -1.
+ *
+ * `parseLeadSheet()` asks `rowIsOversized()` directly, inside the loop it is
+ * already running, because only there does it know the SPREADSHEET row number
+ * the admin is going to go and look at. This is the same question asked of a
+ * finished `LeadRow[]` — for the tests that hold the slicer's guarantee, and
+ * for any future caller that is handed rows rather than a grid.
+ */
+export function oversizedRowIn(
+  rows: readonly LeadRow[],
+  ceiling = MAX_CHUNK_BYTES,
+): number {
+  for (let index = 0; index < rows.length; index += 1) {
+    if (rowIsOversized(rows[index], ceiling)) return index;
+  }
+  return -1;
+}
+
+/**
+ * What a retry should do with a slice whose append threw, given how many
+ * slices the database says it is actually holding.
+ *
+ * ⚠ THIS IS THE WHOLE IDEMPOTENCY GUARD, AND WITHOUT IT A RETRY CAN DOUBLE
+ * ROWS IN THE SNAPSHOT. `lead_upload_append()` numbers each slice `max(seq) + 1`
+ * itself (0092 §4c) — deliberately, so that a client cannot renumber one — and
+ * the unique `(batch_id, seq)` constraint therefore cannot catch a RE-SENT
+ * slice: it arrives as the next number, not as a duplicate of the last. So a
+ * request that committed its insert and then lost its RESPONSE — which is
+ * precisely what an isolate terminated after the write looks like — would be
+ * sent again and staged TWICE, and the commit would happily write both. The
+ * receipt would agree with itself and the admin would have no way to tell.
+ *
+ * ⚠ THE ONE FACT THAT MAKES THIS DECIDABLE IS THAT SLICES GO UP IN ORDER. The
+ * form posts them strictly sequentially and waits for each, so after `n`
+ * successful appends the batch holds exactly slices 0…n-1 and `max(seq) + 1` is
+ * `n`. "How many are staged" therefore answers "which one is next" exactly,
+ * with no bookkeeping of our own to get wrong.
+ *
+ * SO THERE ARE ONLY THREE ANSWERS, and the third is the important one:
+ *
+ *   `already-staged` — the batch holds index + 1 slices, so THIS one landed and
+ *                      only its acknowledgement was lost. Count it as sent and
+ *                      move on. Re-sending here is the bug this exists to stop.
+ *   `resend`         — the batch holds exactly index slices, so this one did not
+ *                      land. Safe to post again.
+ *   `inconsistent`   — anything else. Two uploads sharing a batch, a swept
+ *                      batch, a slice counted that we never sent. There is no
+ *                      safe guess, so the retry gives up and the admin starts
+ *                      again rather than being handed a snapshot that might be
+ *                      missing a slice or carrying one twice.
+ *
+ * Pure and exported so the decision can be TESTED rather than trusted: the
+ * failure it guards against cannot be reproduced by hand, and "we thought about
+ * it" is not a guarantee.
+ */
+export type ResumeDecision = "already-staged" | "resend" | "inconsistent";
+
+export function resumeDecision(
+  stagedCount: number,
+  index: number,
+): ResumeDecision {
+  if (!Number.isInteger(stagedCount) || stagedCount < 0) return "inconsistent";
+  if (stagedCount === index + 1) return "already-staged";
+  if (stagedCount === index) return "resend";
+  return "inconsistent";
+}
+
+/**
+ * What a file carrying an unpostable row is told.
+ *
+ * Names the row as the spreadsheet numbers it — the admin is going to go and
+ * look at it — and says what to do, which is to clear out whatever has been
+ * pasted into one of its cells. It cannot name the COLUMN: by the time a row is
+ * this size the schema has already normalised every cell, and reporting "one of
+ * these nineteen" would be worse than reporting none.
+ */
+export function oversizedRowMessage(sheetRow: number): string {
+  return (
+    `Row ${sheetRow.toLocaleString("en-IN")} of that spreadsheet is too large to upload — ` +
+    "one of its cells holds far more text than a lead field should. " +
+    "Clear that cell and export the report again."
+  );
 }
 
 /**
@@ -701,6 +1058,24 @@ export type SheetParse =
        * the same reason that count does.
        */
       duplicates: number;
+      /**
+       * How many rows had a character removed that the database could not have
+       * stored — see `stripUnstorableCharacters()`.
+       *
+       * ⚠ CLEANED AND KEPT, WHICH IS THE OPPOSITE OF WHAT USED TO HAPPEN TO
+       * THEM. A cell holding a NUL made `jsonb` refuse the slice it travelled
+       * in, so one invisible byte anywhere in an 80,000-row export failed the
+       * whole upload with "We could not send part of that upload" and no row
+       * named. The row imports now, with the byte gone, and the count is here
+       * so that is a fact on screen rather than a silent edit: an admin who
+       * sees it can go and look at their export, and an admin who does not see
+       * it knows nothing was touched.
+       *
+       * Beside `skipped` and `duplicates` on the confirm screen, for the reason
+       * both of those are: they are the three ways this file is not quite the
+       * spreadsheet, and they belong in one sentence.
+       */
+      cleaned: number;
     }
   | { ok: false; error: string };
 
@@ -863,11 +1238,26 @@ export function parseLeadSheet(grid: readonly (readonly string[])[]): SheetParse
    */
   const seenRow = new Set<string>();
   let duplicates = 0;
+  let cleaned = 0;
 
   for (let index = headerIndex + 1; index < grid.length; index += 1) {
     const raw = grid[index];
     const values: Record<string, unknown> = {};
-    for (const [column, field] of columns) values[field] = raw[column] ?? "";
+    /*
+     * The unstorable-character test rides along on the loop that is already
+     * reading every cell, rather than comparing the parsed row against its
+     * input afterwards. One pass, and the expensive half of
+     * `hasUnstorableCharacters()` is only reached by a cell that holds a
+     * surrogate at all — see its own note.
+     */
+    let rowWasCleaned = false;
+    for (const [column, field] of columns) {
+      const text = raw[column] ?? "";
+      values[field] = text;
+      if (!rowWasCleaned && text !== "" && hasUnstorableCharacters(text)) {
+        rowWasCleaned = true;
+      }
+    }
 
     const parsed = leadRowSchema.safeParse(values);
     // Unreachable in practice — every field is `unknown` and transforms rather
@@ -884,10 +1274,34 @@ export function parseLeadSheet(grid: readonly (readonly string[])[]): SheetParse
       continue;
     }
 
+    /*
+     * ⚠ THE ONE ROW THAT REFUSES A FILE, AND IT IS NOT ABOUT BEING UGLY. See
+     * `rowIsOversized()`: a row larger than `MAX_CHUNK_BYTES` goes up in a slice
+     * of its own that no request can carry, so it is not a row we would import
+     * badly — it is one we could not post at all. Refused here, by the number
+     * the spreadsheet gives it (`index` is the grid row, zero-based, so `+ 1` is
+     * what Excel shows in the gutter), rather than skipped: dropping a lead
+     * silently is the failure this module's whole header is written against, and
+     * "clear that cell" is something the admin can actually do.
+     *
+     * At today's `MAX_CELL_LENGTH` this cannot fire — nineteen cells of 500
+     * characters is about 28 KB against a 256 KiB ceiling — which is the point.
+     * It guards the CONSTANTS, so raising the cell cap cannot quietly bring back
+     * an unpostable request and the 500 that goes with it.
+     */
+    if (rowIsOversized(row)) {
+      return { ok: false, error: oversizedRowMessage(index + 1) };
+    }
+
     // Counted and then KEPT — see `duplicates` on `SheetParse`.
     const fingerprint = JSON.stringify(row);
     if (seenRow.has(fingerprint)) duplicates += 1;
     else seenRow.add(fingerprint);
+
+    // Counted only for a row that SURVIVED: a blank row whose only content was
+    // a control character is already in `skipped`, and reporting it twice would
+    // make the two numbers add up to more than the file.
+    if (rowWasCleaned) cleaned += 1;
 
     rows.push(row);
     if (row.source_name) sources.add(row.source_name);
@@ -910,6 +1324,7 @@ export function parseLeadSheet(grid: readonly (readonly string[])[]): SheetParse
     skipped,
     unrecognisedHeadings: unrecognised,
     duplicates,
+    cleaned,
   };
 }
 

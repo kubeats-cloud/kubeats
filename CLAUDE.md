@@ -383,6 +383,95 @@ faster. See README for both.
   ~60s gateway cut the admin sees an error from a commit that succeeds) and is
   the operator's call, recorded rather than reversed.
 
+- **The upload's slice budget is set by what one request may ALLOCATE, not by
+  what it may POST.** `UPLOAD_CHUNK_BYTES` is **128 KB** and `UPLOAD_CHUNK_ROWS`
+  **250**; both were four times larger, and the reason they came down is the one
+  thing to understand before putting them back up.
+
+  **The 500 KB budget kept its promise and the upload failed anyway.** Every
+  append measured ~488 KB — 47% of Next's 1 MB Server Action body limit, exactly
+  as designed — and the client's 81,381-row export stopped after eight or nine
+  appends on every one of three attempts. The limit it was meeting is **memory**:
+  a 488 KB body is buffered whole, decoded into ~862 row objects of nineteen
+  strings, CLONED AGAIN by `leadChunkSchema`'s re-validation, then re-serialised
+  for PostgREST — several MB of transient heap per request, against the **128 MB
+  a Cloudflare Worker isolate gets on every plan**. Nine or ten of those in one
+  warm isolate exhausted it; the isolate was terminated, the request came back
+  500, the Server Action THREW, and the retry — starting from a fresh isolate —
+  accumulated identically and died at the same count. That repeatability is what
+  made it look like one bad row at position 8,000 rather than a ceiling.
+
+  **Validation and slice size were both ruled out first, and neither was it.**
+  `cell` truncates and never refuses, so no row can fail; the slicer's byte cap
+  is hard and tested. Measured on a real 81,381-row workbook: **99 slices at
+  488 KiB before, 386 at 125 KiB after** — 12% of the body limit instead of 47%,
+  and about a quarter of the heap per append.
+
+  - **The cost is round trips, and that bought the retry.** ~370 requests instead
+    of ~95 means one dropped connection anywhere in the chain used to cost the
+    whole file, so `stageOneSlice()` now attempts each slice three times.
+    **ONLY A THROW IS RETRIED**: a returned `{ ok: false }` is an ANSWER our own
+    code reached after reading the request, and posting it again produces the
+    same answer — so the split is "did the action return or throw", with no
+    matching on message text.
+  - ⚠ **A retry needs `resumeDecision()` or it can DOUBLE ROWS, and the unique
+    constraint cannot save it.** `lead_upload_append()` numbers each slice
+    `max(seq) + 1` itself, so a re-sent one arrives as the NEXT seq and inserts
+    cleanly — it is not a duplicate of anything. An isolate killed after its
+    insert committed but before its response was written is exactly this case.
+    So a thrown append is followed by `countStagedSlices()`, and because slices
+    go up strictly in order, "how many are staged" answers "which one is next"
+    exactly: `index + 1` means it landed, `index` means re-send, anything else
+    stops rather than guesses.
+  - **`MAX_CHUNK_BYTES` (256 KiB) is a CEILING, not a second budget.** A slice
+    must carry at least one row or the loop never terminates, so a row larger
+    than the budget goes up alone in a slice that exceeds it. `parseLeadSheet()`
+    refuses such a file by SPREADSHEET ROW NUMBER. Nothing can trigger it —
+    nineteen cells at `MAX_CELL_LENGTH` is about 28 KB — which is the point: it
+    guards the CONSTANTS, replacing a comment that said the case was impossible
+    because "a row is capped at 19 × `MAX_CELL_LENGTH` ≈ 9.5 KB", which counted
+    characters and called them bytes on a file whose whole subject is text at
+    three bytes a character.
+  - **No migration, and that is arithmetic rather than luck.** 0092's
+    `v_max_chunks` is 2,000; at this budget the client's file is 386 slices and a
+    fully-populated 200,000-row file — the app's own cap — is under 1,000.
+    `lead-parse.test.ts` asserts the extrapolation so "no migration needed"
+    cannot quietly stop being true.
+  - ⚠ **Lowering `UPLOAD_CHUNK_ROWS` is deploy-safe in ONE DIRECTION ONLY.**
+    `appendLeadUpload()` caps a slice at the same constant, so a browser holding
+    the previous build posts 1,000-row slices at a server that now caps at 250
+    and is refused by name. That is a cached page reloading, not a data risk:
+    nothing is written until the commit.
+
+- **A cell is CLEANED of what `jsonb` cannot store, and that was the one way a
+  cell's CONTENT could still refuse a file.** Postgres `text` cannot hold a NUL,
+  so `jsonb` rejects one outright — verified, against a live Postgres: a NUL
+  raises `unsupported Unicode escape sequence`, and a lone surrogate raises
+  `Unicode low surrogate must follow a high surrogate`. Either one anywhere in
+  an 80,000-row export failed the slice it travelled in, and with it the whole
+  upload, reported as "We could not send part of that upload" with no row
+  named.
+
+  `stripUnstorableCharacters()` removes C0, DEL, C1 and lone surrogates before
+  the length cap; `parseLeadSheet()` counts the rows it touched and the confirm
+  screen prints "N rows cleaned" beside the existing skipped and duplicate
+  counts. It is REACHABLE from a real file, not only a forged one: `decodeXml()`
+  expands `&#x0;` with `String.fromCodePoint` into an actual U+0000.
+
+  - **Tab, newline and carriage return are deliberately KEPT.** They are real
+    whitespace, `jsonb` stores them, and a multi-line address cell is a thing
+    these exports contain. Removing them would change data rather than clean it.
+  - **A well-formed surrogate PAIR is kept**, which is why the regex matches a
+    pair before a single surrogate and why `hasUnstorableCharacters()` does not
+    simply test for any surrogate — reporting an emoji as "cleaned" would invent
+    a problem. It is also written **without lookbehind on purpose**: that is a
+    syntax error on Safari before 16.4, which would fail to PARSE the module and
+    take the app down on an older iPhone rather than merely misbehave.
+  - ⚠ **The CAP can manufacture what the strip removed.** `MAX_CELL_LENGTH`
+    counts UTF-16 code units and an emoji is two, so a cut at the 500th unit can
+    leave a lone high surrogate as the last one. `cell` drops a trailing high
+    surrogate after slicing for exactly that reason.
+
 - **`replace_leads()` resolves a source ONCE PER CATALOGUE ROW, never once per
   lead.** This is the paragraph to read before touching that function, because
   the shape that reads most naturally is the one that broke it.

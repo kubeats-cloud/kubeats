@@ -16,7 +16,8 @@ import {
 } from "@/lib/validation/lead";
 
 /**
- * The staged, chunked leads upload — four thin wrappers over migration 0092.
+ * The staged, chunked leads upload — four thin wrappers over migration 0092,
+ * plus one read of its staging table.
  *
  * ⚠ WHY THIS EXISTS AT ALL, because `replaceLeads()` next door looks like it
  * already does the job. It does, for a small file, and it is kept for one. What
@@ -49,9 +50,11 @@ import {
  * `leads`, `lead_sources` and 0092's two staging tables still applies inside
  * it. The same rule, for the same reason, as `lead-actions.ts`.
  *
- * ⚠ `requireAdmin()` ON ALL FOUR, including the ones that look harmless.
+ * ⚠ `requireAdmin()` ON ALL FIVE, including the ones that look harmless.
  * `cancelLeadUpload()` deletes somebody's batch and `appendLeadUpload()` is the
- * one that writes a payload, so neither is a read. All four RPCs are also
+ * one that writes a payload, so neither is a read. `countStagedSlices()` IS a
+ * read, and is gated anyway: it reports how far somebody else's upload has got,
+ * which is theirs and not a visitor's. All four RPCs are also
  * admin-gated and owner-scoped underneath (0092 §5), which is what actually
  * holds — the gate here is what turns a policy rejection into a sentence, and
  * what makes the two disagree loudly if they ever drift.
@@ -68,7 +71,7 @@ const denied = (error: string): LeadUploadState => ({ error, fieldErrors: {} });
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** What every one of the four says when the id it was handed is not one. */
+/** What every one of the five says when the id it was handed is not one. */
 const NO_BATCH = "That upload could not be identified. Start it again.";
 
 /**
@@ -145,13 +148,89 @@ export async function appendLeadUpload(
   });
 
   if (error) {
-    logError("leads:upload-append", error);
+    /*
+     * ⚠ THE CONTEXT CARRIES THE BATCH AND THE ROW COUNT, so a line in the
+     * server log can be paired with the line the browser printed for the same
+     * failure. An 80,000-row upload is hundreds of appends and they are
+     * identical from the outside; "leads:upload-append" on its own says which
+     * STEP failed and nothing about WHICH ONE, which is how an afternoon goes
+     * into reading a log that cannot answer the question.
+     *
+     * The batch id is the pairing key rather than the slice number because the
+     * RPC numbers slices itself and returns void — this side genuinely does not
+     * know which `seq` it just wrote. The browser logs the same uuid with its
+     * own part number, and the two together say everything.
+     */
+    logError(
+      `leads:upload-append batch=${batchId} rows=${parsed.data.rows.length}`,
+      error,
+    );
     return denied(
       toFriendlyMessage(error, "We could not send part of that upload."),
     );
   }
 
   return { error: null, fieldErrors: {}, ok: true };
+}
+
+/**
+ * How many slices this batch is actually holding.
+ *
+ * ⚠ IT EXISTS FOR ONE CALLER AND ONE MOMENT: the form's retry, deciding
+ * whether an append that THREW had already committed its insert. See
+ * `resumeDecision()` for why that question has to be asked of the database
+ * rather than inferred — `lead_upload_append()` numbers its own slices, so a
+ * re-sent one arrives as the NEXT seq and the unique constraint cannot catch
+ * it.
+ *
+ * ⚠ A READ, AND DELIBERATELY NOT A NEW RPC. `lead_upload_chunks` already grants
+ * `select` to `authenticated` behind `lead_upload_chunks_select`, which asks
+ * `is_admin()` AND `admin = auth.uid()` on the parent batch (0092 §2) — so this
+ * can see nothing but the caller's own open batch, and no migration is needed
+ * for it. Adding a function would mean a new grant and a new name to keep in
+ * step for an aggregate PostgREST can already express.
+ *
+ * ⚠ AND IT RETURNS A COUNT, NOT `max(seq)`. They are the same number plus one
+ * only because slices go up in order; saying "count" out loud keeps the caller
+ * from having to remember which of the two it is holding. A batch with nothing
+ * staged answers 0, which is what `resumeDecision()` expects for a first slice
+ * that never landed.
+ */
+export async function countStagedSlices(
+  batchId: string,
+): Promise<LeadUploadState & { staged?: number }> {
+  const gate = await requireAdmin();
+  if (!gate.ok) return denied(gate.error);
+
+  if (!UUID.test(batchId)) return denied(NO_BATCH);
+
+  const { count, error } = await gate.supabase
+    .from("lead_upload_chunks")
+    .select("seq", { count: "exact", head: true })
+    .eq("batch_id", batchId);
+
+  if (error) {
+    logError(`leads:upload-staged batch=${batchId}`, error);
+    return denied(
+      toFriendlyMessage(error, "We could not check that upload's progress."),
+    );
+  }
+
+  /*
+   * A null count with no error would leave the caller unable to tell "none
+   * staged" from "could not tell", and those must lead to opposite decisions —
+   * re-send versus give up. Reported as a refusal so the retry gives up, which
+   * is the safe half.
+   */
+  if (typeof count !== "number") {
+    logError(
+      `leads:upload-staged batch=${batchId}`,
+      new Error("lead_upload_chunks returned no count"),
+    );
+    return denied("We could not check that upload's progress.");
+  }
+
+  return { error: null, fieldErrors: {}, ok: true, staged: count };
 }
 
 /**

@@ -6,18 +6,25 @@ import {
   LEAD_COLUMNS,
   LEAD_SHEET_HEADINGS,
   MAX_CELL_LENGTH,
+  MAX_CHUNK_BYTES,
   MAX_UPLOAD_ROWS,
   UPLOAD_CHUNK_BYTES,
   UPLOAD_CHUNK_ROWS,
   findLeadHeader,
+  hasUnstorableCharacters,
   leadChunkSchema,
   leadRowSchema,
   leadUploadSchema,
   normaliseHeader,
+  oversizedRowIn,
   parseLeadSheet,
+  resumeDecision,
+  rowBytes,
+  rowIsOversized,
   sheetIsLeadSheet,
   sliceLeadRows,
   stripLeadingBacktick,
+  stripUnstorableCharacters,
   type LeadField,
   type LeadRow,
 } from "@/lib/validation/lead";
@@ -1848,6 +1855,107 @@ describe("sliceLeadRows", () => {
     // reported to an admin as a failed upload of a file that had no rows in it.
     expect(sliceLeadRows([])).toEqual([]);
   });
+
+  /*
+   * ⚠ THE BUDGET IS NOT SET BY THE BODY LIMIT ANY MORE, AND THIS IS WHERE THAT
+   * IS WRITTEN DOWN. 500 KB kept every append inside Next's 1 MB cap and the
+   * client's 81,381-row file failed anyway, stopping after eight or nine
+   * requests every single time — because a 488 KB append is buffered, expanded
+   * into ~862 objects of nineteen strings, cloned again by the server's
+   * re-validation and re-serialised for PostgREST, against the 128 MB a
+   * Cloudflare Worker isolate gets on every plan. The budget is what one request
+   * may ALLOCATE now, not what it may post.
+   *
+   * These two assertions are the shape of that decision, so that raising the
+   * budget back towards the body limit fails here rather than in production
+   * three hundred requests into somebody's afternoon.
+   */
+  it("keeps the budget well under the body limit, not merely under it", () => {
+    const BODY_LIMIT = 1_048_576;
+    // Roughly an eighth, so the decoded-and-cloned cost of one request is a
+    // fraction of the isolate rather than a gamble on when the collector runs.
+    expect(UPLOAD_CHUNK_BYTES).toBeLessThanOrEqual(BODY_LIMIT / 8);
+    // And the ceiling — the one-oversized-row case — is still a postable request.
+    expect(MAX_CHUNK_BYTES).toBeLessThan(BODY_LIMIT / 2);
+    // The ceiling is a ceiling, not a second budget: it must sit above it.
+    expect(MAX_CHUNK_BYTES).toBeGreaterThanOrEqual(UPLOAD_CHUNK_BYTES * 2);
+  });
+
+  /*
+   * ⚠ THE ONE-ROW EXCEPTION, WHICH THE SLICER'S COMMENT USED TO WAVE AWAY. A
+   * slice must carry at least one row or the loop never terminates, so a row
+   * bigger than the whole budget goes up alone in a slice that exceeds it. The
+   * old reasoning for why that was fine — "a row is capped at 19 ×
+   * MAX_CELL_LENGTH ≈ 9.5 KB" — counted CHARACTERS and called them bytes, on a
+   * file whose whole point is text that is three bytes a character.
+   *
+   * Driven with an explicit small budget, because at the real one no row the
+   * schema permits can trigger it — which is the next test.
+   */
+  it("puts a row larger than the budget in a slice of its own", () => {
+    const long = "x".repeat(MAX_CELL_LENGTH);
+    const fat = fill(Object.fromEntries(LEAD_FIELDS.map((f) => [f, long])));
+    const rows = [fill(), fat, fill(), fill()];
+
+    // A budget below one fat row but above two thin ones.
+    const slices = sliceLeadRows(rows, 2_000, UPLOAD_CHUNK_ROWS);
+
+    expect(slices.flat()).toHaveLength(rows.length);
+    const alone = slices.find((slice) => slice.includes(fat));
+    expect(alone).toHaveLength(1);
+  });
+
+  /*
+   * ⚠ THE GUARANTEE THAT MAKES THE PARSE-TIME CHECK UNREACHABLE, AND IT IS THE
+   * ASSERTION TO KEEP. `parseLeadSheet()` refuses a file carrying a row larger
+   * than `MAX_CHUNK_BYTES`; nothing the schema can produce is that large, so
+   * that branch cannot fire today. This is what holds it that way: raise
+   * `MAX_CELL_LENGTH` far enough and THIS fails, here, instead of an admin
+   * meeting an unpostable request part-way through a replace.
+   *
+   * The widest conceivable row is every one of the nineteen cells at the cap in
+   * three-byte characters — worse than any real file, since a cell that long is
+   * already pathological and one in Devanagari throughout is not a thing.
+   */
+  it("cannot be handed a row too large for the ceiling, by construction", () => {
+    // U+0905 is three bytes in UTF-8 and one UTF-16 code unit — the exact shape
+    // the byte budget's own comment warns about.
+    const widest = "अ".repeat(MAX_CELL_LENGTH);
+    const row = fill(Object.fromEntries(LEAD_FIELDS.map((f) => [f, widest])));
+
+    expect(rowBytes(row)).toBeLessThan(MAX_CHUNK_BYTES);
+    expect(rowIsOversized(row)).toBe(false);
+    expect(oversizedRowIn([fill(), row, fill()])).toBe(-1);
+  });
+
+  it("finds the first unpostable row, and only measures the suspicious ones", () => {
+    const long = "x".repeat(MAX_CELL_LENGTH);
+    const fat = fill(Object.fromEntries(LEAD_FIELDS.map((f) => [f, long])));
+
+    // Against a ceiling smaller than that row, it is the second one that fails.
+    expect(oversizedRowIn([fill(), fat, fat], 2_000)).toBe(1);
+    expect(rowIsOversized(fat, 2_000)).toBe(true);
+    expect(rowIsOversized(fill(), 2_000)).toBe(false);
+    // Nothing at all is oversized against the real ceiling.
+    expect(oversizedRowIn([fill(), fat, fat])).toBe(-1);
+  });
+
+  /*
+   * ⚠ AND IT STILL FITS 0092'S SLICE BACKSTOP, WHICH IS WHY THIS NEEDED NO
+   * MIGRATION. `v_max_chunks` in `lead_upload_append()` is 2,000; shrinking the
+   * budget multiplies the slice count, so "no migration needed" is an arithmetic
+   * claim and arithmetic claims are the ones that quietly stop being true.
+   * Measured on DENSE rows — the worst realistic case — and extrapolated to the
+   * app's own `MAX_UPLOAD_ROWS`.
+   */
+  it("cannot produce more slices than 0092's backstop allows", () => {
+    const V_MAX_CHUNKS = 2_000;
+    const sample = Array.from({ length: 20_000 }, () => fill());
+    const slices = sliceLeadRows(sample);
+
+    const atTheCap = Math.ceil((slices.length / sample.length) * MAX_UPLOAD_ROWS);
+    expect(atTheCap).toBeLessThan(V_MAX_CHUNKS);
+  });
 });
 
 /* ------------------------------------------------------------------ */
@@ -2076,5 +2184,309 @@ describe("parseLeadSheet: duplicate rows", () => {
     expect(result.duplicates).toBe(1);
     expect(result.rows).toHaveLength(2);
     expect(result.rows.every((row) => row.source_name === null)).toBe(true);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Characters the database cannot store                                 */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The cell cleaner, and the one way a cell's CONTENT could still fail a file.
+ *
+ * ⚠ EVERY OTHER GUARD IN THE SCHEMA TRUNCATES OR NORMALISES. This was the hole:
+ * Postgres `text` cannot hold a NUL, so `jsonb` refuses one, so a single
+ * invisible byte anywhere in an 80,000-row export failed the slice it travelled
+ * in — and with it the whole upload, reported as "We could not send part of that
+ * upload" with no row named and nothing to act on.
+ *
+ * ⚠ AND IT ARRIVES FROM A REAL FILE RATHER THAN A FORGED ONE. `decodeXml()`
+ * expands numeric character references with `String.fromCodePoint`, so a cell
+ * written `&#x0;` in the sheet XML becomes an actual U+0000 — which is why the
+ * end-to-end case below goes through `readSheetGrid()` on real bytes rather than
+ * poking the string in by hand.
+ */
+describe("stripUnstorableCharacters", () => {
+  it("removes a NUL, which is the character jsonb refuses outright", () => {
+    expect(stripUnstorableCharacters("Asha\u0000Rao")).toBe("AshaRao");
+    expect(hasUnstorableCharacters("Asha\u0000Rao")).toBe(true);
+  });
+
+  it("removes the other C0 controls, DEL and C1", () => {
+    expect(
+      stripUnstorableCharacters("A\u0001B\u0008C\u001FD\u007FE\u009FF"),
+    ).toBe("ABCDEF");
+  });
+
+  it("keeps tab, newline and carriage return", () => {
+    // Real whitespace, storable, and a multi-line address cell is a thing the
+    // client's exports contain. Removing them would change data, not clean it.
+    const address = "12 MG Road\r\n\tAhmedabad";
+    expect(stripUnstorableCharacters(address)).toBe(address);
+    expect(hasUnstorableCharacters(address)).toBe(false);
+  });
+
+  it("keeps a well-formed surrogate pair and drops a lone one", () => {
+    // The alternation order is the whole algorithm: a valid pair matches first
+    // and survives. Written the other way round it would halve every emoji.
+    expect(stripUnstorableCharacters("Asha 🎓 Rao")).toBe("Asha 🎓 Rao");
+    expect(hasUnstorableCharacters("Asha 🎓 Rao")).toBe(false);
+
+    expect(stripUnstorableCharacters("Asha\uD800Rao")).toBe("AshaRao");
+    expect(stripUnstorableCharacters("Asha\uDC00Rao")).toBe("AshaRao");
+    expect(hasUnstorableCharacters("Asha\uD800Rao")).toBe(true);
+  });
+
+  it("leaves ordinary text, Devanagari included, exactly as it was", () => {
+    const name = "अशलता रामचंद्र राव";
+    expect(stripUnstorableCharacters(name)).toBe(name);
+    expect(hasUnstorableCharacters(name)).toBe(false);
+  });
+});
+
+describe("cell: cleaning and the length cap", () => {
+  const parseOne = (values: Record<string, unknown>) => {
+    const parsed = leadRowSchema.safeParse(values);
+    expect(parsed.success).toBe(true);
+    return parsed.success ? parsed.data : null;
+  };
+
+  it("cleans and keeps the row rather than refusing it", () => {
+    // The module's whole stance: normalise, never refuse. A control character
+    // must not be the thing that costs somebody an 80,000-row upload.
+    const row = parseOne({ name: "Asha\u0000 Rao", source_name: "Website" });
+    expect(row?.name).toBe("Asha Rao");
+  });
+
+  it("collapses a cell of nothing but control characters to null", () => {
+    // `trim()` does not remove a NUL, so without the strip running BEFORE the
+    // final trim this would be a string of invisible bytes: neither blank nor
+    // useful, and stored.
+    expect(parseOne({ name: "\u0000\u0001\u0002" })?.name).toBeNull();
+  });
+
+  it("strips before the cap, so the cap spends its budget on real text", () => {
+    // 20 NULs then 500 real characters. Capping first would keep 480 of them.
+    const value = "\u0000".repeat(20) + "x".repeat(MAX_CELL_LENGTH);
+    expect(parseOne({ name: value })?.name).toBe("x".repeat(MAX_CELL_LENGTH));
+  });
+
+  it("never leaves half a surrogate pair behind at the cap", () => {
+    /*
+     * ⚠ THE CUT CAN MANUFACTURE THE VERY THING THE STRIP REMOVES.
+     * `MAX_CELL_LENGTH` counts UTF-16 code units and an emoji is two of them, so
+     * a cell whose 500th and 501st units are one character's pair is cut through
+     * the middle — leaving a lone high surrogate as the last unit, which is
+     * unstorable for exactly the reason `&#xD800;` is. This arrives from an
+     * ordinary name with an emoji in it, not from a malformed file.
+     */
+    const value = "x".repeat(MAX_CELL_LENGTH - 1) + "🎓" + "y".repeat(10);
+    const name = parseOne({ name: value })?.name ?? "";
+
+    expect(name).toHaveLength(MAX_CELL_LENGTH - 1);
+    expect(hasUnstorableCharacters(name)).toBe(false);
+    expect(name.endsWith("x")).toBe(true);
+  });
+});
+
+describe("parseLeadSheet: rows that were cleaned", () => {
+  const withName = (name: string) => {
+    const row = Array(HEADER.length).fill("");
+    row[0] = name;
+    row[6] = "Website";
+    return row;
+  };
+
+  it("imports a row with a NUL in it, cleaned, and says it did", () => {
+    const result = parseLeadSheet([HEADER, withName("Asha\u0000 Rao")]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0].name).toBe("Asha Rao");
+    expect(result.cleaned).toBe(1);
+    expect(result.skipped).toBe(0);
+  });
+
+  it("counts a row once however many of its cells were dirty", () => {
+    const row = withName("Asha\u0000 Rao");
+    row[4] = "Ahmed\u0001abad";
+    const result = parseLeadSheet([HEADER, row]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.cleaned).toBe(1);
+  });
+
+  it("counts nothing at all for an emoji", () => {
+    // A well-formed pair is KEPT, so reporting it would invent a problem: the
+    // admin would read "1 row cleaned" about a file nothing was done to.
+    const result = parseLeadSheet([HEADER, withName("Asha 🎓 Rao")]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.cleaned).toBe(0);
+  });
+
+  it("does not count a row it skipped for being blank", () => {
+    // Otherwise `skipped` and `cleaned` would add up to more than the file, and
+    // the two numbers sit in the same sentence on the confirm screen.
+    const blank = Array(HEADER.length).fill("");
+    blank[0] = "\u0000";
+    const result = parseLeadSheet([HEADER, withName("Asha Rao"), blank]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.skipped).toBe(1);
+    expect(result.cleaned).toBe(0);
+  });
+
+  it("reports nothing cleaned for an ordinary file", () => {
+    const result = parseLeadSheet([HEADER, withName("Asha Rao")]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.cleaned).toBe(0);
+  });
+
+  /*
+   * ⚠ THE END-TO-END HALF, FROM REAL .xlsx BYTES, because a test that pokes the
+   * character straight into a string proves the cleaner works and nothing about
+   * whether the character can get that far. `readSheetGrid()` is a regex reader
+   * over the sheet XML with no character filtering of its own, so whatever a
+   * shared string holds reaches the grid verbatim — this is the route, taken.
+   *
+   * Two ways in, and only one of them can be built from this helper: a control
+   * character sitting in the shared string as itself (asserted here), and
+   * `&#x0;` written as an entity, which `decodeXml()` expands with
+   * `String.fromCodePoint` into exactly the same U+0000. `buildWorkbook()`
+   * escapes its cell values, so the entity form cannot be injected through it —
+   * it would arrive as the literal text — and faking it by hand-writing the XML
+   * would test this file's own escaping rather than the reader.
+   */
+  it("cleans a NUL that arrived in the spreadsheet's own bytes", () => {
+    const bytes = buildWorkbook([
+      HEADER,
+      ["Asha\u0000 Rao", "", "", "", "", "", "Website"],
+    ]);
+    const grid = readSheetGrid(bytes);
+
+    // The reader really did hand it over uncleaned — otherwise the rest of this
+    // test would pass for the wrong reason.
+    expect(grid[1][0]).toContain("\u0000");
+
+    const result = parseLeadSheet(grid);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(result.rows[0].name).toBe("Asha Rao");
+    expect(result.cleaned).toBe(1);
+  });
+
+  /*
+   * ⚠ AND THE ROW HAS TO BE ONE AN APPEND WILL TAKE, which is the whole point of
+   * the exercise. `leadChunkSchema` is what `appendLeadUpload()` re-validates a
+   * slice with, so a row that passes it is a row that reaches the RPC — and the
+   * assertion that no value still carries an unstorable character is the nearest
+   * a unit test can honestly get to "and Postgres accepted it".
+   */
+  it("produces a slice the append schema accepts, with nothing unstorable left", () => {
+    const dirty = withName("Asha\u0000 Rao");
+    dirty[4] = "Ahmed\uD800abad";
+    const result = parseLeadSheet([HEADER, dirty]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    for (const slice of sliceLeadRows(result.rows)) {
+      expect(leadChunkSchema.safeParse({ rows: slice }).success).toBe(true);
+      for (const row of slice) {
+        for (const value of Object.values(row)) {
+          if (value !== null) expect(hasUnstorableCharacters(value)).toBe(false);
+        }
+      }
+    }
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Resuming a slice whose append threw                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The retry's idempotency guard.
+ *
+ * ⚠ WITHOUT THIS, A RETRY CAN DOUBLE ROWS IN THE SNAPSHOT, and the unique
+ * constraint cannot stop it. `lead_upload_append()` numbers each slice
+ * `max(seq) + 1` ITSELF (0092 §4c) — deliberately, so a client cannot renumber
+ * one — so a re-sent slice arrives as the NEXT number rather than as a duplicate
+ * of the last, inserts cleanly, and the commit writes both copies. The receipt
+ * would agree with itself and nothing on any screen would say otherwise.
+ *
+ * The case that causes it is specific and is exactly the one the chunk-size fix
+ * is about: an isolate terminated AFTER its insert committed and BEFORE its
+ * response was written. The browser sees a throw and cannot tell that from a
+ * request that never arrived.
+ *
+ * ⚠ THE ONE FACT THAT MAKES IT DECIDABLE is that slices go up strictly in order
+ * and one at a time, so after `n` successful appends the batch holds exactly
+ * slices 0…n-1. "How many are staged" therefore answers "which one is next"
+ * exactly — no bookkeeping of ours to get wrong.
+ *
+ * Tested rather than reasoned about because the failure cannot be reproduced by
+ * hand, and a guard nobody can exercise is a guard nobody can trust.
+ */
+describe("resumeDecision", () => {
+  it("treats a slice the database already holds as done", () => {
+    // The insert committed; only the acknowledgement was lost. Re-sending here
+    // is the duplicate this exists to prevent.
+    expect(resumeDecision(1, 0)).toBe("already-staged");
+    expect(resumeDecision(219, 218)).toBe("already-staged");
+  });
+
+  it("re-sends a slice that never landed", () => {
+    expect(resumeDecision(0, 0)).toBe("resend");
+    expect(resumeDecision(218, 218)).toBe("resend");
+  });
+
+  it("refuses to guess at anything else", () => {
+    // Two uploads sharing a batch, a swept batch, a slice counted that we never
+    // sent. There is no safe answer, and inventing one risks a snapshot either
+    // missing a slice or carrying one twice.
+    expect(resumeDecision(5, 0)).toBe("inconsistent");
+    expect(resumeDecision(0, 3)).toBe("inconsistent");
+    expect(resumeDecision(220, 218)).toBe("inconsistent");
+  });
+
+  it("refuses a count that is not a whole number of slices", () => {
+    // A null or a NaN from the read-back must not be read as a zero: "none
+    // staged" and "could not tell" lead to opposite decisions.
+    expect(resumeDecision(Number.NaN, 0)).toBe("inconsistent");
+    expect(resumeDecision(-1, 0)).toBe("inconsistent");
+    expect(resumeDecision(1.5, 1)).toBe("inconsistent");
+  });
+
+  /*
+   * ⚠ THE WHOLE POINT, AS A SEQUENCE: an append throws on part k, the slice HAD
+   * landed, and the upload must carry on from k+1 without posting k again. Walked
+   * end to end here because the three answers above are only correct together.
+   */
+  it("never re-sends a committed slice over a run of lost responses", () => {
+    const parts = 6;
+    let staged = 0;
+    const posted: number[] = [];
+
+    for (let index = 0; index < parts; index += 1) {
+      // Every append "throws", and every other one had in fact committed.
+      const landed = index % 2 === 0;
+      if (landed) staged += 1;
+
+      const decision = resumeDecision(staged, index);
+      if (decision === "resend") {
+        posted.push(index);
+        staged += 1;
+      }
+      expect(decision).not.toBe("inconsistent");
+    }
+
+    // Exactly the three that did not land were posted again, and the batch
+    // holds one slice per part — never two.
+    expect(posted).toEqual([1, 3, 5]);
+    expect(staged).toBe(parts);
   });
 });

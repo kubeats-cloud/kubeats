@@ -1977,6 +1977,66 @@ suite("0078 leads RLS, masking and the two RPCs", () => {
       await admin.rpc("lead_upload_cancel", { p_batch: batch });
     });
 
+    /*
+     * ⚠ AND THE RETRY'S READ-BACK, WHICH IS WHAT STOPS THE CASE THE CONSTRAINT
+     * ABOVE CANNOT CATCH. A re-sent slice does NOT arrive at the same seq: the
+     * RPC numbers it `max(seq) + 1`, so it inserts cleanly as the next one and
+     * the snapshot silently carries those rows twice. The test above proves the
+     * constraint; this proves the only thing that actually covers a retry —
+     * asking the database how many slices it is holding before posting again.
+     *
+     * ⚠ THE QUERY SHAPE IS `countStagedSlices()`'S, VERBATIM, and that is the
+     * point of testing it here rather than trusting the action. It is a
+     * `head: true` exact count on `lead_upload_chunks`, which reaches the rows
+     * only through `lead_upload_chunks_select` — a policy asking `is_admin()`
+     * AND `admin = auth.uid()` on the parent batch. If that policy hid the rows,
+     * the count would come back 0 or null and the guard would read every append
+     * as "never landed": the retry would either stop dead on every blip or, far
+     * worse, re-send a slice that was already there. Neither failure announces
+     * itself, so it is asserted against a real session rather than assumed.
+     */
+    it("reports how many slices a batch holds, to its owner and to nobody else", async () => {
+      const begun = await admin.rpc("lead_upload_begin");
+      const batch = begun.data as string;
+
+      const countFor = async (client: SupabaseClient) =>
+        client
+          .from("lead_upload_chunks")
+          .select("seq", { count: "exact", head: true })
+          .eq("batch_id", batch);
+
+      // Nothing staged yet reads as 0, NOT as null — "none" and "cannot tell"
+      // lead the guard to opposite decisions, so they must be distinguishable.
+      const empty = await countFor(admin);
+      expect(empty.error).toBeNull();
+      expect(empty.count).toBe(0);
+
+      for (const name of ["First", "Second", "Third"]) {
+        const appended = await admin.rpc("lead_upload_append", {
+          p_batch: batch,
+          p_rows: [{ source_name: CHUNK_B, name }],
+        });
+        expect(appended.error).toBeNull();
+      }
+
+      // Three staged, so `resumeDecision(3, 3)` says re-send the fourth and
+      // `resumeDecision(3, 2)` says the third is already there.
+      const counted = await countFor(admin);
+      expect(counted.error).toBeNull();
+      expect(counted.count).toBe(3);
+
+      // Another admin sees none of it, so they can never resume it either.
+      const peeked = await countFor(other);
+      expect(peeked.count ?? 0).toBe(0);
+
+      await admin.rpc("lead_upload_cancel", { p_batch: batch });
+
+      // And a cancelled batch is empty again, which is what makes an abandoned
+      // upload safe to walk away from.
+      const afterCancel = await countFor(admin);
+      expect(afterCancel.count).toBe(0);
+    });
+
     /* ---- 6. the counts the admin screen reads --------------------- */
 
     /*

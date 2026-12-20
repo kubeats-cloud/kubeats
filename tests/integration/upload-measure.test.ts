@@ -33,9 +33,23 @@ import { readSheetGrid } from "@/lib/xlsx-read";
  * ⚠ WHAT IT CANNOT MEASURE is the Server Action envelope React wraps the
  * arguments in — that exists only in a browser. The slice bytes below are the
  * payload; the envelope adds an action id, the batch uuid and framing, which is
- * hundreds of bytes against a budget with hundreds of kilobytes spare. The
- * margin is sized for exactly that uncertainty, which is why the budget is
- * 500 KB against a 1 MB limit rather than 900 KB.
+ * hundreds of bytes against a budget with hundreds of kilobytes spare.
+ *
+ * ⚠ AND WHAT IT CANNOT MEASURE AT ALL IS THE THING THAT ACTUALLY BROKE. The
+ * 500 KB budget this suite was written to defend held its promise perfectly —
+ * every append measured ~488 KB, comfortably inside 1 MB — and the client's
+ * 81,381-row file failed anyway, stopping after eight or nine appends every
+ * time. The limit it met was MEMORY: a 488 KB body is buffered, decoded into
+ * ~862 row objects, cloned again by the server's re-validation and re-serialised
+ * for PostgREST, against the 128 MB one Cloudflare Worker isolate gets. Nothing
+ * in a Node test process can see that ceiling, and nothing here ever will.
+ *
+ * So the budget is now 128 KB — set by what one request may ALLOCATE rather than
+ * by what it may post — and what this suite is for has narrowed accordingly. It
+ * proves the slicing, the staging, the receipt and the timings on a real file of
+ * the real size; it does not prove the memory fix, and the figure to watch in its
+ * output is the slice COUNT against 0092's 2,000-slice backstop as much as the
+ * largest slice against the body limit.
  */
 
 const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -48,11 +62,17 @@ const fixtureDir = process.env.LEADS_FIXTURE_DIR ?? "";
 /**
  * The sizes to measure, smallest first.
  *
- * 40,000 is the file the client has now; 100,000 is what they have asked to be
- * able to send. Each is measured only if its fixture exists, so generating one
- * of the two is a useful run.
+ * 81,381 is the client's ACTUAL export — the one that stopped after eight or
+ * nine appends every time it was tried, which is what shrank
+ * `UPLOAD_CHUNK_BYTES` from 500 KB to 128 KB. It earns its place here over the
+ * other two because it is the only size anybody has watched fail. 100,000 is
+ * what they have asked to be able to send; 40,000 was the file they had when
+ * this suite was written.
+ *
+ * Each is measured only if its fixture exists, so generating one of the three is
+ * a useful run.
  */
-const SIZES = [40_000, 100_000];
+const SIZES = [40_000, 81_381, 100_000];
 
 const fixtureFor = (rows: number) =>
   fixtureDir ? `${fixtureDir}/leads-${rows}.xlsx` : "";

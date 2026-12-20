@@ -20,6 +20,7 @@ import {
   beginLeadUpload,
   cancelLeadUpload,
   commitLeadUpload,
+  countStagedSlices,
 } from "@/lib/lead-upload-actions";
 import type { AdminState } from "@/lib/admin-form-state";
 import {
@@ -27,6 +28,8 @@ import {
   TOO_MANY_ROWS_MESSAGE,
   UPLOAD_CHUNK_ROWS,
   parseLeadSheet,
+  resumeDecision,
+  sliceBytes,
   sliceLeadRows,
   type LeadRow,
 } from "@/lib/validation/lead";
@@ -87,6 +90,181 @@ import { readSheetGrid, XlsxReadError } from "@/lib/xlsx-read";
 /** Stable empty list, so the search hook's memo survives a render with no file. */
 const EMPTY_SOURCES: readonly string[] = [];
 
+/**
+ * How many times one slice is posted before the upload gives up.
+ *
+ * ⚠ THIS IS A SAFETY NET FOR A FAILURE THAT SHOULD NO LONGER HAPPEN, and it is
+ * here because the fix for that failure made it MORE likely, not less. Shrinking
+ * `UPLOAD_CHUNK_BYTES` to keep one append inside a Worker's memory turned the
+ * client's file from ~95 requests into ~370, and a single dropped connection
+ * anywhere in a chain of 370 used to cost the whole upload. Over that many round
+ * trips one blip stops being an unlucky day and becomes a Tuesday.
+ *
+ * Three is enough: a slice either goes up on the next try or something is wrong
+ * that waiting will not fix, and a longer chain mostly delays the sentence the
+ * admin needs to read.
+ */
+const APPEND_ATTEMPTS = 3;
+
+/**
+ * How long to wait before each RETRY — so two gaps for three attempts, which is
+ * why there are two numbers here and not three.
+ */
+const APPEND_BACKOFF_MS = [1_000, 2_000];
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** What became of one slice. See `stageOneSlice()`. */
+type StageOutcome =
+  /** It is staged — either this attempt put it there, or an earlier one had. */
+  | { kind: "staged" }
+  /** The server ANSWERED no. Its sentence is the one to show. */
+  | { kind: "refused"; state: AdminState }
+  /** The transport gave up, or resuming could not be made safe. */
+  | { kind: "stopped" };
+
+/**
+ * How many slices the batch is holding, or null if that could not be
+ * established.
+ *
+ * ⚠ NULL AND ZERO MUST NOT BE CONFLATED, which is the whole reason this wrapper
+ * exists. "None staged" means re-send; "could not tell" means stop. Reading a
+ * failure as a zero would re-send a slice that might already be there, which is
+ * exactly the duplicate `resumeDecision()` is written to prevent.
+ */
+async function stagedSliceCount(batchId: string): Promise<number | null> {
+  try {
+    const staged = await countStagedSlices(batchId);
+    return staged.ok && typeof staged.staged === "number" ? staged.staged : null;
+  } catch (error) {
+    console.error(`[leads:upload] could not read staged count for ${batchId}`, error);
+    return null;
+  }
+}
+
+/**
+ * Post one slice, retrying a TRANSPORT failure and nothing else.
+ *
+ * ⚠ ONLY A THROW IS RETRIED, AND THAT DISTINCTION IS THE WHOLE RETRY POLICY.
+ * A returned `{ ok: false }` is an ANSWER — a zod rejection, a schema the
+ * database has not got, an expired batch, a lost session — reached by our own
+ * code after reading the request, and posting it again produces the same answer
+ * a second later. A THROW is the transport: a 500 from a terminated isolate, a
+ * dropped connection, a response that never arrived. That is the only kind of
+ * failure another attempt can fix, and splitting on "did the action return or
+ * throw" gets it exactly right without matching on any message text.
+ *
+ * ⚠ AND A THROW IS AMBIGUOUS ABOUT WHETHER THE WRITE LANDED, which is why there
+ * is a database read between the failure and the retry. See `resumeDecision()`:
+ * `lead_upload_append()` numbers its own slices, so a re-sent one arrives as the
+ * NEXT seq rather than as a duplicate, and the unique constraint cannot save us.
+ * An isolate killed after its insert committed but before its response was
+ * written is precisely this case, and it is the case that would silently double
+ * rows in the snapshot.
+ *
+ * Everything here goes to `console.error` with the batch id, the part number,
+ * the row count and the measured bytes. The admin gets a sentence; whoever is
+ * sent to find out WHY gets the line that names which of three hundred and
+ * seventy requests it was, which is what the previous bare `catch` could not do.
+ */
+async function stageOneSlice(
+  batchId: string,
+  slice: LeadRow[],
+  index: number,
+  parts: number,
+): Promise<StageOutcome> {
+  /*
+   * ⚠ A FUNCTION, NOT A STRING, BECAUSE `sliceBytes()` IS A FULL PASS OVER THE
+   * SLICE. Built eagerly it would stringify and encode every row of every slice
+   * a second time — the slicer's whole cost again, on the happy path, to make a
+   * label that is only ever read on a failure. On an 81,000-row file that is
+   * seconds of main thread for nothing.
+   */
+  const where = () =>
+    `part ${index + 1}/${parts} batch=${batchId} ` +
+    `rows=${slice.length} bytes=${sliceBytes(slice)}`;
+
+  for (let attempt = 1; attempt <= APPEND_ATTEMPTS; attempt += 1) {
+    let answered: AdminState;
+
+    try {
+      answered = await appendLeadUpload(batchId, slice);
+    } catch (error) {
+      console.error(
+        `[leads:upload] ${where()} attempt ${attempt}/${APPEND_ATTEMPTS} threw`,
+        error,
+      );
+
+      const staged = await stagedSliceCount(batchId);
+      if (staged === null) {
+        console.error(`[leads:upload] ${where()} cannot confirm what landed — stopping`);
+        return { kind: "stopped" };
+      }
+
+      const decision = resumeDecision(staged, index);
+      if (decision === "already-staged") {
+        // The insert committed and only the acknowledgement was lost. Posting it
+        // again here is the duplicate this whole read exists to avoid.
+        console.error(`[leads:upload] ${where()} was already staged — continuing`);
+        return { kind: "staged" };
+      }
+      if (decision === "inconsistent") {
+        console.error(
+          `[leads:upload] ${where()} found ${staged} slices staged, expected ${index} — ` +
+            "stopping rather than guessing",
+        );
+        return { kind: "stopped" };
+      }
+
+      if (attempt === APPEND_ATTEMPTS) return { kind: "stopped" };
+      await wait(APPEND_BACKOFF_MS[attempt - 1] ?? 2_000);
+      continue;
+    }
+
+    if (!answered.ok) {
+      console.error(
+        `[leads:upload] ${where()} refused — ${answered.error ?? "no reason given"}`,
+      );
+      return { kind: "refused", state: answered };
+    }
+
+    return { kind: "staged" };
+  }
+
+  return { kind: "stopped" };
+}
+
+/**
+ * What a stopped upload says, with its position in it.
+ *
+ * ⚠ THE COUNTS ARE THE POINT. This replaced "That upload did not finish", which
+ * was true of every one of three hundred and seventy requests and therefore said
+ * nothing: an admin reporting it could not say where it stopped, and neither
+ * could anybody reading the report. "After 48,000 of 81,381 rows (part 219 of
+ * 370)" is the same sentence with the one fact in it that distinguishes a file
+ * that fails at the start from one that fails at the end — which is the
+ * difference between a permissions problem and a size problem.
+ *
+ * It leaks nothing: a row count and a part number are the admin's own file,
+ * described back to them. The thrown value itself still never reaches the
+ * screen — it is `console.error`'d in `stageOneSlice()`, where a stack-shaped
+ * string is a fact somebody can go and read rather than something a user is
+ * shown.
+ */
+function uploadStoppedMessage(
+  sent: number,
+  total: number,
+  part: number,
+  parts: number,
+): string {
+  return (
+    `That upload stopped after ${sent.toLocaleString("en-IN")} of ` +
+    `${total.toLocaleString("en-IN")} rows (part ${part.toLocaleString("en-IN")} ` +
+    `of ${parts.toLocaleString("en-IN")}). ` +
+    "The previous list is unchanged — try again."
+  );
+}
+
 type Parsed = {
   rows: LeadRow[];
   sources: string[];
@@ -95,6 +273,8 @@ type Parsed = {
   unrecognisedHeadings: string[];
   /** Rows identical to an earlier row in the same file. Counted, never removed. */
   duplicates: number;
+  /** Rows a character was removed from so they could be stored. See `SheetParse`. */
+  cleaned: number;
   fileName: string;
 };
 
@@ -237,6 +417,7 @@ export function LeadsUploadForm({
           skipped: parsed.skipped,
           unrecognisedHeadings: parsed.unrecognisedHeadings,
           duplicates: parsed.duplicates,
+          cleaned: parsed.cleaned,
           fileName: file.name,
         },
       });
@@ -279,17 +460,42 @@ export function LeadsUploadForm({
    * upload would fail for a reason no admin could act on. Posting them in order
    * is also what makes the bar's count true at every point.
    *
-   * ⚠ AND ANY FAILURE CANCELS THE BATCH. The previous snapshot is untouched
-   * whatever happens here — nothing has been written to `public.leads` until
-   * the commit — so the only thing a failure leaves behind is staged rows, and
-   * cancelling takes them with it. `cancelLeadUpload()` never reports a problem
-   * of its own, so the message the admin reads is always the one that actually
-   * went wrong.
+   * ⚠ AND ANY FAILURE CANCELS THE BATCH — INCLUDING A THROWN ONE, WHICH IT DID
+   * NOT USED TO. The previous snapshot is untouched whatever happens here —
+   * nothing has been written to `public.leads` until the commit — so the only
+   * thing a failure leaves behind is staged rows, and cancelling takes them with
+   * it. `cancelLeadUpload()` never reports a problem of its own, so the message
+   * the admin reads is always the one that actually went wrong.
+   *
+   * The batch id is therefore declared OUTSIDE the try. It used to be a `const`
+   * inside it, which meant the catch could not see it: a thrown append left a
+   * batch with a hundred staged slices in it, uncancelled, for 0092's sweep to
+   * find an hour later. Harmless but untidy, and the comment that stood here
+   * described the limitation as if it were a decision.
    */
   async function replaceAll(rows: LeadRow[], maskedNow: string[]) {
     setResult(null);
     setSaving(true);
     setProgress({ sent: 0, total: rows.length });
+
+    /*
+     * ⚠ SLICED BY MEASURED BYTES, NOT BY A ROW COUNT, and that was a real
+     * correction rather than a refinement. A flat 1,500 rows a slice is 928 KB
+     * once every one of the nineteen columns is populated — 7% under the 1 MB
+     * body limit, which is the same bug at a higher threshold: fine on the
+     * client's current sparse export, broken the first time a full file
+     * arrived. `sliceLeadRows()` packs to `UPLOAD_CHUNK_BYTES` with the row
+     * count as a backstop, so the guarantee holds on a file nobody has seen
+     * yet. It is pure and `lead-parse.test.ts` drives pathological rows
+     * through it.
+     *
+     * Sliced BEFORE the batch is opened, so the part count is known for every
+     * message below and the 1-hour claim window is not spent measuring.
+     */
+    const slices = sliceLeadRows(rows);
+    let batchId = "";
+    let sent = 0;
+    let part = 0;
 
     try {
       const begun = await beginLeadUpload();
@@ -297,46 +503,75 @@ export function LeadsUploadForm({
         setResult(begun);
         return;
       }
-      const batchId = begun.batchId;
+      batchId = begun.batchId;
 
-      /*
-       * ⚠ SLICED BY MEASURED BYTES, NOT BY A ROW COUNT, and that was a real
-       * correction rather than a refinement. A flat 1,500 rows a slice is 928 KB
-       * once every one of the nineteen columns is populated — 7% under the 1 MB
-       * body limit, which is the same bug at a higher threshold: fine on the
-       * client's current sparse export, broken the first time a full file
-       * arrived. `sliceLeadRows()` packs to `UPLOAD_CHUNK_BYTES` with the row
-       * count as a backstop, so the guarantee holds on a file nobody has seen
-       * yet. It is pure and `lead-parse.test.ts` drives pathological rows
-       * through it.
-       */
-      let sent = 0;
-      for (const slice of sliceLeadRows(rows)) {
-        const appended = await appendLeadUpload(batchId, slice);
-        if (!appended.ok) {
-          await cancelLeadUpload(batchId);
-          setResult(appended);
+      for (let index = 0; index < slices.length; index += 1) {
+        part = index + 1;
+        const outcome = await stageOneSlice(
+          batchId,
+          slices[index],
+          index,
+          slices.length,
+        );
+
+        /*
+         * ⚠ THE CANCELS BELOW SWALLOW THEIR OWN FAILURE, and on this path that
+         * is not belt-and-braces — it is the difference between the right
+         * message and the wrong one. A `stopped` outcome means the transport is
+         * already failing, so the cancel is the next thing likely to throw; left
+         * unguarded it would fall through to the outer catch and REPLACE the
+         * sentence naming which part stopped with one about the commit. The
+         * batch is swept by 0092 within the hour either way, so there is nothing
+         * here worth losing a diagnosis over.
+         */
+        if (outcome.kind === "refused") {
+          await cancelLeadUpload(batchId).catch(() => {});
+          setResult(outcome.state);
           return;
         }
-        sent += slice.length;
+        if (outcome.kind === "stopped") {
+          await cancelLeadUpload(batchId).catch(() => {});
+          setResult({
+            error: uploadStoppedMessage(sent, rows.length, part, slices.length),
+            fieldErrors: {},
+          });
+          return;
+        }
+
+        sent += slices[index].length;
         setProgress({ sent, total: rows.length });
       }
 
       const committed = await commitLeadUpload(batchId, maskedNow);
-      if (!committed.ok) await cancelLeadUpload(batchId);
+      // Guarded for the reason above: the commit's own sentence is the one the
+      // admin needs, and a cleanup failure must not displace it.
+      if (!committed.ok) await cancelLeadUpload(batchId).catch(() => {});
       setResult(committed);
-    } catch {
+    } catch (error) {
       /*
-       * A thrown action is a dropped connection or a Next-level refusal rather
-       * than anything the RPC said, so there is no message of its own worth
-       * showing — and the thrown value could be a stack-shaped string, which
-       * must never reach a user, so it is not even bound. The batch is left to 0092's sweep: there is no
-       * batch id in scope on every path through this catch, and an abandoned
-       * one costs a few staged rows that the next upload clears.
+       * Only `begin` and `commit` can reach this now — every append has its own
+       * handling in `stageOneSlice()`, with the part number and the byte count
+       * this one cannot know. A throw here is a dropped connection or a
+       * Next-level refusal rather than anything an RPC said.
+       *
+       * ⚠ THE ERROR IS BOUND AND LOGGED, AND THAT IS THE CHANGE. It is still
+       * never SHOWN — a thrown value can be a stack-shaped string — but
+       * "not even bound" meant the one thing that could explain a failed upload
+       * was discarded by the only code that ever held it. `console.error` is
+       * where a stack belongs: in front of whoever is looking, not on an
+       * admin's screen.
        */
+      console.error(
+        `[leads:upload] ${part === 0 ? "begin" : "commit"} threw — ` +
+          `batch=${batchId || "none"} sent=${sent}/${rows.length} parts=${slices.length}`,
+        error,
+      );
+      if (batchId) await cancelLeadUpload(batchId).catch(() => {});
       setResult({
         error:
-          "That upload did not finish. The previous list is unchanged — try again.",
+          part === 0
+            ? "That upload could not be started. The previous list is unchanged — try again."
+            : `That upload staged all ${rows.length.toLocaleString("en-IN")} rows but could not replace the list. The previous list is unchanged — try again.`,
         fieldErrors: {},
       });
     } finally {
@@ -439,6 +674,18 @@ export function LeadsUploadForm({
                 */}
                 {stage.parsed.duplicates > 0 &&
                   ` · ${stage.parsed.duplicates} duplicate ${stage.parsed.duplicates === 1 ? "row" : "rows"}`}
+                {/*
+                  ⚠ CLEANED AND KEPT, WHICH IS WHY IT SITS WITH THE OTHER TWO
+                  RATHER THAN IN A WARNING. A cell holding a character the
+                  database cannot store — a NUL from a `&#x0;` in their export is
+                  the real case — used to make the slice it travelled in fail,
+                  and with it the whole upload. The character is removed and the
+                  row imports; this is the line that says so, because an edit
+                  nobody is told about is the kind that gets found months later
+                  by someone comparing a name against the spreadsheet.
+                */}
+                {stage.parsed.cleaned > 0 &&
+                  ` · ${stage.parsed.cleaned} ${stage.parsed.cleaned === 1 ? "row" : "rows"} cleaned`}
               </p>
             </div>
 
