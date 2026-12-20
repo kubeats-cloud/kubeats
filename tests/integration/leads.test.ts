@@ -4862,3 +4862,1230 @@ suite("0095 leads A1 fixes", () => {
     });
   });
 });
+
+
+/**
+ * Migration 0099's behavioural half — the rep-wise x source-wise report.
+ *
+ * ⚠ WHY A SUITE AND NOT MORE DO-BLOCK ASSERTS. 0099 §8 proves the SHAPE: that
+ * all three readers are DEFINER and STABLE with an empty search_path, that
+ * `supervises()` and `not is_rep()` are still in every body, that the grid
+ * fans out from the aggregate rather than joining before it, that the mask and
+ * `total_count` are still in `lead_rows`, and that the six count predicates
+ * appear in all three bodies. None of that proves the BEHAVIOUR, and this
+ * feature's behaviour is almost entirely arithmetic a signature cannot see:
+ *
+ *   - a lead on a source TWO reps work is in both rep cards and counted ONCE
+ *     in the headline, and `multi_rep_leads` says how many such leads there
+ *     are. This is the single thing most likely to be "simplified" into a
+ *     `count(*)`, after which the headline exceeds the number of leads that
+ *     exist and nothing on screen says so;
+ *   - the five verification buckets PARTITION the total, including the
+ *     unrecognised value that must land in "not set" and nowhere else;
+ *   - `admission_available` is false when the column is empty and true when it
+ *     is populated — which is the whole of the "Data Not Available" tile, and
+ *     cannot be inferred from the count being zero;
+ *   - a clicked number and the drill-down behind it agree, for every bucket
+ *     and for a dynamic column, including the blank one;
+ *   - a team lead reads figures and never a phone number, which is 0079's
+ *     standing guarantee and the one thing a drill-down could quietly reverse;
+ *   - a retired source is in nobody's report.
+ *
+ * ⚠ AND IT IS IN THIS FILE FOR THE REASON THE 0095 BLOCK ABOVE RECORDS AT
+ * LENGTH: `replace_leads()` deletes every lead, vitest runs FILES in parallel,
+ * and a second file would race this one's fixture. Anything that replaces the
+ * snapshot belongs here.
+ */
+
+/**
+ * Three sources, and each exists to make one thing askable.
+ *
+ * SHARED is worked by BOTH reps — that is what makes the headline differ from
+ * the rep cards, and it is the only fixture in this file that does. SOLO is
+ * worked by rep A alone. RETIRED is mapped to rep A and switched off, so "a
+ * retired source counts for nobody" has something to be false about.
+ */
+const V2_SHARED = `${tag} V2 Shared`;
+const V2_SOLO = `${tag} V2 Solo`;
+const V2_RETIRED = `${tag} V2 Retired`;
+
+suite("0099 the rep-wise x source-wise leads report", () => {
+  const users: string[] = [];
+  let admin: SupabaseClient;
+  let lead: SupabaseClient;
+  let repA: SupabaseClient;
+  let repAId = "";
+  let repBId = "";
+  let leadId = "";
+
+  const makeUser = async (
+    role: "admin" | "team_lead" | "rep",
+    campusId: string | null,
+  ) => {
+    const email = `${crypto.randomUUID()}@example.test`;
+    const password = `Test-${crypto.randomUUID()}-aA1!`;
+    const created = await service.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+    });
+    if (created.error || !created.data.user) throw created.error;
+    const id = created.data.user.id;
+    users.push(id);
+    const profile = await service.from("profiles").upsert({
+      id,
+      name: `${tag} v2 ${role}`,
+      role,
+      campus_id: campusId,
+    });
+    if (profile.error) throw profile.error;
+    const client = createClient(url!, anon!, {
+      auth: { persistSession: false },
+    });
+    const signedIn = await client.auth.signInWithPassword({ email, password });
+    if (signedIn.error) throw signedIn.error;
+    return { client, id };
+  };
+
+  /** One row of leads_report_v2(), exactly as the RPC returns it. */
+  type GridRow = {
+    rep_id: string;
+    rep_name: string | null;
+    source_name: string;
+    total: number;
+    approved: number;
+    pending: number;
+    mobile_verified: number;
+    email_verified: number;
+    both_verified: number;
+    not_verified: number;
+    verification_not_set: number;
+    counsellor_statuses: Record<string, number>;
+    form_initiations: Record<string, number>;
+  };
+
+  type SummaryRow = {
+    total_leads: number;
+    approved: number;
+    pending: number;
+    mobile_verified: number;
+    email_verified: number;
+    both_verified: number;
+    not_verified: number;
+    verification_not_set: number;
+    admission: number;
+    admission_available: boolean;
+    reps: number;
+    sources: number;
+    multi_rep_leads: number;
+    filter_options: Record<string, string[]>;
+  };
+
+  type DrillRow = {
+    id: string;
+    name: string | null;
+    email: string | null;
+    mobile: string | null;
+    source_name: string;
+    counsellor_status: string | null;
+    masked: boolean;
+    total_count: number;
+  };
+
+  /** Only this block's sources. The snapshot is global; the assertions are not. */
+  const ours = (rows: GridRow[]) =>
+    rows.filter((row) =>
+      [V2_SHARED, V2_SOLO, V2_RETIRED].includes(row.source_name),
+    );
+
+  const grid = async (
+    client: SupabaseClient,
+    args: Record<string, unknown> = {},
+  ) => {
+    const { data, error } = await client.rpc("leads_report_v2", args);
+    if (error) throw error;
+    return (data ?? []) as GridRow[];
+  };
+
+  const summary = async (
+    client: SupabaseClient,
+    args: Record<string, unknown> = {},
+  ) => {
+    const { data, error } = await client.rpc("leads_report_summary", args);
+    if (error) throw error;
+    // `returns table` with one row still arrives as an array of one.
+    return ((data ?? []) as SummaryRow[])[0];
+  };
+
+  const drill = async (
+    client: SupabaseClient,
+    args: Record<string, unknown>,
+  ) => {
+    const { data, error } = await client.rpc("lead_rows", args);
+    if (error) throw error;
+    return (data ?? []) as DrillRow[];
+  };
+
+  beforeAll(async () => {
+    const campuses = await service.from("campuses").select("id").limit(1);
+    if (campuses.error) throw campuses.error;
+    const campus = campuses.data?.[0]?.id ?? "";
+    if (!campus) throw new Error("No campus to put the test members on.");
+
+    const adminUser = await makeUser("admin", null);
+    const leadUser = await makeUser("team_lead", campus);
+    const aUser = await makeUser("rep", campus);
+    const bUser = await makeUser("rep", campus);
+    admin = adminUser.client;
+    lead = leadUser.client;
+    leadId = leadUser.id;
+    repA = aUser.client;
+    repAId = aUser.id;
+    repBId = bUser.id;
+
+    /*
+     * The snapshot.
+     *
+     * ⚠ EVERY VALUE HERE IS CHOSEN TO BREAK A PLAUSIBLE WRONG IMPLEMENTATION,
+     * and the comments say which:
+     *
+     *   VERIFICATION covers all four of the client's real values plus one their
+     *   report author might invent ("PARTIALLY VERIFIED"). The invented one
+     *   must land in `verification_not_set` and in no other bucket — the count
+     *   is written as a `not in` remainder precisely so an unrecognised value
+     *   cannot fall out of all five and break the partition.
+     *
+     *   CASE AND PADDING are mixed, because `replace_leads()` btrims and the
+     *   counts fold with `upper(btrim(...))`. "  mobile verified " must count.
+     *
+     *   COUNSELLOR STATUS has two named values, one BLANK and one MISSING
+     *   entirely, so the `(not set)` sentinel has two different ways to be
+     *   reached and the drill-down's null-flag has to find both.
+     *
+     *   PAYMENT has a third status, so the screen's derived "Other" remainder
+     *   is non-zero and its drill-down bucket has something to list.
+     *
+     *   ADMISSION STATUS IS ABSENT FROM EVERY ROW, which is the state of the
+     *   client's real export and what makes `admission_available` false. One
+     *   test later populates it on a single row to prove the flag turns.
+     *
+     *   REGISTRATION DATE is day-first and one cell is `#N/A`, which their
+     *   export genuinely contains — so the range filter has an unreadable row
+     *   to exclude.
+     */
+    const replaced = await admin.rpc("replace_leads", {
+      p_rows: [
+        // SHARED — four leads, and BOTH reps will work it.
+        {
+          source_name: V2_SHARED,
+          name: "Shared Asha",
+          email: "asha@example.test",
+          mobile: "9111100001",
+          city: "Ahmedabad",
+          state: "Gujarat",
+          programs: "B.Tech",
+          payment_status: "Payment Approved",
+          verification_status: "BOTH VERIFIED",
+          form_initiated: "FORM INITIATED",
+          counsellor_status: "Interested",
+          counsellor_name: "Nisha",
+          registration_date: "05/09/2026",
+        },
+        {
+          source_name: V2_SHARED,
+          name: "Shared Binod",
+          email: "binod@example.test",
+          mobile: "9111100002",
+          city: "Surat",
+          state: "Gujarat",
+          programs: "B.Tech",
+          payment_status: "Payment Pending",
+          // Mixed case and padded. `replace_leads()` btrims; the count folds.
+          verification_status: "  mobile verified ",
+          form_initiated: "FORM INITIATED",
+          counsellor_status: "Not Interested",
+          counsellor_name: "Nisha",
+          registration_date: "15/09/2026",
+        },
+        {
+          source_name: V2_SHARED,
+          name: "Shared Chandni",
+          email: "chandni@example.test",
+          mobile: "9111100003",
+          city: "Rajkot",
+          state: "Gujarat",
+          programs: "MBA",
+          // A THIRD payment status: it is in `total` and in neither split, so
+          // the screen's derived "Other" is 1 and `payment_other` has a row.
+          payment_status: "Refund Initiated",
+          verification_status: "EMAIL VERIFIED",
+          form_initiated: "",
+          // BLANK — reaches `(not set)` one way.
+          counsellor_status: "   ",
+          registration_date: "#N/A",
+        },
+        {
+          source_name: V2_SHARED,
+          name: "Shared Dev",
+          email: "dev@example.test",
+          mobile: "9111100004",
+          city: "Ahmedabad",
+          state: "Gujarat",
+          programs: "MBA",
+          payment_status: "Payment Approved",
+          // ⚠ A FIFTH VALUE NOBODY NAMED. It must be counted in
+          // `verification_not_set` and nowhere else, or the five buckets stop
+          // adding up to `total`.
+          verification_status: "PARTIALLY VERIFIED",
+          // `counsellor_status` MISSING entirely — reaches `(not set)` the
+          // other way, and proves the sentinel is about the VALUE rather than
+          // about the cell being present.
+          registration_date: "01/10/2026",
+        },
+        // SOLO — two leads, rep A only, NOT masked.
+        {
+          source_name: V2_SOLO,
+          name: "Solo Esha",
+          email: "esha@example.test",
+          mobile: "9111100005",
+          city: "Vadodara",
+          state: "Gujarat",
+          programs: "B.Sc",
+          payment_status: "Payment Pending",
+          verification_status: "NOT VERIFIED",
+          counsellor_status: "Interested",
+          registration_date: "20/09/2026",
+        },
+        {
+          source_name: V2_SOLO,
+          name: "Solo Farhan",
+          email: "farhan@example.test",
+          mobile: "9111100006",
+          city: "Vadodara",
+          state: "Gujarat",
+          programs: "B.Sc",
+          payment_status: "Payment Approved",
+          verification_status: "NOT VERIFIED",
+          counsellor_status: "Interested",
+          registration_date: "25/09/2026",
+        },
+        // RETIRED — one lead, mapped to rep A, and the source switched off
+        // below. It must appear in no figure anywhere.
+        {
+          source_name: V2_RETIRED,
+          name: "Retired Gita",
+          email: "gita@example.test",
+          mobile: "9111100007",
+          city: "Bhuj",
+          state: "Gujarat",
+          programs: "Retired Programme",
+          payment_status: "Payment Approved",
+          verification_status: "BOTH VERIFIED",
+          counsellor_status: "Retired Status",
+          registration_date: "01/09/2026",
+        },
+        // No source at all. Belongs to nobody, so it must be in NO rep's row
+        // and in NO distinct-lead total — the report joins through the mapping
+        // and a null source joins to nothing.
+        {
+          source_name: "",
+          name: "Orphan Hari",
+          email: "hari@example.test",
+          mobile: "9111100008",
+          payment_status: "Payment Approved",
+          verification_status: "BOTH VERIFIED",
+        },
+      ],
+      // SHARED is masked; SOLO is not. So "a masked row's contact is nulled"
+      // and "an unmasked one's is not" are both askable of one drill-down.
+      p_masked_sources: [V2_SHARED],
+    });
+    if (replaced.error) throw replaced.error;
+
+    // ⚠ SHARED GOES TO BOTH REPS. This is the fixture's whole point: it is what
+    // makes the headline smaller than the rep cards added up.
+    const mapped = await admin.from("lead_source_reps").insert([
+      { source_name: V2_SHARED, rep_id: repAId },
+      { source_name: V2_SHARED, rep_id: repBId },
+      { source_name: V2_SOLO, rep_id: repAId },
+      { source_name: V2_RETIRED, rep_id: repAId },
+    ]);
+    if (mapped.error) throw mapped.error;
+
+    // And retire the third. 0095 §A made this the whole meaning of Retire.
+    const retired = await admin
+      .from("lead_sources")
+      .update({ is_active: false })
+      .eq("name", V2_RETIRED);
+    if (retired.error) throw retired.error;
+  });
+
+  afterAll(async () => {
+    if (!configured) return;
+    const sources = [V2_SHARED, V2_SOLO, V2_RETIRED];
+    await service.from("leads").delete().in("source_name", sources);
+    await service.from("leads").delete().is("source_name", null);
+    await service.from("lead_source_reps").delete().in("source_name", sources);
+    await service.from("lead_sources").delete().in("name", sources);
+
+    for (const id of users) {
+      await service.from("profiles").delete().eq("id", id);
+      await service.auth.admin.deleteUser(id);
+    }
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* The grid                                                          */
+  /* ---------------------------------------------------------------- */
+
+  it("gives an admin one row per (rep, source), retired sources excluded", async () => {
+    const rows = ours(await grid(admin));
+
+    expect(rows.map((r) => `${r.rep_id}/${r.source_name}`).sort()).toEqual(
+      [
+        `${repAId}/${V2_SHARED}`,
+        `${repAId}/${V2_SOLO}`,
+        `${repBId}/${V2_SHARED}`,
+      ].sort(),
+    );
+    // The retired source is mapped to rep A and must still be absent: its leads
+    // reach no rep, so counting it would promise leads nobody can open.
+    expect(rows.some((r) => r.source_name === V2_RETIRED)).toBe(false);
+  });
+
+  it("gives both reps of a shared source the same figures", async () => {
+    const rows = ours(await grid(admin)).filter(
+      (r) => r.source_name === V2_SHARED,
+    );
+    expect(rows).toHaveLength(2);
+
+    // ⚠ IDENTICAL, NOT SPLIT. The mapping means both reps work the source, so
+    // both are credited with all four of its leads. Dividing them between reps
+    // would be inventing an attribution the data does not carry.
+    for (const row of rows) {
+      expect(row.total).toBe(4);
+      expect(row.approved).toBe(2);
+      expect(row.pending).toBe(1);
+    }
+  });
+
+  it("partitions the total across the five verification buckets", async () => {
+    const rows = ours(await grid(admin));
+
+    for (const row of rows) {
+      const sum =
+        row.mobile_verified +
+        row.email_verified +
+        row.both_verified +
+        row.not_verified +
+        row.verification_not_set;
+      // ⚠ THE INVARIANT THE TILES REST ON. Total Verified is DERIVED as
+      // mobile + email + both, so if the five stopped partitioning, the derived
+      // figure and the row total would disagree with nothing to explain it.
+      expect(sum).toBe(row.total);
+    }
+
+    const shared = rows.find(
+      (r) => r.source_name === V2_SHARED && r.rep_id === repAId,
+    );
+    expect(shared).toBeDefined();
+    if (!shared) return;
+    expect(shared.both_verified).toBe(1);
+    // Mixed case and padded — `upper(btrim(...))` is what makes this 1.
+    expect(shared.mobile_verified).toBe(1);
+    expect(shared.email_verified).toBe(1);
+    expect(shared.not_verified).toBe(0);
+    // ⚠ "PARTIALLY VERIFIED" — a value nobody named — lands HERE and nowhere
+    // else. Written as a `not in` remainder for exactly this case.
+    expect(shared.verification_not_set).toBe(1);
+  });
+
+  it("returns the dynamic groups as maps, keying a blank value `(not set)`", async () => {
+    const rows = ours(await grid(admin));
+    const shared = rows.find(
+      (r) => r.source_name === V2_SHARED && r.rep_id === repAId,
+    );
+    expect(shared).toBeDefined();
+    if (!shared) return;
+
+    expect(shared.counsellor_statuses).toEqual({
+      Interested: 1,
+      "Not Interested": 1,
+      // ⚠ TWO ROWS REACH THIS ONE KEY BY DIFFERENT ROUTES: one carried "   "
+      // and one carried no counsellor_status cell at all. Both are "not set".
+      "(not set)": 2,
+    });
+
+    // The map's values add up to the row's own total, always — it is a
+    // partition of the same leads by a different column.
+    const mapTotal = Object.values(shared.counsellor_statuses).reduce(
+      (sum, n) => sum + n,
+      0,
+    );
+    expect(mapTotal).toBe(shared.total);
+
+    expect(shared.form_initiations).toEqual({
+      "FORM INITIATED": 2,
+      "(not set)": 2,
+    });
+  });
+
+  it("shows a mapped source with no leads as zero rather than dropping it", async () => {
+    // The LEFT JOIN, which 0079 §2 argues for at length: "you have this source
+    // and this import brought you nothing" is information a supervisor wants.
+    const empty = `${tag} V2 Empty`;
+    await service.from("lead_sources").insert({ name: empty });
+    await service
+      .from("lead_source_reps")
+      .insert({ source_name: empty, rep_id: repAId });
+
+    try {
+      const row = (await grid(admin)).find((r) => r.source_name === empty);
+      expect(row).toBeDefined();
+      // ⚠ 0 AND NOT 1. A non-matching LEFT JOIN row carries nulls, which is why
+      // every count is coalesced and the maps default to `{}` rather than null.
+      expect(row?.total).toBe(0);
+      expect(row?.counsellor_statuses).toEqual({});
+      expect(row?.form_initiations).toEqual({});
+    } finally {
+      await service.from("lead_source_reps").delete().eq("source_name", empty);
+      await service.from("lead_sources").delete().eq("name", empty);
+    }
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* The summary                                                       */
+  /* ---------------------------------------------------------------- */
+
+  it("counts DISTINCT leads, so the headline is smaller than the rep cards", async () => {
+    const rows = ours(await grid(admin));
+    const cardSum = rows.reduce((sum, row) => sum + row.total, 0);
+    const figures = await summary(admin);
+
+    // The cards add up to 10: SHARED's four are counted under both reps, plus
+    // SOLO's two. Six distinct leads of ours are in scope.
+    expect(cardSum).toBe(10);
+
+    /*
+     * ⚠ THE WHOLE POINT OF THE FUNCTION. The headline is over DISTINCT leads,
+     * so it is smaller than the cards and `multi_rep_leads` says by how many
+     * leads. Asserted as a RELATION against the cards rather than as a bare
+     * number, because the snapshot is global and another block's sources may be
+     * in scope for this admin.
+     */
+    expect(figures.total_leads).toBeLessThan(cardSum);
+    expect(figures.total_leads).toBeGreaterThanOrEqual(6);
+    expect(figures.multi_rep_leads).toBeGreaterThanOrEqual(4);
+  });
+
+  it("counts both payment spellings, which leads_report() no longer does", async () => {
+    /*
+     * ⚠ 0095 §F's BEHAVIOUR, CARRIED FORWARD INTO v2 ON PURPOSE. §F made the
+     * payment split `ilike any (array['Payment Approved', 'Approved'])` — the
+     * client's own spelling first, the short form as insurance against Meritto
+     * shortening the label into a silent under-count.
+     *
+     * ⚠ AND `leads_report()` LOST IT. Migration 0098 rewrote that function's
+     * whole body from 0082's text rather than from 0095's, so the short forms
+     * went with it, and 0098 §4h then ASSERTS the single-literal form — which
+     * is why nothing caught the revert. The "§F leads_report counts both
+     * payment spellings" block above fails on `client/main` for that reason and
+     * is the evidence; it is NOT fixed on this branch, because the old function
+     * is frozen until the v2 screen replaces it.
+     *
+     * What this test pins is that v2 does not inherit the regression, so the
+     * behaviour §F asked for is the behaviour that survives the changeover.
+     */
+    const shortened = await service
+      .from("leads")
+      .update({ payment_status: "Approved" })
+      .eq("source_name", V2_SOLO)
+      .eq("name", "Solo Esha");
+    expect(shortened.error).toBeNull();
+
+    try {
+      const row = ours(await grid(admin, { p_sources: [V2_SOLO] })).find(
+        (r) => r.rep_id === repAId,
+      );
+      expect(row).toBeDefined();
+      if (!row) return;
+      // Solo Farhan's "Payment Approved" and Solo Esha's bare "Approved".
+      expect(row.approved).toBe(2);
+      expect(row.pending).toBe(0);
+      // ⚠ AND THE REMAINDER IS STILL REAL. A wildcard "fix" would have made
+      // this pass too — and would also have counted "Payment Not Approved" as
+      // approved, which is why the predicate is bare literals in an array.
+      expect(row.total - row.approved - row.pending).toBe(0);
+
+      // The drill-down agrees, so the bucket's predicate moved with the count.
+      const rows = await drill(admin, {
+        p_rep: repAId,
+        p_source: V2_SOLO,
+        p_field: "payment_approved",
+        p_limit: 100,
+      });
+      expect(rows).toHaveLength(2);
+    } finally {
+      await service
+        .from("leads")
+        .update({ payment_status: "Payment Pending" })
+        .eq("source_name", V2_SOLO)
+        .eq("name", "Solo Esha");
+    }
+  });
+
+  it("does not count a negated spelling as its positive", async () => {
+    /*
+     * ⚠ THE ONE-CHARACTER "FIX" THIS PREDICATE EXISTS TO REFUSE. `ilike
+     * '%Approved%'` would match "Payment Not Approved" and report the exact
+     * opposite of the truth, and 85% of a real export can sit in a negated
+     * value — 0098's own header makes the same argument about `%VERIFIED%`
+     * matching `NOT VERIFIED`.
+     */
+    const negated = await service
+      .from("leads")
+      .update({ payment_status: "Payment Not Approved" })
+      .eq("source_name", V2_SOLO)
+      .eq("name", "Solo Farhan");
+    expect(negated.error).toBeNull();
+
+    try {
+      const row = ours(await grid(admin, { p_sources: [V2_SOLO] })).find(
+        (r) => r.rep_id === repAId,
+      );
+      expect(row).toBeDefined();
+      if (!row) return;
+      expect(row.approved).toBe(0);
+      // It is in `total` and in NEITHER split, which is what makes the screen's
+      // derived "Other" remainder a real figure rather than a rounding gap.
+      expect(row.total).toBe(2);
+      expect(row.total - row.approved - row.pending).toBe(1);
+    } finally {
+      await service
+        .from("leads")
+        .update({ payment_status: "Payment Approved" })
+        .eq("source_name", V2_SOLO)
+        .eq("name", "Solo Farhan");
+    }
+  });
+
+  it("partitions the headline across the five verification buckets too", async () => {
+    const figures = await summary(admin);
+    const sum =
+      figures.mobile_verified +
+      figures.email_verified +
+      figures.both_verified +
+      figures.not_verified +
+      figures.verification_not_set;
+    expect(sum).toBe(figures.total_leads);
+  });
+
+  it("says Admissions are Data Not Available until the column carries something", async () => {
+    // Nothing in the fixture has an admission_status, which is the state of the
+    // client's real 14-column export.
+    const before = await summary(admin, { p_sources: [V2_SOLO] });
+    expect(before.admission).toBe(0);
+    // ⚠ THE FLAG, NOT THE COUNT. A zero count and an absent column are
+    // indistinguishable on a tile, which is why the screen reads this instead.
+    expect(before.admission_available).toBe(false);
+
+    const marked = await service
+      .from("leads")
+      .update({ admission_status: "Admitted" })
+      .eq("source_name", V2_SOLO)
+      .eq("name", "Solo Esha");
+    expect(marked.error).toBeNull();
+
+    try {
+      const after = await summary(admin, { p_sources: [V2_SOLO] });
+      // ⚠ AND IT TURNS ON ITS OWN, with no code change anywhere. The day the
+      // client's export grows an Admission Status column, the tile becomes a
+      // figure.
+      expect(after.admission_available).toBe(true);
+      expect(after.admission).toBe(1);
+    } finally {
+      await service
+        .from("leads")
+        .update({ admission_status: null })
+        .eq("source_name", V2_SOLO)
+        .eq("name", "Solo Esha");
+    }
+  });
+
+  it("builds filter options over the UNFILTERED rows, so a picker never collapses", async () => {
+    const narrowed = await summary(admin, { p_sources: [V2_SOLO] });
+
+    // The figures ARE narrowed…
+    expect(narrowed.total_leads).toBe(2);
+
+    /*
+     * ⚠ …AND THE OPTIONS ARE NOT. This is the one place the caller's filters
+     * are deliberately ignored. Options computed over the filtered rows
+     * collapse to the value already chosen, so a reader who picks one source
+     * could never pick a second — the picker would offer exactly what is in it.
+     */
+    expect(narrowed.filter_options.source).toContain(V2_SOLO);
+    expect(narrowed.filter_options.source).toContain(V2_SHARED);
+    // MBA appears only on SHARED, which the filter excluded.
+    expect(narrowed.filter_options.program).toContain("MBA");
+    expect(narrowed.filter_options.counsellorStatus).toContain("Not Interested");
+
+    // A retired source is in neither the figures nor the options: it reaches
+    // nobody, so offering it would be offering an always-empty report.
+    expect(narrowed.filter_options.source).not.toContain(V2_RETIRED);
+    expect(narrowed.filter_options.program).not.toContain("Retired Programme");
+
+    // Every key the UI reads is present, even when empty — an absent key is a
+    // crash in a component and an empty array is merely an empty picker.
+    expect(Object.keys(narrowed.filter_options).sort()).toEqual([
+      "city",
+      "counsellorName",
+      "counsellorStatus",
+      "formInitiated",
+      "payment",
+      "program",
+      "source",
+      "state",
+      "verification",
+    ]);
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* Scoping, in three roles                                           */
+  /* ---------------------------------------------------------------- */
+
+  it("scopes a team lead to their own reps, on both reads", async () => {
+    const before = ours(await grid(lead));
+    expect(before).toHaveLength(0);
+    expect((await summary(lead)).total_leads).toBe(0);
+
+    const assigned = await service
+      .from("profiles")
+      .update({ team_lead_id: leadId })
+      .eq("id", repAId);
+    expect(assigned.error).toBeNull();
+
+    try {
+      const rows = ours(await grid(lead));
+      // Rep A's two live mappings, and not rep B's row on the shared source.
+      expect(rows.map((r) => r.source_name).sort()).toEqual([
+        V2_SHARED,
+        V2_SOLO,
+      ]);
+      expect(rows.every((r) => r.rep_id === repAId)).toBe(true);
+      expect(rows.some((r) => r.rep_id === repBId)).toBe(false);
+
+      /*
+       * ⚠ AND THE HEADLINE NARROWS WITH IT. Only rep A is theirs, so from where
+       * this reader stands SHARED is worked by ONE supervised rep: the cards
+       * and the headline agree and `multi_rep_leads` is 0. The figure is about
+       * the READER's scope, not about the mapping in the abstract — which is
+       * the subtlety a `count(*)` would erase.
+       */
+      const figures = await summary(lead);
+      expect(figures.total_leads).toBe(6);
+      expect(figures.reps).toBe(1);
+      expect(figures.sources).toBe(2);
+      expect(figures.multi_rep_leads).toBe(0);
+    } finally {
+      await service
+        .from("profiles")
+        .update({ team_lead_id: null })
+        .eq("id", repAId);
+    }
+  });
+
+  it("refuses a rep at all three functions", async () => {
+    // The grid and the summary answer EMPTY — `not is_rep()` is in the WHERE,
+    // so there is nothing to raise about.
+    expect(ours(await grid(repA))).toHaveLength(0);
+    expect((await summary(repA)).total_leads).toBe(0);
+
+    // ⚠ THE DRILL-DOWN RAISES INSTEAD, and that is the right difference: a
+    // panel that opened empty would read as "this cell has no leads", which is
+    // a lie about a cell a rep should never have been able to click.
+    const attempt = await repA.rpc("lead_rows", { p_source: V2_SOLO });
+    expect(attempt.error).not.toBeNull();
+  });
+
+  it("refuses a drill-down into a rep the caller does not supervise", async () => {
+    // The team lead supervises nobody at this point, so rep A is not theirs.
+    const attempt = await lead.rpc("lead_rows", {
+      p_rep: repAId,
+      p_source: V2_SOLO,
+    });
+    // ⚠ RAISED, NOT NARROWED. `scope` would return nothing anyway; the raise is
+    // what stops the function's correctness depending on a CTE nobody reads.
+    expect(attempt.error).not.toBeNull();
+
+    // An admin supervises everybody, so the same call succeeds for them.
+    const allowed = await admin.rpc("lead_rows", {
+      p_rep: repAId,
+      p_source: V2_SOLO,
+    });
+    expect(allowed.error).toBeNull();
+  });
+
+  it("refuses an unauthenticated caller at all three", async () => {
+    const stranger = createClient(url!, anon!, {
+      auth: { persistSession: false },
+    });
+    expect((await stranger.rpc("leads_report_v2")).error).not.toBeNull();
+    expect((await stranger.rpc("leads_report_summary")).error).not.toBeNull();
+    expect((await stranger.rpc("lead_rows")).error).not.toBeNull();
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* The drill-down                                                    */
+  /* ---------------------------------------------------------------- */
+
+  it("lists exactly the leads behind a clicked Total, and says how many there are", async () => {
+    const row = ours(await grid(admin)).find(
+      (r) => r.source_name === V2_SHARED && r.rep_id === repAId,
+    );
+    expect(row).toBeDefined();
+    if (!row) return;
+
+    const rows = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_limit: 100,
+    });
+    expect(rows).toHaveLength(row.total);
+    // ⚠ THE CHECK THE PANEL ITSELF MAKES. `total_count` is a window over the
+    // whole matched set, so it must equal the figure that was clicked even when
+    // the page is shorter than the set.
+    expect(rows.every((r) => Number(r.total_count) === row.total)).toBe(true);
+  });
+
+  it("agrees with every fixed bucket it can be opened from", async () => {
+    const row = ours(await grid(admin)).find(
+      (r) => r.source_name === V2_SHARED && r.rep_id === repAId,
+    );
+    expect(row).toBeDefined();
+    if (!row) return;
+
+    /*
+     * ⚠ ONE ENTRY PER CLICKABLE FIGURE, AND THE EXPECTED NUMBER IS READ OFF THE
+     * GRID ROW RATHER THAN WRITTEN DOWN. That is what makes this a test of
+     * AGREEMENT rather than two independent transcriptions of the fixture: if a
+     * predicate drifts in either function the two stop matching and this fails,
+     * whichever one moved.
+     *
+     * `payment_other` is the screen's derived remainder, so its expectation is
+     * the same arithmetic the shaping layer does.
+     */
+    const buckets: [string, number][] = [
+      ["payment_approved", row.approved],
+      ["payment_pending", row.pending],
+      ["payment_other", row.total - row.approved - row.pending],
+      ["verified_mobile", row.mobile_verified],
+      ["verified_email", row.email_verified],
+      ["verified_both", row.both_verified],
+      ["verified_not", row.not_verified],
+      ["verification_not_set", row.verification_not_set],
+    ];
+
+    for (const [field, expected] of buckets) {
+      const rows = await drill(admin, {
+        p_rep: repAId,
+        p_source: V2_SHARED,
+        p_field: field,
+        p_limit: 100,
+      });
+      expect(rows.length, `${field} row count`).toBe(expected);
+      if (expected > 0) {
+        expect(Number(rows[0].total_count), `${field} total_count`).toBe(
+          expected,
+        );
+      }
+    }
+  });
+
+  it("opens a dynamic column by its raw value, and the blank one by the flag", async () => {
+    const row = ours(await grid(admin)).find(
+      (r) => r.source_name === V2_SHARED && r.rep_id === repAId,
+    );
+    expect(row).toBeDefined();
+    if (!row) return;
+
+    const named = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_field: "counsellor_status",
+      p_value: "Not Interested",
+      p_limit: 100,
+    });
+    expect(named).toHaveLength(row.counsellor_statuses["Not Interested"]);
+
+    /*
+     * ⚠ THE BLANK COLUMN OPENS ON THE FLAG AND NOT ON THE SENTINEL. Passing
+     * "(not set)" as a value must find NOTHING — it is a label, and matching it
+     * would be matching a counsellor status literally spelled that way.
+     */
+    const bySentinel = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_field: "counsellor_status",
+      p_value: "(not set)",
+      p_limit: 100,
+    });
+    expect(bySentinel).toHaveLength(0);
+
+    const byFlag = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_field: "counsellor_status",
+      p_value_null: true,
+      p_limit: 100,
+    });
+    expect(byFlag).toHaveLength(row.counsellor_statuses["(not set)"]);
+    // Both routes to "not set" are in it: the padded cell and the absent one.
+    expect(byFlag.map((r) => r.name).sort()).toEqual(
+      ["Shared Chandni", "Shared Dev"].sort(),
+    );
+  });
+
+  it("matches nothing when a dynamic click carries neither a value nor the flag", async () => {
+    // A malformed click is honestly answered with an empty panel. Falling
+    // through to the unfiltered set would list every lead under a narrow
+    // heading, which is the one failure the drill-down exists to avoid.
+    const rows = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_field: "counsellor_status",
+      p_limit: 100,
+    });
+    expect(rows).toHaveLength(0);
+  });
+
+  it("raises on a field it does not know, rather than returning everything", async () => {
+    const attempt = await admin.rpc("lead_rows", {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_field: "admission_status",
+    });
+    expect(attempt.error).not.toBeNull();
+    expect(attempt.error?.message).toContain("Unknown report field");
+  });
+
+  it("pages on the server, in a stable order, with no row repeated or skipped", async () => {
+    const all = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_limit: 100,
+    });
+    expect(all.length).toBeGreaterThan(2);
+
+    const pageOne = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_limit: 2,
+      p_offset: 0,
+    });
+    const pageTwo = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_limit: 2,
+      p_offset: 2,
+    });
+
+    expect(pageOne).toHaveLength(2);
+    // ⚠ EVERY PAGE CARRIES THE SIZE OF THE WHOLE SET, not of the page. That is
+    // what lets the panel show "page 1 of N" without a second query.
+    expect(Number(pageOne[0].total_count)).toBe(all.length);
+    expect(Number(pageTwo[0].total_count)).toBe(all.length);
+
+    // The two windows are disjoint and in the same order the whole set is —
+    // `order by name nulls last, id` is a TOTAL order, which is what makes a
+    // paged read safe at all.
+    expect([...pageOne, ...pageTwo].map((r) => r.id)).toEqual(
+      all.slice(0, 4).map((r) => r.id),
+    );
+  });
+
+  it("clamps a forged page size instead of honouring it", async () => {
+    // A `p_limit` of 100,000 is a memory request wearing a page size.
+    const rows = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_limit: 100_000,
+    });
+    expect(rows.length).toBeLessThanOrEqual(200);
+
+    // And zero does not produce an empty page that reads as "no leads".
+    const floored = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_limit: 0,
+    });
+    expect(floored).toHaveLength(1);
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* The mask                                                          */
+  /* ---------------------------------------------------------------- */
+
+  it("nulls the contact pair for a masked row, and keeps it for an unmasked one", async () => {
+    const masked = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_limit: 100,
+    });
+    expect(masked.length).toBeGreaterThan(0);
+    // SHARED was masked for this upload. The flag travels with the row so the
+    // panel can SAY so rather than render a gap.
+    expect(masked.every((r) => r.masked)).toBe(true);
+    expect(masked.every((r) => r.email === null && r.mobile === null)).toBe(
+      true,
+    );
+
+    const plain = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SOLO,
+      p_limit: 100,
+    });
+    expect(plain.every((r) => !r.masked)).toBe(true);
+    // An admin reading an unmasked source DOES get the contact detail — that is
+    // the whole difference masking makes.
+    expect(plain.some((r) => r.email !== null && r.mobile !== null)).toBe(true);
+  });
+
+  it("gives a team lead the rows and never a phone number", async () => {
+    const assigned = await service
+      .from("profiles")
+      .update({ team_lead_id: leadId })
+      .eq("id", repAId);
+    expect(assigned.error).toBeNull();
+
+    try {
+      const rows = await drill(lead, {
+        p_rep: repAId,
+        // SOLO is the UNMASKED source, so `l.masked` cannot be what hides this.
+        p_source: V2_SOLO,
+        p_limit: 100,
+      });
+
+      /*
+       * ⚠ 0079's STANDING GUARANTEE, HELD THROUGH THE DRILL-DOWN. CLAUDE.md:
+       * "see WHO works a source, see FIGURES only for the people you supervise,
+       * see a phone number NEVER". The rows are theirs to read — the names, the
+       * cities, every stage field — and the two contact columns are not.
+       *
+       * This is the one assertion in the block that encodes a POLICY rather
+       * than arithmetic, and it is the one to change if the client decides a
+       * supervisor should see contact detail: `v_admin` in `lead_rows()` is the
+       * single expression that does it.
+       */
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows.every((r) => r.email === null)).toBe(true);
+      expect(rows.every((r) => r.mobile === null)).toBe(true);
+      // …and they are NOT masked rows. The nulls are about the READER.
+      expect(rows.every((r) => !r.masked)).toBe(true);
+      expect(rows.every((r) => (r.name ?? "") !== "")).toBe(true);
+    } finally {
+      await service
+        .from("profiles")
+        .update({ team_lead_id: null })
+        .eq("id", repAId);
+    }
+  });
+
+  it("searches the MASKED contact pair, so a hidden value cannot be confirmed", async () => {
+    // The unmasked source: an admin can find a lead by its mobile.
+    const found = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SOLO,
+      p_q: "9111100005",
+      p_limit: 100,
+    });
+    expect(found.map((r) => r.name)).toEqual(["Solo Esha"]);
+
+    /*
+     * ⚠ AND THE MASKED ONE CANNOT BE. Searching `l.email` directly would make a
+     * masked row findable BY the value it is hiding — type the number, get the
+     * lead, read the name beside the blank. That is a disclosure oracle wearing
+     * a search box, so the predicate repeats the same `case` expression.
+     */
+    const hidden = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_q: "9111100001",
+      p_limit: 100,
+    });
+    expect(hidden).toHaveLength(0);
+
+    // The name still finds it, because a name is masked by nothing.
+    const byName = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_q: "Asha",
+      p_limit: 100,
+    });
+    expect(byName.map((r) => r.name)).toEqual(["Shared Asha"]);
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* The registration-date range                                       */
+  /* ---------------------------------------------------------------- */
+
+  it("reads a day-first date and excludes a cell it cannot read", async () => {
+    const rows = ours(
+      await grid(admin, {
+        p_sources: [V2_SHARED],
+        p_from: "2026-09-01",
+        p_to: "2026-09-30",
+      }),
+    ).filter((r) => r.rep_id === repAId);
+
+    expect(rows).toHaveLength(1);
+    /*
+     * Of SHARED's four: 05/09 and 15/09 are in September, 01/10 is not, and
+     * `#N/A` cannot be read at all. So two.
+     *
+     * ⚠ THE `#N/A` ROW IS EXCLUDED RATHER THAN KEPT, and that is a real,
+     * visible effect on a filtered total — which is why the screen prints how
+     * many rows a range dropped for being unreadable. The alternative, keeping
+     * them, would put a lead with no date in every month at once.
+     */
+    expect(rows[0].total).toBe(2);
+    expect(rows[0].approved).toBe(1);
+    expect(rows[0].pending).toBe(1);
+  });
+
+  it("reads 05/09/2026 as September and refuses an impossible date", async () => {
+    // The parser itself, at the boundary the day-first rule lives on. A
+    // month-first reading would make this 9 May.
+    const { data, error } = await admin.rpc("lead_registration_date", {
+      p_raw: "05/09/2026",
+    });
+    expect(error).toBeNull();
+    expect(data).toBe("2026-09-05");
+
+    // ⚠ REFUSED, NOT ROLLED. `to_date()` would answer 2026-03-03 here.
+    const impossible = await admin.rpc("lead_registration_date", {
+      p_raw: "31/02/2026",
+    });
+    expect(impossible.error).toBeNull();
+    expect(impossible.data).toBeNull();
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* Filters, threaded through both reads and the drill-down           */
+  /* ---------------------------------------------------------------- */
+
+  it("applies the same filters to the grid, the summary and the drill-down", async () => {
+    const filters = { p_sources: [V2_SHARED], p_programs: ["MBA"] };
+
+    const row = ours(await grid(admin, filters)).find(
+      (r) => r.rep_id === repAId,
+    );
+    expect(row).toBeDefined();
+    if (!row) return;
+    expect(row.total).toBe(2);
+
+    const figures = await summary(admin, filters);
+    // Two distinct leads, counted once even though two reps work the source.
+    expect(figures.total_leads).toBe(2);
+    expect(figures.multi_rep_leads).toBe(2);
+
+    /*
+     * ⚠ AND THE PANEL AGREES WITH THE CELL IT WAS OPENED FROM. A drill-down
+     * that ignored the report's filters would list all four of SHARED's leads
+     * under a figure of 2 — the panel would then print its own disagreement,
+     * which is better than silence and still a bug.
+     */
+    const rows = await drill(admin, {
+      ...filters,
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_limit: 100,
+    });
+    expect(rows).toHaveLength(row.total);
+    expect(Number(rows[0].total_count)).toBe(row.total);
+  });
+
+  it("treats an empty filter array as no filter rather than as match-nothing", async () => {
+    // `x = any('{}')` is false, so an empty array left to mean itself would
+    // blank the report — the same trap 0094's `p_reps` documents.
+    const unfiltered = ours(await grid(admin));
+    const empty = ours(
+      await grid(admin, { p_sources: [], p_programs: [], p_cities: [] }),
+    );
+    expect(empty).toHaveLength(unfiltered.length);
+    expect(empty.reduce((s, r) => s + r.total, 0)).toBe(
+      unfiltered.reduce((s, r) => s + r.total, 0),
+    );
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* The shape, as the data layer will read it                         */
+  /* ---------------------------------------------------------------- */
+
+  it("returns exactly the columns 0099 wrote, and no contact column in the counts", async () => {
+    const row = (await grid(admin))[0] as unknown as Record<string, unknown>;
+    expect(row).toBeDefined();
+    /*
+     * ⚠ THE NEGATIVE HALF IS THE POINT, as it is in 0079 §3b. A team lead is
+     * handed every row of this grid with no filtering above it, because there
+     * is nothing in the shape to filter. An `email` here would be a leak with
+     * no screen, action or policy anywhere in the way.
+     */
+    expect(Object.keys(row).sort()).toEqual([
+      "approved",
+      "both_verified",
+      "counsellor_statuses",
+      "email_verified",
+      "form_initiations",
+      "mobile_verified",
+      "not_verified",
+      "pending",
+      "rep_id",
+      "rep_name",
+      "source_name",
+      "total",
+      "verification_not_set",
+    ]);
+
+    const tiles = (await summary(admin)) as unknown as Record<string, unknown>;
+    expect(Object.keys(tiles).sort()).toEqual([
+      "admission",
+      "admission_available",
+      "approved",
+      "both_verified",
+      "email_verified",
+      "filter_options",
+      "mobile_verified",
+      "multi_rep_leads",
+      "not_verified",
+      "pending",
+      "reps",
+      "sources",
+      "total_leads",
+      "verification_not_set",
+    ]);
+  });
+
+  it("leaves 0079's report standing, so the live screen keeps working", async () => {
+    /*
+     * ⚠ 0099 IS MIGRATION-FIRST AND THIS IS WHAT MAKES IT SO. It must be
+     * applicable while the previous build is still deployed, and that build
+     * calls `leads_report()`. Dropping it in 0099 — the tidy-minded change —
+     * would take /leads/report down the moment the migration applied.
+     */
+    const old = await admin.rpc("leads_report");
+    expect(old.error).toBeNull();
+    const row = ((old.data ?? []) as Record<string, unknown>[])[0];
+    expect(row).toBeDefined();
+    expect(Object.keys(row).sort()).toEqual([
+      "admission",
+      "approved",
+      "pending",
+      "rep_id",
+      "rep_name",
+      "source_name",
+      "total",
+      "verified",
+    ]);
+  });
+});
