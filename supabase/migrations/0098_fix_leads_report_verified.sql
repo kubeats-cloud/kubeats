@@ -597,11 +597,60 @@ begin
     );
   end if;
 
-  if body not like '%l.payment_status ilike ''Payment Approved''%'
-     or body not like '%l.payment_status ilike ''Payment Pending''%' then
+  /*
+   *     ⚠ CORRECTED BY MIGRATION 0100, AND THIS PARAGRAPH IS THE RETRACTION.
+   *
+   *     This check used to read `not like '%ilike ''Payment Approved''%'`, and
+   *     it was WRONG in a way worth recording rather than quietly editing out:
+   *     0095 §F had already widened the split to
+   *     `ilike any (array['Payment Approved', 'Approved'])`, and §2 of THIS
+   *     file reverted that by copying "every other line" from 0082 - which
+   *     predates §F. So the assertion passed exactly when the regression was
+   *     present. An assertion written to stop this file touching the payment
+   *     split ended up certifying that it had.
+   *
+   *     0100 restores §F's arrays. The check now accepts EITHER spelling,
+   *     which is the property this section was actually reaching for: the
+   *     split must still be a bare-literal match on `payment_status` and must
+   *     not have been pointed at a third thing or at a wildcard.
+   *
+   *     ⚠ IT IS NOT POINTED AT THE ARRAY FORM ALONE, and that is not timidity.
+   *     §2 above writes the single literals, so a check for the arrays would
+   *     fire on the very body this same file created three lines earlier and
+   *     0098 would fail its own fresh apply. The ordering the guards allow is
+   *     0098 then 0100 - §1d refuses any body already naming MOBILE VERIFIED -
+   *     so this is only ever evaluated against 0098's own output, and 0100's
+   *     §4a is what asserts the arrays once they are there.
+   *
+   *     Precedent for editing a shipped migration this way: 0021, which is
+   *     comment-only and retracts the "DORMANT" notice 0017 wrote onto
+   *     `public.targets`. What a file DID is never rewritten; a claim that has
+   *     become false is corrected where the next reader will find it.
+   */
+  if not (
+       (body like '%l.payment_status ilike ''Payment Approved''%'
+        and body like '%l.payment_status ilike ''Payment Pending''%')
+       or (position('''Payment Approved'', ''Approved''' in body) > 0
+           and position('''Payment Pending'', ''Pending''' in body) > 0)
+     ) then
     problems := array_append(
       problems,
-      'leads_report''s payment split is no longer 0079''s two ilike literals - 0098 must not touch it; both match the export exactly'
+      'leads_report''s payment split is neither 0082''s two single ilike literals nor 0095 section F''s two arrays - 0098 must not touch it, and 0100 restores section F; a third form means somebody has edited it by hand'
+    );
+  end if;
+
+  -- And no wildcard, whichever of the two forms it is in. `%Approved%` would
+  -- count "Payment Not Approved" as approved - the opposite of the truth,
+  -- plausibly - and would break `approved <= total`, which is what makes the
+  -- screen's "Other" remainder a real figure.
+  -- position(), NOT like: percent signs meant to be literal are themselves
+  -- LIKE wildcards, so the obvious spelling matches the legitimate
+  -- `ilike 'Payment Approved'` and fails on a correct body. 0100 section 4b
+  -- records the failed apply that found this out.
+  if position('''%' in body) > 0 or position('%''' in body) > 0 then
+    problems := array_append(
+      problems,
+      'leads_report contains a wildcard pattern literal - a percent-wrapped payment pattern matches "Payment Not Approved" and breaks approved <= total'
     );
   end if;
 
