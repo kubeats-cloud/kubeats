@@ -198,6 +198,42 @@ export function formatClockTime(value: string | null | undefined): string {
 }
 
 /**
+ * The Asia/Kolkata calendar fields of an instant, as numbers.
+ *
+ * ⚠ NOT A FORMATTER, AND THAT IS WHY IT IS HERE RATHER THAN IN THE CALLER. The
+ * rule at the top of this file is that nothing else may decide what timezone a
+ * date is read in; it says nothing about what the reader does with the fields
+ * afterwards. The consolidated institute-activity .xlsx needs a real Excel
+ * DATE and a real Excel TIME rather than a string — a column a reader can sort,
+ * filter and subtract — and an Excel serial is arithmetic on the calendar
+ * fields, not wording. Asking `formatDate()` and parsing its output back into
+ * numbers would be the same conversion with a string in the middle of it.
+ *
+ * So: this is the one place the zone is read, exactly as every `format*` above
+ * reads it, and the serial arithmetic lives next to the writer that needs it.
+ *
+ * Returns null for anything unusable, like the formatters' "".
+ */
+export function istFields(value: string | Date | null | undefined): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+} | null {
+  const date = toDate(value);
+  if (!date) return null;
+  const { year, month, day, hour, minute } = fieldsOf(date);
+  return {
+    year: Number(year),
+    month,
+    day,
+    hour: Number(hour),
+    minute: Number(minute),
+  };
+}
+
+/**
  * What this app means by "today": the calendar day in Asia/Kolkata.
  *
  * THIS DEFINITION IS SHARED WITH THE DATABASE. `public.app_today()` (migration

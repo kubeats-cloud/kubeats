@@ -310,10 +310,13 @@ Concretely, and true as of Phase 9:
 ## Deployment ceiling
 
 **The client is on the Workers Paid plan: 10 MiB gzipped**, and this app is at
-**3579 KiB** — about 35% of the ceiling, re-measured when the Registered
-Institutes Report landed (it read 3551 KiB before it; the report's twenty-four
-column table, its four-sheet export and the multi-sheet .xlsx writer are the
-28 KiB between the two, and 3523 KiB was the figure at 0092). The plan change that this file spent
+**3580 KiB** — about 35% of the ceiling, re-measured when the rep's
+consolidated institute-activity report landed (it read 3579 KiB before it; the
+twenty-five column sheet, the three number formats and the autofilter are the
+1.4 KiB between the two). 3579 was the figure when the Registered Institutes
+Report landed, 3551 before it — the report's twenty-four column table, its
+four-sheet export and the multi-sheet .xlsx writer are those 28 KiB — and
+3523 KiB was the figure at 0092. The plan change that this file spent
 several phases recommending has happened, so **size is no longer a constraint on
 what may be added**, and the paragraph that used to sit here — 106 KiB spare,
 measure before adding a dependency, the campus picker costing 17 KiB — no longer
@@ -764,6 +767,97 @@ faster. See README for both.
   `pg_stat_user_indexes` recorded ZERO scans of it across all three functions at
   8,036 rows. Section 3 of that migration is the argument and §8o asserts the
   absence.
+
+- **The rep's Download Activity is ONE SHEET, ONE ROW PER INSTITUTE, and it
+  reads a different payload from the screen it sits on.** Migration 0103 adds
+  `reportRows` to `audit_rep_institute_activity()` — the client's twenty columns
+  plus the five the nine-column version carried — and `buildInstituteActivityExport()`
+  reads THAT for `view=rep`, never `model.rows`. The presence and admin sheets
+  still read `rows` and are untouched.
+
+  **It is the same function, deliberately, and 0083's header is still the
+  argument.** One function answers the fifty rows on screen, the paging, the "N
+  matching institutes" line, the SQL totals footer and the file; a second one
+  would be a second definition of "which institutes does this rep hold" and of
+  "which visits count". `p_institute` therefore narrows `registry`, which every
+  other CTE joins through, so one clause narrows all five — and it can only ever
+  NARROW, because `registered_by = v_me` sits above it in the same WHERE.
+
+  ⚠ **`reportRows` is behind `case when w.all_rows`, and that is a property of
+  the file rather than an intention.** It is 0083's own idiom for the `visits`
+  payload: a scalar subquery under a CASE is not evaluated when the branch is
+  not taken, so `/institutes` pays for none of the eleven new aggregates. The
+  only work the screen picks up is one extra `min()` in a CTE it already groups,
+  one extra column through `numbered`, and two on `registry` that `packed` never
+  reads. 0103 §4c asserts the guard is still there.
+
+  **"Registered + assigned" is one column.** Reassignment rewrites
+  `institutes.registered_by` (0062's trigger fires `on update of registered_by`),
+  so there is no second set to union in — `registered_by = v_me` IS both.
+
+  ⚠ **A colleague cannot put an arrival at your institute at all**, so
+  `member = v_me` on `ranged_plans` is belt to that rule's braces rather than the
+  only guard — `daily_plans` refuses a plan row at an institute owned by somebody
+  else. A FILED CALL is reachable, which is why every new CTE carries its own
+  clause and the integration suite asserts a colleague's call moves nothing.
+
+  **"Not Recorded" means a MISSING MEASUREMENT and never a zero.** A count of
+  nought visits is `0`; a check-in never made, a check-out that never happened
+  and a position nobody captured are absences. Two of the twenty columns are the
+  trap: **Total Visit Duration** of 0 is a sum that came to nothing, and
+  **Total Students Participated** of 0 is a count — neither is "Not Recorded".
+  The capital R is the client's spelling; the presence export keeps its own
+  lower-case "Not recorded" because nothing asked for that sheet to change.
+
+  **A captured position is the coordinates plus an area name, never the
+  institute's address.** Column 4 is the registered address and columns 9/12 are
+  where the phone stood; `location-display.ts`'s header is why substituting one
+  for the other is not a cosmetic choice.
+
+  **Duration sums COMPLETED visits only** — the CTE is predicated on a check-out
+  existing, so an arrival still open contributes nothing rather than zero
+  minutes, and `plan_visit_minutes()` (0014) is the one definition of the
+  arithmetic. **First Check-in is the earliest arrival in range and Last
+  Check-out the latest departure in range**; Last Visit Date is the latest
+  ARRIVAL, which differs from the check-out's day exactly when the final visit is
+  still open.
+
+  **Last Activity Purpose and Last Remarks read visits AND calls**, because
+  column 6 counts calls — a rep whose last touch was a phone call would otherwise
+  be reported under a visit from three weeks earlier. A call declares `'Call'`
+  (0064: "a call has one activity"). **A call is not a table**: it is
+  `follow_up_tasks` with `kind = 'call'`, `status_set_to` and `reported_at` set,
+  dated in Asia/Kolkata — 0064's predicate copied rather than rewritten, so two
+  reports that both count calls cannot disagree about what one IS.
+
+- ⚠ **`xlsx.ts` HAS NUMBER FORMATS NOW, AND THE CONDITIONAL IS THE WHOLE
+  PROMISE.** "dates as serial numbers" and "number formats" were on that
+  module's deliberately-not list and came off it together, the way "multiple
+  sheets" did: the report above is specified with sortable date, time and
+  duration columns under an autofilter, and a filter over strings sorts "1 Sep"
+  above "2 Aug" and cannot subtract one time from another.
+
+  **`styles.xml` is a package part**, so three extra `numFmt` entries would have
+  changed the ZIP of EVERY export in the app — and `activity-grid-bands.test.ts`
+  pins an exact SHA-256 precisely to catch a change that was meant to be
+  additive and was not. So `stylesXml(withFormats)` writes the original
+  two-style sheet character for character when no sheet in the workbook carries
+  a formatted cell, and `xlsx-formats.test.ts` is what keeps that honest. Same
+  for `<autoFilter>`: absent when unset.
+
+  Three formats, three things to know. `[h]:mm` rather than `h:mm`, so 27 hours
+  reads 27:00 and not 03:00. Style indexes are FORMAT-then-WEIGHT (2–4 plain,
+  5–7 in the header band) so a Total row's duration keeps its own row's look.
+  And `<autoFilter>` goes AFTER `sheetData` and BEFORE `mergeCells` — out of
+  order, Excel refuses the whole FILE rather than ignoring the element.
+
+  **`istFields()` in dates.ts is not a formatter**, which is why it may exist
+  beside the `format*` functions: an Excel serial is arithmetic on the
+  Asia/Kolkata calendar fields, not wording, and asking `formatDate()` and
+  parsing its output back into numbers would be the same conversion with a
+  string in the middle. The epoch offset is right from 1 March 1900 onwards,
+  which is where Excel's own count rejoins the real calendar; nothing this app
+  can produce is earlier.
 
 - **The app and its schema ship separately, and something has to watch the gap.**
   `npm run check:schema` asks a database which column-bearing migrations it

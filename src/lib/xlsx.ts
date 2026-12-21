@@ -17,11 +17,20 @@
  * widths. That is a few hundred lines with no dependency, no advisory to track,
  * and no bundle cost worth measuring.
  *
- * WHAT THIS DELIBERATELY DOES NOT DO: formulas, dates as serial numbers, number
- * formats, colours, charts, reading. Every one of those is a reason to reach for
- * a real library instead, and if a second export ever needs one, replacing this
- * module is the right move — `buildWorkbook` and `buildWorkbookSheets` are the
- * only exported surface, so the swap is contained to this file and its tests.
+ * WHAT THIS DELIBERATELY DOES NOT DO: formulas, colours, charts, reading. Every
+ * one of those is a reason to reach for a real library instead, and if a second
+ * export ever needs one, replacing this module is the right move —
+ * `buildWorkbook` and `buildWorkbookSheets` are the only exported surface, so
+ * the swap is contained to this file and its tests.
+ *
+ * ⚠ "dates as serial numbers" AND "number formats" WERE ON THAT LIST AND CAME
+ * OFF IT TOGETHER, the way "multiple sheets" did below. The consolidated
+ * institute-activity report is specified with sortable date, time and duration
+ * columns under an autofilter, and a filter over strings sorts "1 Sep" above
+ * "2 Aug" and cannot subtract one time from another. What went in is three
+ * `numFmt` entries, six `cellXfs` and one `<autoFilter>` element — see
+ * `CellFormat` and `SheetAutoFilter` — not a formatting engine, and a sheet
+ * that uses none of them still emits byte-identical output.
  *
  * ⚠ "multiple sheets" WAS ON THAT LIST AND CAME OFF IT. It was out of scope
  * because nothing needed it — every export in the app was one grid — and the
@@ -43,6 +52,75 @@
 
 export type CellValue = string | number | null;
 
+/**
+ * The three number formats this writer knows, and no more.
+ *
+ * ⚠ "number formats" WAS ON THE DELIBERATELY-NOT LIST ABOVE AND CAME OFF IT,
+ * for the same kind of reason "multiple sheets" did: the consolidated
+ * institute-activity report is specified with sortable date, time and duration
+ * columns and an autofilter over the header, and a filter on a column of
+ * strings sorts "1 Sep" before "2 Aug" and cannot subtract one from another.
+ * Three formats is not a formatting engine — it is three `numFmt` entries and
+ * three more `cellXfs` — and every sheet that uses none of them emits
+ * byte-identical output, which is what the existing suites compare.
+ *
+ *   date      a whole day            "22 Dec 2026"
+ *   time      a time of day          "14:15"
+ *   duration  elapsed time, summable "[h]:mm", so 27 hours reads 27:00
+ *
+ * The VALUE is an Excel serial — days since 1899-12-30 for a date, a fraction
+ * of a day for a time or a duration — because that is what makes the cell a
+ * real date rather than a picture of one. `excelDateSerial` and
+ * `excelDayFraction` below are the only two conversions, so no caller has to
+ * know the epoch.
+ */
+export type CellFormat = "date" | "time" | "duration";
+
+/** A cell carrying a real Excel date/time/duration rather than its wording. */
+export interface FormattedCell {
+  /** Excel serial: whole days for a date, a fraction of a day otherwise. */
+  value: number;
+  format: CellFormat;
+}
+
+/**
+ * What a sheet row may hold.
+ *
+ * A WIDENING, so every existing builder — all of which return `CellValue[][]` —
+ * still satisfies `SheetSpec` unchanged.
+ */
+export type SheetCell = CellValue | FormattedCell;
+
+function isFormatted(value: SheetCell): value is FormattedCell {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as FormattedCell).value === "number" &&
+    typeof (value as FormattedCell).format === "string"
+  );
+}
+
+/**
+ * Excel's day number for a calendar date.
+ *
+ * The epoch is 1899-12-30, not 1900-01-01: Excel believes 1900 was a leap year
+ * and the two-day offset is the standard way of cancelling that out. Computed
+ * from UTC so it is a pure count of days and cannot depend on where it runs —
+ * the fields handed in are already Asia/Kolkata's, which is `istFields()`'s job.
+ */
+export function excelDateSerial(
+  year: number,
+  month: number,
+  day: number,
+): number {
+  return Date.UTC(year, month - 1, day) / 86_400_000 + 25_569;
+}
+
+/** A time of day, or an elapsed span, as Excel's fraction of a 24-hour day. */
+export function excelDayFraction(minutes: number): number {
+  return minutes / 1440;
+}
+
 export interface SheetMerge {
   /** Zero-based, inclusive on both ends. */
   row: number;
@@ -51,11 +129,35 @@ export interface SheetMerge {
   colSpan: number;
 }
 
+/**
+ * The header row's sort/filter dropdowns, as an inclusive cell range.
+ *
+ * ⚠ IT MUST NOT COVER A TOTAL ROW. Excel filters every row inside the ref, so a
+ * Total row included here is hidden by any filter the reader applies and summed
+ * into whatever is left when they sort. Hence explicit bounds rather than "the
+ * whole grid": the caller says header row through last BODY row.
+ */
+export interface SheetAutoFilter {
+  /** Zero-based, inclusive. `fromRow` is the header row itself. */
+  fromRow: number;
+  toRow: number;
+  fromCol: number;
+  toCol: number;
+}
+
 export interface SheetSpec {
   name: string;
   /** Row-major grid. Short rows are padded; nothing is trimmed. */
-  rows: CellValue[][];
+  rows: SheetCell[][];
   merges?: SheetMerge[];
+  /**
+   * Sort/filter dropdowns on a header row.
+   *
+   * ⚠ ADDITIVE, AND ABSENT MEANS BYTE-IDENTICAL OUTPUT — the same promise
+   * `freezeCols` makes below, and for the same reason: two existing exports are
+   * compared by their bytes rather than by being opened.
+   */
+  autoFilter?: SheetAutoFilter;
   /** Zero-based row indexes to render bold. */
   boldRows?: number[];
   /** Column widths in Excel's character units, by column index. */
@@ -134,6 +236,17 @@ function sheetName(name: string): string {
   return (cleaned || "Sheet1").slice(0, 31);
 }
 
+/**
+ * Which `cellXfs` entry renders a formatted cell.
+ *
+ * Indexes 0 and 1 are the plain and header-band styles every existing sheet
+ * uses and must not move — see STYLES_XML.
+ */
+function styleIndexFor(format: CellFormat, isBold: boolean): number {
+  const base = format === "date" ? 2 : format === "time" ? 3 : 4;
+  return isBold ? base + 3 : base;
+}
+
 function sheetXml(spec: SheetSpec): string {
   const bold = new Set(spec.boldRows ?? []);
   const width = spec.rows.reduce((max, row) => Math.max(max, row.length), 0);
@@ -150,10 +263,25 @@ function sheetXml(spec: SheetSpec): string {
 
   const rows = spec.rows
     .map((row, r) => {
-      const style = bold.has(r) ? ' s="1"' : "";
+      const isBold = bold.has(r);
+      const style = isBold ? ' s="1"' : "";
       const cells = [];
       for (let c = 0; c < width; c += 1) {
         const value = row[c];
+        if (isFormatted(value)) {
+          /*
+           * The formatted styles are indexed FORMAT-then-WEIGHT (see
+           * STYLES_XML), so a Total row keeps the header band's bold fill on
+           * its duration cell instead of dropping back to a plain one — the
+           * row would otherwise read as two different kinds of cell.
+           */
+          cells.push(
+            `<c r="${cellRef(r, c)}" s="${styleIndexFor(value.format, isBold)}"><v>${
+              Number.isFinite(value.value) ? value.value : 0
+            }</v></c>`,
+          );
+          continue;
+        }
         if (value === null || value === undefined || value === "") {
           // Still emitted when styled, so a merged header band is filled edge
           // to edge rather than showing the fill breaking at the second cell.
@@ -226,25 +354,82 @@ function sheetXml(spec: SheetSpec): string {
     ? `<sheetViews><sheetView workbookViewId="0">${pane}</sheetView></sheetViews>`
     : "";
 
+  /*
+   * ⚠ ORDER IS PART OF THE SCHEMA. `autoFilter` comes AFTER `sheetData` and
+   * BEFORE `mergeCells` in CT_Worksheet's sequence; out of order, Excel refuses
+   * the whole file rather than ignoring the element. Absent when unset, so
+   * every existing sheet's XML is unchanged character for character.
+   */
+  const filter = spec.autoFilter
+    ? `<autoFilter ref="${cellRef(spec.autoFilter.fromRow, spec.autoFilter.fromCol)}:${cellRef(
+        spec.autoFilter.toRow,
+        spec.autoFilter.toCol,
+      )}"/>`
+    : "";
+
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${freeze}${cols}<sheetData>${rows}</sheetData>${mergeXml}</worksheet>`;
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${freeze}${cols}<sheetData>${rows}</sheetData>${filter}${mergeXml}</worksheet>`;
 }
 
 /**
- * Two styles: plain, and bold-centred-with-a-fill for the header bands.
+ * Eight styles: plain, bold-centred-with-a-fill for the header bands, and the
+ * three number formats in both weights.
  *
- * Index 0 is the default Excel expects to exist; index 1 is what `boldRows`
- * selects. Anything more belongs in a real library.
+ * ⚠ INDEXES 0 AND 1 MUST NOT MOVE. Every sheet in the app refers to them —
+ * 0 implicitly (an unstyled cell) and 1 through `boldRows` — and they are
+ * written here exactly as they were before the formats were added, so a sheet
+ * that uses no formatted cell produces the same `styles.xml` it always did.
+ * 2–4 are date/time/duration; 5–7 are the same three with the header band's
+ * font and fill, for a Total row. `styleIndexFor` is the only thing that knows
+ * the arithmetic.
+ *
+ * The custom `numFmt` ids start at 164 because everything below that is
+ * reserved for Excel's own built-ins. `[h]:mm` rather than `h:mm` for the
+ * duration: the brackets stop the hours wrapping at 24, so eleven visits
+ * totalling 27 hours reads "27:00" and not "03:00".
  */
-const STYLES_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+const PLAIN_XF = `<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>`;
+const HEADER_XF = `<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>`;
+
+/** Indexes 2-7: date/time/duration, plain then in the header band's weight. */
+const FORMAT_XFS = [164, 165, 166]
+  .map(
+    (id) =>
+      `<xf numFmtId="${id}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`,
+  )
+  .concat(
+    [164, 165, 166].map(
+      (id) =>
+        `<xf numFmtId="${id}" fontId="1" fillId="2" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1"/>`,
+    ),
+  )
+  .join("");
+
+const NUM_FMTS = `<numFmts count="3"><numFmt numFmtId="164" formatCode="d mmm yyyy"/><numFmt numFmtId="165" formatCode="hh:mm"/><numFmt numFmtId="166" formatCode="[h]:mm"/></numFmts>`;
+
+/**
+ * ⚠ THE FORMAT STYLES ARE ONLY WRITTEN WHEN A SHEET ACTUALLY USES ONE, and
+ * that conditional is the whole of the byte-identity promise this module makes.
+ *
+ * `styles.xml` is a package part, so three extra `numFmt` entries would have
+ * changed the ZIP of EVERY export in the app — including the Activity grid,
+ * whose suite pins an exact SHA-256 specifically to catch "we added a column
+ * and nudged something else". Nudging a part it does not use is exactly that
+ * kind of nudge, and re-baselining the hash would have spent a real guarantee
+ * on a file that does not need the formats. So a workbook with no formatted
+ * cell emits the two-style sheet it always did, character for character.
+ */
+function stylesXml(withFormats: boolean): string {
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>
+${withFormats ? `${NUM_FMTS}\n` : ""}<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>
 <fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFEFF1F5"/><bgColor indexed="64"/></patternFill></fill></fills>
 <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf></cellXfs>
+<cellXfs count="${withFormats ? 8 : 2}">${PLAIN_XF}${HEADER_XF}${withFormats ? FORMAT_XFS : ""}</cellXfs>
 <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>`;
+}
 
 /* ------------------------------------------------------------------ */
 /* ZIP                                                                 */
@@ -411,8 +596,9 @@ export function buildWorkbook(spec: SheetSpec): Uint8Array {
  * on the part names — about thirty lines. The module header's argument about
  * CVE-2023-30533, the frozen npm copy and the portability rule is unchanged.
  *
- * ⚠ ONE STYLES PART AND ONE SHARED NOTHING. Every sheet reuses `STYLES_XML`'s
- * two cell formats (plain and bold) and inline strings, so there is no shared
+ * ⚠ ONE STYLES PART AND ONE SHARED NOTHING. Every sheet reuses the same cell
+ * formats — plain and bold, plus the three number formats when any sheet in the
+ * workbook carries one — and inline strings, so there is no shared
  * string table to keep in step across sheets — which is the part of multi-sheet
  * .xlsx that is genuinely fiddly and which this writer does not have because it
  * never had a shared string table at all.
@@ -494,7 +680,16 @@ ${sheetRels}
 <Relationship Id="${stylesRel}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 </Relationships>`),
     },
-    { name: "xl/styles.xml", bytes: encoder.encode(STYLES_XML) },
+    {
+      name: "xl/styles.xml",
+      // Decided by the sheets actually handed in — see `stylesXml()` for why
+      // that conditional is load-bearing rather than tidy.
+      bytes: encoder.encode(
+        stylesXml(
+          specs.some((spec) => spec.rows.some((row) => row.some(isFormatted))),
+        ),
+      ),
+    },
     ...specs.map((spec, index) => ({
       name: `xl/worksheets/sheet${index + 1}.xml`,
       bytes: encoder.encode(sheetXml(spec)),

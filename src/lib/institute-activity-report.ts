@@ -51,6 +51,8 @@ export interface InstituteActivityModel {
   visits: StatusActivityVisit[];
   statuses: StatusColumn[];
   visitCount: number;
+  /** Export-only consolidated report: one row per institute (0103). */
+  reportRows: RepActivityReportRow[];
 }
 /**
  * The rep report reads its own RPC. It takes NO member id: the function derives
@@ -78,6 +80,67 @@ export interface InstituteActivityQuery {
   search?: string;
   /** Ask the RPC for every matching row (`p_page = 0`) instead of one page. */
   allRows?: boolean;
+  /**
+   * One institute, by id, instead of all of them — the Download Activity
+   * control's "this institute only" (migration 0103's `p_institute`).
+   *
+   * ⚠ IN SQL, FOR 0083's REASON. It narrows `registry`, which every other CTE
+   * in the function joins through, so the rows, the paging, the SQL totals and
+   * the consolidated export are narrowed by one clause rather than four. It can
+   * only ever NARROW: `registered_by = v_me` sits above it in the same WHERE,
+   * so naming another rep's institute id returns nothing rather than anything.
+   *
+   * Validated as a uuid here and typed `uuid` in SQL, so a malformed id is a
+   * refusal from this function rather than a 400 from PostgREST.
+   */
+  institute?: string;
+}
+
+/**
+ * One institute's row in the consolidated Download Activity report.
+ *
+ * ⚠ EXPORT ONLY. The RPC returns `reportRows` as `[]` for every paged call, so
+ * this is empty unless `allRows` was asked for. Coordinates arrive raw and are
+ * turned into area names by the same `place_cache` join every other location on
+ * a screen goes through — see `areasFor`/`cellFor`.
+ */
+export interface RepActivityReportRow {
+  id: string;
+  name: string;
+  type: string;
+  city: string | null;
+  area: string | null;
+  state: string | null;
+  address: string | null;
+  pincode: string | null;
+  status: string | null;
+  repName: string | null;
+  totalVisits: number;
+  totalCalls: number;
+  firstVisitDate: string | null;
+  firstCheckinAt: string | null;
+  /** Resolved from the captured coordinates; null when nobody looked it up. */
+  firstCheckinArea: string | null;
+  firstCheckinLat: number | null;
+  firstCheckinLng: number | null;
+  lastVisitDate: string | null;
+  lastCheckoutAt: string | null;
+  lastCheckoutArea: string | null;
+  lastCheckoutLat: number | null;
+  lastCheckoutLng: number | null;
+  durationMinutes: number;
+  sessionsCompleted: number;
+  campusVisitsCompleted: number;
+  studentsParticipated: number;
+  lastPurpose: string | null;
+  nextFollowUpDate: string | null;
+  lastRemarks: string | null;
+  /** Carried from the nine-column export this report replaces. */
+  openTotal: number;
+  closedTotal: number;
+  followUpsOwned: number;
+  followUpsPending: number;
+  meetingsCompleted: number;
 }
 export interface InstituteStatusActivityQuery {
   range?: PipelineRange;
@@ -121,10 +184,16 @@ interface SqlTotals {
   totalActivities: number; meetingsCompleted: number;
   followUpsOwned: number; followUpsPending: number; totalVisits: number;
 }
+/** 0103's payload as SQL sends it: coordinates, not area names. */
+type SqlReportRow = Omit<
+  RepActivityReportRow,
+  "firstCheckinArea" | "lastCheckoutArea"
+>;
 interface SqlRepResult {
   rows: SqlRow[];
   statuses?: StatusColumn[];
   visits?: SqlStatusVisit[];
+  reportRows?: SqlReportRow[];
   visitCount?: number | null;
   total: number;
   page: number;
@@ -155,7 +224,10 @@ export async function getInstituteActivityModel(query: InstituteActivityQuery = 
   {ok: true; model: InstituteActivityModel} | {ok: false; error: string}
 > {
   const parsed = pipelineRangeSchema.safeParse(query.range ?? {});
-  if (!parsed.success) {
+  // Same shape of guard the admin twin below applies to its member/campus ids:
+  // a malformed institute id is refused here rather than sent to PostgREST,
+  // which would answer 22P02 in a sentence no reader could act on.
+  if (!parsed.success || (query.institute && !UUID.test(query.institute))) {
     return {ok: false, error: 'That activity filter is not valid.'};
   }
   const range = parsed.data;
@@ -181,6 +253,9 @@ export async function getInstituteActivityModel(query: InstituteActivityQuery = 
     // `coalesce(trim(p_search),'') = ''` short-circuit, so this is identical to
     // omitting it and there is no second code path to keep in step.
     p_search: search,
+    // 0103. Null means "all of this rep's institutes", which is every existing
+    // caller's answer, so the parameter being present changes nothing for them.
+    p_institute: query.institute || null,
   });
   if (error || !data) {
     logError('institute-activity:rep-sql', error ?? 'Missing aggregate');
@@ -206,6 +281,26 @@ export async function getInstituteActivityModel(query: InstituteActivityQuery = 
     ...visit,
     location: visitAreaAt(checkinLat,checkinLng),
   }));
+  /*
+   * 0103's consolidated rows. Two positions per institute — the FIRST arrival
+   * and the LAST departure — looked up in ONE query through the shared place
+   * cache, like every other location the app prints. A miss is ordinary (nobody
+   * has opened that square yet) and stays null, so the sheet can say so rather
+   * than inventing a name; the coordinates it prints beside it were always the
+   * actual record.
+   */
+  const sqlReportRows = allRows ? (result.reportRows ?? []) : [];
+  const reportAreas = await areasFor(sqlReportRows.flatMap((row) => [
+    {latitude: row.firstCheckinLat, longitude: row.firstCheckinLng},
+    {latitude: row.lastCheckoutLat, longitude: row.lastCheckoutLng},
+  ]));
+  const reportAreaAt = (lat: number | null, lng: number | null) =>
+    lat === null || lng === null ? null : reportAreas.get(cellFor(lat,lng)) ?? null;
+  const reportRows: RepActivityReportRow[] = sqlReportRows.map((row) => ({
+    ...row,
+    firstCheckinArea: reportAreaAt(row.firstCheckinLat,row.firstCheckinLng),
+    lastCheckoutArea: reportAreaAt(row.lastCheckoutLat,row.lastCheckoutLng),
+  }));
   const {meeting,session,campus_visit,olympiad,application,admission,
     totalActivities,meetingsCompleted,followUpsOwned,followUpsPending,totalVisits} = result.totals;
   return {ok: true, model: {rows,range,search,sort,rangeActive: rangeIsActive(range),
@@ -213,7 +308,8 @@ export async function getInstituteActivityModel(query: InstituteActivityQuery = 
       totalActivities,meetingsCompleted,followUpsOwned,followUpsPending,totalVisits},
     totalInstitutes: result.total, page: result.page, pages: result.pages,
     reconciliationFailed: result.reconciliationFailed,
-    visits, statuses: result.statuses ?? [], visitCount: result.visitCount ?? visits.length}};
+    visits, statuses: result.statuses ?? [], visitCount: result.visitCount ?? visits.length,
+    reportRows}};
 }
 
 /**

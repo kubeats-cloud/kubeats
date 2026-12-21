@@ -28,6 +28,11 @@ import { getCurrentUser } from "@/lib/auth";
  *     rep-only. The SQL behind them takes NO rep id; it derives the member
  *     from auth.uid(), so a forged URL cannot widen the file.
  *
+ * `view=rep` is the consolidated institute-wise activity report: one sheet, one
+ * row per institute, the client's twenty columns plus the five the nine-column
+ * version carried. `&institute=<uuid>` narrows it to one of the rep's own
+ * institutes; absent means all of them.
+ *
  * EVERY VIEW REQUIRES A COMPLETE RANGE OF AT MOST 31 DAYS. The check happens
  * here before any query and again inside the RPC, so neither a crafted URL nor
  * a future caller can build a wider file. Nothing is assembled in the browser.
@@ -115,6 +120,21 @@ export async function GET(request: NextRequest) {
          * model's.
          */
         search: params.get("q") ?? undefined,
+        /*
+         * ONE INSTITUTE, OR ALL OF THE REP'S (§4 of the brief).
+         *
+         * ⚠ NOT A SCOPE. It narrows and can only narrow: the RPC applies it
+         * inside a registry that is already `registered_by = auth.uid()`, so
+         * another rep's institute id selects nothing rather than something, and
+         * a rep cannot widen their own file by editing this URL any more than
+         * they could by editing `member` — which this route still refuses to
+         * forward at all. Absent means every institute they hold, which is
+         * every call made before 0103.
+         *
+         * Shape-checked in the model (`UUID.test`) and typed `uuid` in SQL, so
+         * a malformed id is a sentence rather than a PostgREST 22P02.
+         */
+        institute: params.get("institute") ?? undefined,
         view,
       })
     : await buildInstituteStatusActivityExport({

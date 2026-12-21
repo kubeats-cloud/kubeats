@@ -14,7 +14,7 @@ import {
   type FieldActivityDetailRow,
   type FieldActivityRow,
 } from "@/lib/field-activity-report";
-import { buildWorkbook, type CellValue } from "@/lib/xlsx";
+import { buildWorkbook, type CellValue, type SheetCell } from "@/lib/xlsx";
 
 /**
  * Pass 3's pure half: the two Excel sheets, the panel's row shaping, and the
@@ -102,7 +102,10 @@ const MODEL = buildFieldActivityModel(
   "2026-12-03",
 );
 
-const cellAt = (rows: CellValue[][], r: number, c: number) => rows[r]?.[c];
+// `SheetCell`, not `CellValue`: a sheet row may now carry a formatted
+// date/time/duration cell. None of this grid's do, so every assertion below
+// is unchanged — the helper just reads the wider type the spec declares.
+const cellAt = (rows: SheetCell[][], r: number, c: number) => rows[r]?.[c];
 
 /* -------------------------------------------------------------------------- */
 /* Step D — freezeCols                                                         */

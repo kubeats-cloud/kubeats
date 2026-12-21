@@ -20,20 +20,31 @@ import { DownloadButton } from "@/components/report/export-excel";
  * download is capped at 31 days, and the sentence explaining that comes from
  * `repActivityExportRangeProblem()` — the same function the route uses — so the
  * button cannot be enabled for a range the server would refuse.
+ *
+ * THE INSTITUTE PICKER IS A NARROWING AND NOTHING MORE. It offers the rep's own
+ * institutes — the very rows the table beside it is showing — and sends the
+ * chosen id as `&institute=`, which migration 0103 applies INSIDE a registry
+ * that is already `registered_by = auth.uid()`. "All institutes" is the
+ * parameter absent, never a sentinel, so the default download is byte for byte
+ * the request this control has always made.
  */
 export function DownloadActivity({
   start: initialStart,
   end: initialEnd,
   sort,
+  institutes = [],
 }: {
   /** The range the control mounts with: the table's range, or this month. */
   start: string;
   end: string;
   /** The table's sort, so the file's rows are in the same order. */
   sort?: { key: string; dir: "asc" | "desc" };
+  /** The rep's own institutes, for the one-institute option. */
+  institutes?: readonly { id: string; name: string }[];
 }) {
   const [start, setStart] = useState(initialStart);
   const [end, setEnd] = useState(initialEnd);
+  const [institute, setInstitute] = useState("");
   const [open, setOpen] = useState(false);
 
   const problem = repActivityExportRangeProblem(start, end);
@@ -48,6 +59,9 @@ export function DownloadActivity({
     params.set("sort", sort.key);
     params.set("dir", sort.dir);
   }
+  // Absent for "all institutes": the route reads a missing parameter as every
+  // institute the rep holds, which is what every download did before this.
+  if (institute) params.set("institute", institute);
   const href = `/api/export/institute-activity?${params.toString()}`;
 
   if (!open) {
@@ -69,7 +83,8 @@ export function DownloadActivity({
       <CardContent className="space-y-3 pt-6">
         <p className="text-sm font-medium">Download Activity (Excel)</p>
         <p className="text-muted-foreground text-xs">
-          Your institutes&apos; activity counted over the dates below.
+          One row per institute — visits, calls, time on site, sessions and what
+          is owed next — counted over the dates below.
         </p>
 
         <div className="flex flex-wrap gap-3">
@@ -94,6 +109,31 @@ export function DownloadActivity({
             />
           </div>
         </div>
+
+        {/*
+          * One institute or all of them. A NATIVE select rather than the shadcn
+          * one: a rep can hold several hundred institutes, and the platform
+          * control gets the phone's own scrollable picker and its type-ahead
+          * for free, which a styled listbox of that length does not.
+          */}
+        {institutes.length > 0 && (
+          <div className="space-y-2">
+            <Label htmlFor="rep-export-institute">Institute</Label>
+            <select
+              id="rep-export-institute"
+              className="border-input bg-card ring-offset-background focus-visible:ring-ring h-11 w-full rounded-md border px-3 text-sm focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none"
+              value={institute}
+              onChange={(event) => setInstitute(event.target.value)}
+            >
+              <option value="">All my institutes</option>
+              {institutes.map((row) => (
+                <option key={row.id} value={row.id}>
+                  {row.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         {problem && <p className="text-danger text-xs">{problem}</p>}
 

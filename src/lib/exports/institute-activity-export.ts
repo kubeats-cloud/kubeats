@@ -1,11 +1,20 @@
 import "server-only";
 
-import { buildWorkbook, type CellValue, type SheetSpec } from "@/lib/xlsx";
+import {
+  buildWorkbook,
+  excelDateSerial,
+  excelDayFraction,
+  type CellFormat,
+  type CellValue,
+  type SheetCell,
+  type SheetSpec,
+} from "@/lib/xlsx";
 import {
   getInstituteActivityModel,
   getInstituteStatusActivityModel,
   type InstituteActivityQuery,
   type InstituteStatusActivityQuery,
+  type RepActivityReportRow,
 } from "@/lib/institute-activity-report";
 import type {
   InstituteActivityRow,
@@ -19,10 +28,16 @@ import {
   openClosedTotals,
   sumInstituteActivityRows,
 } from "@/lib/institute-activity-counts";
-import { TYPE_LABELS } from "@/lib/validation/institute";
+import { TYPE_LABELS, type InstituteType } from "@/lib/validation/institute";
 import { activityLabel } from "@/lib/activities";
-import { formatClockTime, formatDate, formatDateTime, formatTime } from "@/lib/dates";
-import { formatArea } from "@/lib/location-display";
+import {
+  formatClockTime,
+  formatDate,
+  formatDateTime,
+  formatTime,
+  istFields,
+} from "@/lib/dates";
+import { formatArea, formatCoordinates, hasArea } from "@/lib/location-display";
 import { formatDuration, visitMinutes } from "@/lib/validation/checkin";
 
 /**
@@ -218,48 +233,264 @@ export function instituteActivitySheetRows(
   return [header, ...body, total];
 }
 
-export function repInstituteSheetRows(
-  rows: readonly InstituteActivityRow[],
-): CellValue[][] {
-  const totals = sumInstituteActivityRows(rows);
-  return [
-    [
-      "Institute",
-      "Type",
-      "Location",
-      "Status",
-      "Open",
-      "Closed",
-      "Follow-ups owned",
-      "Follow-ups pending",
-      "Meetings completed",
-    ],
-    ...rows.map((row) => {
-      const oc = openClosedTotals(row);
-      return [
-        row.name,
-        TYPE_LABELS[row.type],
-        [row.area, row.city, row.state].filter(Boolean).join(", ") || "—",
-        row.status ?? "No status yet",
-        oc.open,
-        oc.closed,
-        row.followUpsOwned,
-        row.followUpsPending,
-        row.meetingsCompleted,
-      ];
-    }),
-    [
-      "Total",
-      "",
-      "",
-      "",
-      totals.open,
-      totals.closed,
-      rows.reduce((n, r) => n + r.followUpsOwned, 0),
-      rows.reduce((n, r) => n + r.followUpsPending, 0),
-      totals.meetingsCompleted,
-    ],
+/**
+ * "Not Recorded", and it means exactly one thing.
+ *
+ * ⚠ A MISSING MEASUREMENT, NEVER A ZERO. A count of nought visits is the number
+ * 0 and is written as 0; a check-in that was never made, a check-out that never
+ * happened and a position nobody captured are absences, and printing 0 or a
+ * blank for those would read as a measurement that came out low. The brief
+ * spells it with a capital R, so that is what this is — the presence export
+ * above keeps its own "Not recorded" because it is a different sheet and
+ * nothing asked for it to change.
+ */
+export const NOT_RECORDED = "Not Recorded";
+
+/** The registered address as one cell: the institute's own, not a position. */
+function registeredAddress(row: RepActivityReportRow): string {
+  const parts = [row.address, row.area, row.city, row.state, row.pincode]
+    .map((part) => part?.trim())
+    .filter((part): part is string => Boolean(part));
+  return parts.length > 0 ? parts.join(", ") : NOT_RECORDED;
+}
+
+/**
+ * A captured GPS position as the words a reader gets: the area name when the
+ * place cache knows one, and the coordinates, which are the actual record.
+ *
+ * ⚠ NEVER THE INSTITUTE'S ADDRESS. That is column 4 and it describes a building
+ * on a form; this describes the ground the phone was standing on, and
+ * substituting one for the other turns "the rep was here" into "the rep said
+ * they were here" — see the header of `location-display.ts`, which is why these
+ * take numbers and a cached label and not an institute.
+ */
+function capturedLocation(
+  area: string | null,
+  latitude: number | null,
+  longitude: number | null,
+): string {
+  const coords = formatCoordinates(latitude, longitude);
+  if (!coords) return NOT_RECORDED;
+  return hasArea(area) ? `${formatArea(area)} (${coords})` : coords;
+}
+
+/** An IST calendar date as a real Excel date, or the honest absence. */
+function dateCell(value: string | null): SheetCell {
+  const fields = istFields(value);
+  if (!fields) return NOT_RECORDED;
+  return {
+    value: excelDateSerial(fields.year, fields.month, fields.day),
+    format: "date",
+  };
+}
+
+/** The IST time of day of an instant, as a real Excel time. */
+function timeCell(value: string | null): SheetCell {
+  const fields = istFields(value);
+  if (!fields) return NOT_RECORDED;
+  return {
+    value: excelDayFraction(fields.hour * 60 + fields.minute),
+    format: "time",
+  };
+}
+
+/**
+ * Minutes on site as a real Excel duration.
+ *
+ * ZERO IS A NUMBER HERE, not an absence: an institute with no completed visit
+ * in the range genuinely accrued no time, and the column is a sum. It is the
+ * check-in, the check-out and the position that go missing, not a total.
+ */
+function durationCell(minutes: number): SheetCell {
+  return { value: excelDayFraction(minutes), format: "duration" };
+}
+
+/**
+ * The consolidated institute-wise activity report: ONE ROW PER INSTITUTE.
+ *
+ * THE FIRST TWENTY COLUMNS ARE THE CLIENT'S, IN THEIR ORDER. The five after
+ * them are what the nine-column export this replaces already said — Open,
+ * Closed, the two follow-up counts and Meetings completed — carried rather than
+ * dropped, because a rep who has been downloading this file for months should
+ * not find a number gone. Institute, Type, Location and Status were four of
+ * that nine and are columns 2, 3, 4 and 17 of the twenty, so nothing is said
+ * twice.
+ *
+ * ⚠ THE ROWS ARE THE RPC's, IN THE RPC's ORDER, and nothing is summed, counted
+ * or filtered here. Every figure arrives aggregated in SQL under the rep's own
+ * `registered_by = v_me` / `member = v_me` scoping (migration 0103), so this
+ * function decides WORDING and nothing else — which is what keeps the file and
+ * the table on screen from being able to disagree.
+ *
+ * The Total row sums the file's own body, not the RPC's totals, so the number
+ * at the foot is an independent check on the numbers above it — the same stance
+ * `statusActivitySheetRows` takes.
+ */
+export function repActivityReportSheetRows(
+  rows: readonly RepActivityReportRow[],
+): SheetCell[][] {
+  const header: CellValue[] = [
+    "Representative Name",
+    "Institute Name",
+    "Institute Type",
+    "Institute Location",
+    "Total Visits",
+    "Total Calls",
+    "First Visit Date",
+    "First Check-in Time",
+    "First Check-in Location",
+    "Last Visit Date",
+    "Last Check-out Time",
+    "Last Check-out Location",
+    "Total Visit Duration",
+    "Total Sessions Conducted",
+    "Total Campus Visits",
+    "Total Students Participated",
+    "Current Institute Status",
+    "Last Activity Purpose",
+    "Next Follow-up Date",
+    "Last Remarks",
+    // Carried from the export this replaces.
+    "Open",
+    "Closed",
+    "Follow-ups owned",
+    "Follow-ups pending",
+    "Meetings completed",
   ];
+
+  const body: SheetCell[][] = rows.map((row) => [
+    row.repName ?? NOT_RECORDED,
+    row.name,
+    TYPE_LABELS[row.type as InstituteType] ?? row.type,
+    registeredAddress(row),
+    row.totalVisits,
+    row.totalCalls,
+    dateCell(row.firstVisitDate),
+    timeCell(row.firstCheckinAt),
+    capturedLocation(
+      row.firstCheckinArea,
+      row.firstCheckinLat,
+      row.firstCheckinLng,
+    ),
+    dateCell(row.lastVisitDate),
+    timeCell(row.lastCheckoutAt),
+    capturedLocation(
+      row.lastCheckoutArea,
+      row.lastCheckoutLat,
+      row.lastCheckoutLng,
+    ),
+    durationCell(row.durationMinutes),
+    row.sessionsCompleted,
+    row.campusVisitsCompleted,
+    row.studentsParticipated,
+    row.status ?? "No status yet",
+    row.lastPurpose ?? NOT_RECORDED,
+    dateCell(row.nextFollowUpDate),
+    row.lastRemarks ?? NOT_RECORDED,
+    row.openTotal,
+    row.closedTotal,
+    row.followUpsOwned,
+    row.followUpsPending,
+    row.meetingsCompleted,
+  ]);
+
+  const sum = (pick: (row: RepActivityReportRow) => number) =>
+    rows.reduce((n, row) => n + pick(row), 0);
+
+  const total: SheetCell[] = [
+    "Total",
+    null,
+    null,
+    null,
+    sum((row) => row.totalVisits),
+    sum((row) => row.totalCalls),
+    // Columns 7-12 are a single institute's first and last moments; there is no
+    // such thing as the first check-in of a whole report, so these stay blank
+    // rather than carrying a date that would read like one.
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    durationCell(sum((row) => row.durationMinutes)),
+    sum((row) => row.sessionsCompleted),
+    sum((row) => row.campusVisitsCompleted),
+    sum((row) => row.studentsParticipated),
+    null,
+    null,
+    null,
+    null,
+    sum((row) => row.openTotal),
+    sum((row) => row.closedTotal),
+    sum((row) => row.followUpsOwned),
+    sum((row) => row.followUpsPending),
+    sum((row) => row.meetingsCompleted),
+  ];
+
+  return [header, ...body, total];
+}
+
+/**
+ * The consolidated report's sheet: §6's four requirements, and nothing else.
+ *
+ * ⚠ THE AUTOFILTER STOPS ONE ROW SHORT OF THE GRID, on purpose. The last row is
+ * the Total, and a filter whose range includes it hides it the moment a reader
+ * narrows anything and sorts it in among the institutes. `fromRow: 0` is the
+ * header row itself, which is what carries the dropdowns.
+ *
+ * `freezeCols: 2` was not asked for and is here for the same reason the Daily
+ * Field Activity grid has it: twenty-five columns is wider than any screen, and
+ * a reader scrolled to Last Remarks has otherwise lost which institute the row
+ * belongs to. Two columns, so the rep's name and the institute's both stay.
+ */
+function repReportSheetFor(rows: SheetCell[][]): SheetSpec {
+  const lastRow = rows.length - 1;
+  const lastCol = (rows[0]?.length ?? 1) - 1;
+  return {
+    name: "Institute activity",
+    rows,
+    boldRows: [0, lastRow],
+    freezeRows: 1,
+    freezeCols: 2,
+    autoFilter: { fromRow: 0, toRow: Math.max(0, lastRow - 1), fromCol: 0, toCol: lastCol },
+    widths: autoFitWidths(rows),
+  };
+}
+
+/**
+ * Column widths from the content, clamped.
+ *
+ * "Auto-fit" in a file nobody opens to measure is the longest cell in the
+ * column plus a little, held between a floor that keeps a header readable and a
+ * ceiling that stops one long remark pushing every other column off the screen.
+ * A formatted cell contributes the width of what Excel will RENDER, not of the
+ * serial underneath it, which is why the three formats carry nominal widths.
+ */
+const FORMAT_WIDTHS: Record<CellFormat, number> = {
+  date: 12,
+  time: 8,
+  duration: 10,
+};
+
+export function autoFitWidths(
+  rows: readonly SheetCell[][],
+  { min = 10, max = 44 }: { min?: number; max?: number } = {},
+): number[] {
+  const columns = rows.reduce((n, row) => Math.max(n, row.length), 0);
+  return Array.from({ length: columns }, (_, c) => {
+    let longest = 0;
+    for (const row of rows) {
+      const cell = row[c];
+      if (cell === null || cell === undefined) continue;
+      const length =
+        typeof cell === "object"
+          ? FORMAT_WIDTHS[cell.format]
+          : String(cell).length;
+      if (length > longest) longest = length;
+    }
+    return Math.min(max, Math.max(min, longest + 2));
+  });
 }
 
 export function presenceSheetRows(
@@ -346,15 +577,32 @@ export async function buildInstituteActivityExport(
   });
   if (!result.ok) return { ok: false, error: result.error };
 
+  /*
+   * ⚠ THE REP VIEW READS `reportRows`, NOT `rows`, AND THAT IS THE WHOLE
+   * ENHANCEMENT. Both come out of the same call to the same function at
+   * `p_page = 0` under the same `registered_by = v_me` scoping; the
+   * consolidated payload simply carries the eleven figures the paged one has no
+   * reason to. `rows` still feeds the presence and admin sheets unchanged.
+   */
+  if (query.view === "rep") {
+    const dataRows = repActivityReportSheetRows(result.model.reportRows);
+    const bytes = buildWorkbook(repReportSheetFor(dataRows));
+    const { from, to } = result.model.range;
+    const stamp = from || to ? `${from ?? "start"}_${to ?? "end"}` : "all";
+    return {
+      ok: true,
+      filename: `institute-activity-${stamp}.xlsx`,
+      bytes,
+    };
+  }
+
   const dataRows =
-    query.view === "rep"
-      ? repInstituteSheetRows(result.model.rows)
-      : query.view === "presence"
-        ? presenceSheetRows(result.model.rows)
-        : instituteActivitySheetRows(
-            result.model.rows,
-            result.model.totals.byActivity,
-          );
+    query.view === "presence"
+      ? presenceSheetRows(result.model.rows)
+      : instituteActivitySheetRows(
+          result.model.rows,
+          result.model.totals.byActivity,
+        );
   const bytes = buildWorkbook(sheetFor(dataRows));
   const { from, to } = result.model.range;
   const stamp = from || to ? `${from ?? "start"}_${to ?? "end"}` : "all";

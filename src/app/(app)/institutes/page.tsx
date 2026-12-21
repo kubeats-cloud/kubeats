@@ -34,6 +34,7 @@ import { ActivityPages } from '@/components/report/activity-pages';
 import { ActivityFilters } from '@/components/report/activity-filters';
 import { InstituteStatusActivityTable } from '@/components/report/institute-status-activity-table';
 import { defaultExportRange } from "@/lib/validation/export";
+import { listInstitutesForPicker } from "@/lib/visits";
 
 export const metadata = { title: "Institutes" };
 
@@ -185,6 +186,18 @@ export default async function InstitutesPage(props: PageProps<"/institutes">) {
           sort: repActivitySort,
         })
       : null;
+  /*
+   * The names behind the download's "one institute" option. Only for a rep —
+   * nobody else sees that control — and only when there is a report to download
+   * at all, so a broken range costs no extra query.
+   */
+  const repInstitutePicker =
+    isRep && !repRangeError
+      ? (await listInstitutesForPicker()).map((row) => ({
+          id: row.id,
+          name: row.name,
+        }))
+      : [];
   /*
    * The rep's download follows the table's range when it has both ends, and
    * otherwise opens on this month. It always offers BOTH ends: the 31-day cap
@@ -382,6 +395,19 @@ export default async function InstitutesPage(props: PageProps<"/institutes">) {
               start={activityDownloadRange.start}
               end={activityDownloadRange.end}
               sort={repActivitySort}
+              /*
+               * The rep's own institutes, for the one-institute download.
+               *
+               * ⚠ NOT `repActivityResult.model.rows`, WHICH IS ONE PAGE. That
+               * model is read at the screen's page size of fifty, so a rep
+               * holding more would have been offered the first fifty and no
+               * way to pick the rest — a picker that is quietly incomplete is
+               * worse than none. `listInstitutesForPicker()` is the SAME read
+               * Log Visit's planner uses, scoped by the same
+               * `institutes_select` policy as the download itself, so the
+               * picker cannot offer an institute the file would refuse.
+               */
+              institutes={repInstitutePicker}
             />
           </div>
 
