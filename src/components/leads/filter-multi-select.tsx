@@ -73,6 +73,26 @@ export interface FilterMultiSelectProps {
   options: string[];
   selected: string[];
   onChange: (next: string[]) => void;
+  /**
+   * Offer Select all / Deselect all above the list.
+   *
+   * ⚠ OPT-IN, AND OFF FOR EVERY EXISTING CALLER. The leads report's twelve
+   * filters are unchanged down to the markup — adding a pair of buttons to a
+   * panel that is twelve triggers tall would cost two rows of height on every
+   * one of them, which is the reason this control deliberately shipped with
+   * `Clear` alone. The Registered Institutes Report asks for the pair by name
+   * (its section 6: "checkboxes + Select All / Deselect All where applicable"),
+   * and its filters include State, City and Area, where "all of them" is a
+   * genuine thing to want.
+   *
+   * ⚠ SELECT ALL RESPECTS THE SEARCH; DESELECT ALL DOES NOT. That asymmetry is
+   * `option-search-controls.tsx`'s and the argument is the same: "Select all"
+   * beside an active search can only honestly mean the rows on screen, because
+   * the rows that are not on screen are not what the reader is looking at —
+   * whereas a deselect that left ticks on options filtered out of view would
+   * leave a selection the reader cannot see and did not ask to keep.
+   */
+  selectAll?: boolean;
 }
 
 /**
@@ -169,6 +189,23 @@ function useShell({ options, selected, onChange, idPrefix }: ShellProps) {
     setOpen(true);
   }, []);
 
+  /**
+   * Tick everything currently VISIBLE, keeping what is already ticked.
+   *
+   * Re-derived from `options` rather than from `filtered`, so the order in the
+   * URL stays the order in the list — the same rule `toggle` follows and the
+   * same reason: two readers who select all under the same search then get the
+   * same URL.
+   */
+  const selectAllVisible = React.useCallback(() => {
+    const next = new Set(selected);
+    for (const option of filtered) next.add(option);
+    onChange(options.filter((value) => next.has(value)));
+  }, [filtered, onChange, options, selected]);
+
+  /** Clear the lot, search or no search. See `selectAll`'s note on the prop. */
+  const deselectAll = React.useCallback(() => onChange([]), [onChange]);
+
   const listboxId = `${idPrefix}-listbox`;
   const searchable = options.length >= SEARCHABLE_FROM;
 
@@ -181,9 +218,59 @@ function useShell({ options, selected, onChange, idPrefix }: ShellProps) {
     filtered,
     chosen,
     toggle,
+    selectAllVisible,
+    deselectAll,
     listboxId,
     searchable,
   };
+}
+
+/**
+ * Select all / Deselect all.
+ *
+ * ⚠ BOTH ARE ALWAYS RENDERED AND DISABLED RATHER THAN ABSENT when they would do
+ * nothing. A control that appears and disappears as the reader types moves the
+ * row under their thumb — and these sit at the top of a list they are about to
+ * tap down, which is the worst place for something that shifts.
+ * `OptionSearchControls` makes the same call for the same reason.
+ */
+function SelectAllRow({
+  filtered,
+  chosen,
+  selected,
+  onSelectAll,
+  onDeselectAll,
+}: {
+  filtered: string[];
+  chosen: Set<string>;
+  selected: string[];
+  onSelectAll: () => void;
+  onDeselectAll: () => void;
+}) {
+  const allVisibleChosen =
+    filtered.length > 0 && filtered.every((option) => chosen.has(option));
+  return (
+    <div className="flex gap-2 px-1 pb-1">
+      <Button
+        type="button"
+        variant="outline"
+        className="h-9 flex-1 text-xs"
+        disabled={filtered.length === 0 || allVisibleChosen}
+        onClick={onSelectAll}
+      >
+        Select all
+      </Button>
+      <Button
+        type="button"
+        variant="outline"
+        className="h-9 flex-1 text-xs"
+        disabled={selected.length === 0}
+        onClick={onDeselectAll}
+      >
+        Deselect all
+      </Button>
+    </div>
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -420,6 +507,15 @@ function MultiSelectPopover(props: ShellProps) {
             />
           </div>
         )}
+        {props.selectAll && (
+          <SelectAllRow
+            filtered={shell.filtered}
+            chosen={shell.chosen}
+            selected={selected}
+            onSelectAll={shell.selectAllVisible}
+            onDeselectAll={shell.deselectAll}
+          />
+        )}
         <OptionList
           listboxId={shell.listboxId}
           label={label}
@@ -499,6 +595,17 @@ function MultiSelectSheet(props: ShellProps) {
               query={shell.query}
               setQuery={shell.setQuery}
               label={label}
+            />
+          </div>
+        )}
+        {props.selectAll && (
+          <div className="px-3 pt-2">
+            <SelectAllRow
+              filtered={shell.filtered}
+              chosen={shell.chosen}
+              selected={selected}
+              onSelectAll={shell.selectAllVisible}
+              onDeselectAll={shell.deselectAll}
             />
           </div>
         )}

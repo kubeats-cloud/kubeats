@@ -310,9 +310,10 @@ Concretely, and true as of Phase 9:
 ## Deployment ceiling
 
 **The client is on the Workers Paid plan: 10 MiB gzipped**, and this app is at
-**3551 KiB** — about 35% of the ceiling, re-measured when the bulk upload moved
-off the Worker (it read 3523 KiB at 0092; the browser Supabase client now rides
-in the Manage-leads chunk, which is the 28 KiB). The plan change that this file spent
+**3579 KiB** — about 35% of the ceiling, re-measured when the Registered
+Institutes Report landed (it read 3551 KiB before it; the report's twenty-four
+column table, its four-sheet export and the multi-sheet .xlsx writer are the
+28 KiB between the two, and 3523 KiB was the figure at 0092). The plan change that this file spent
 several phases recommending has happened, so **size is no longer a constraint on
 what may be added**, and the paragraph that used to sit here — 106 KiB spare,
 measure before adding a dependency, the campus picker costing 17 KiB — no longer
@@ -694,6 +695,75 @@ faster. See README for both.
   once per uploaded row on this exact path. `leads_source_fk` does fire per row
   and stays: it is a real foreign key, it predates all of this, and removing it
   would trade a correctness guarantee for about a second.
+
+- **The Registered Institutes Report scopes by OWNER, once, and then joins.**
+  `institutes_select` is `using (public.supervises(registered_by))` (0042), so
+  "which institutes may this person read" is a question about the owner — and
+  asking it per institute row is migration 0097 §4's bug in a new place: a
+  SECURITY DEFINER call that reads `profiles` on every call, once per ROW.
+  Migration 0102's three functions therefore take the DISTINCT OWNERS of the
+  live institutes in one pass, call `supervises()` once per owner, and hash-join
+  the institutes against that. **Measured, on the development database inflated
+  to 8,036 live institutes across 56 owners: the naive shape is 865 ms and this
+  is 235 ms**, and the gap grows with the registry while the right-hand figure
+  does not. ⚠ At the registry's CURRENT size (196 institutes, 56 owners) the
+  per-owner shape is slightly SLOWER — 25 ms against 20 ms — because at 3.5
+  institutes per owner the extra CTE materialisation costs more than the 140
+  calls it saves. It is the scaling that is being bought.
+
+  **A REP is in scope here, which is the opposite of the leads report.**
+  `leads_report_v2()` carries `and not public.is_rep()` because a lead has no
+  owner; an institute has one, so a rep sees their own and 0102 §8g asserts the
+  exclusion has not been copied back in. The route is therefore deliberately
+  absent from `STAFF_PATHS` and from `STAFF_PATTERNS`, whose one entry is
+  anchored at `/institutes/report` and does not reach
+  `/institutes/registered-institutes`.
+
+  **`supervises(null)` is false, so UNASSIGNED needs a clause of its own.** An
+  institute loses its owner when the rep's profile is deleted; without the
+  explicit `(v_admin or s.rep_id is not null)` the client's Total Unassigned
+  card and the Unassigned summary row would both be a structural zero. A team
+  lead and a rep correctly see none: an unowned institute is on nobody's team.
+
+  ⚠ **A missing Class 12 count is NULL and must never be summed as a zero.**
+  `institute_class12_total()` is the one place that distinction is made, and
+  `sum()` over it is NULL for a set in which nobody recorded a count — which is
+  why the card prints "Not Provided" rather than a confident 0, and why 0102 §8h
+  refuses to apply if the function is ever `coalesce`d. The stored data cannot
+  tell a ticked-and-blank stream from a counted zero (`instituteFormDataToInput`
+  writes 0 for both), so the honest distinction is the one the data carries: no
+  numeric value recorded at all → NULL; one or more → their sum. On screen a
+  null reads "Not Provided"; in the .xlsx it is a BLANK, because "Not Provided"
+  in a numeric column is text that stops Excel summing it.
+
+  **Board and Other Board are one `boards` array split in TypeScript.** There is
+  no `other_board` column — the form offers `BOARD_OPTIONS` as toggles and
+  appends free text to the same `text[]` — so `registered_institute_rows()`
+  returns the array RAW and `splitBoards()` does the rest. Spelling the five
+  board names in SQL would be a second copy of that vocabulary, which is the
+  drift 0010's and 0024's assertion blocks exist to stop.
+
+  **Campus means two different things on the two tables, and both are right.**
+  0062 lets an admin reassign an institute to a rep on any campus and never
+  moves `institutes.campus_id`, so after a cross-campus reassignment the
+  institute stays where it sits while its owner sits elsewhere. The main table's
+  Campus column is the INSTITUTE's; the Representative-Wise Summary's is the
+  REP's. The note under that table says so, because a reader comparing the two
+  would otherwise find a disagreement and no explanation.
+
+  **"Registered By" is the ORIGINAL registrar and is not the assigned rep once an
+  institute has moved.** Reassignment rewrites `registered_by` (FO025), so the
+  only record of the original is the first `from_rep` in
+  `institute_reassignment_history` (0058). `reassigned` travels beside it so the
+  two columns agreeing is not ambiguous between "never moved" and "moved back".
+
+  ⚠ **0102 ADDS NO INDEX, and that is a measurement.** It originally created
+  `institutes_report_name_idx` by analogy with 0099's `leads_name_idx`; the
+  analogy was wrong twice. The paged read's ORDER BY is a CASE pair over a
+  whitelisted sort key, so an index on `(name, id)` can never be its path, and
+  `pg_stat_user_indexes` recorded ZERO scans of it across all three functions at
+  8,036 rows. Section 3 of that migration is the argument and §8o asserts the
+  absence.
 
 - **The app and its schema ship separately, and something has to watch the gap.**
   `npm run check:schema` asks a database which column-bearing migrations it

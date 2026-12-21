@@ -100,7 +100,32 @@ export interface RepFilterSelectProps {
   onChange: (next: string[]) => void;
   /** The trigger's id, so the filter bar's `<Label>` can point at it. */
   id?: string;
+  /**
+   * What the options ARE, for the trigger's wording and both accessible names.
+   *
+   * ⚠ ADDITIVE, AND THE DEFAULT IS THE WORDING THIS CONTROL SHIPPED WITH, so
+   * `/activity`'s Daily Field Activity filter is unchanged down to the string.
+   *
+   * ⚠ WHY A NOUN AND NOT A SECOND COMPONENT. The Registered Institutes Report
+   * needs this exact control three times — Campus, Team Lead and Representative
+   * — and all three are ID-KEYED for the reason this file's header gives at
+   * length: two people called Priya Sharma, and two campuses that truncate to
+   * the same label, are both ordinary, and a string-keyed list would give either
+   * pair one `key`, one tick and one `aria-selected`. Copying this file twice to
+   * change one word is how three controls end up with three different empty
+   * states; widening `FilterMultiSelect` to take ids is the thing
+   * `rep-filter-select.test.ts` exists to forbid. A noun is the smallest change
+   * that serves all three.
+   *
+   * ⚠ IT IS NOT A LABEL FOR THE FIELD. The filter bar still renders its own
+   * `<Label>` above the trigger; this is what the trigger SAYS when nothing is
+   * ticked ("All Campuses") and what a screen reader hears.
+   */
+  noun?: { singular: string; plural: string };
 }
+
+/** The wording this control shipped with, and what every caller gets by default. */
+export const REP_NOUN = { singular: "Representative", plural: "Representatives" };
 
 /* ------------------------------------------------------------------ */
 /* The pure half — exported so it can be TESTED rather than grepped     */
@@ -133,13 +158,18 @@ export interface RepFilterSelectProps {
 export function summariseReps(
   options: readonly RepFilterOption[],
   selected: readonly string[],
+  /*
+   * Defaulted to this control's original wording, so every existing call site
+   * and every existing assertion is unchanged. See `RepFilterSelectProps.noun`.
+   */
+  noun: { singular: string; plural: string } = REP_NOUN,
 ): string {
-  if (selected.length === 0) return "All Representatives";
+  if (selected.length === 0) return `All ${noun.plural}`;
   if (selected.length === 1) {
     const only = options.find((rep) => rep.id === selected[0]);
-    return only ? only.name || UNNAMED : "1 Representative Selected";
+    return only ? only.name || UNNAMED : `1 ${noun.singular} Selected`;
   }
-  return `${selected.length} Representatives Selected`;
+  return `${selected.length} ${noun.plural} Selected`;
 }
 
 /**
@@ -317,6 +347,7 @@ function Trigger({
   open,
   summary,
   count,
+  noun,
   className,
   ...rest
 }: React.ComponentProps<"button"> & {
@@ -324,6 +355,7 @@ function Trigger({
   open: boolean;
   summary: string;
   count: number;
+  noun: { singular: string; plural: string };
 }) {
   return (
     <Button
@@ -340,7 +372,9 @@ function Trigger({
        * the whole of that.
        */
       aria-label={
-        count === 0 ? "Representative, all" : `Representative, ${count} selected`
+        count === 0
+          ? `${noun.singular}, all`
+          : `${noun.singular}, ${count} selected`
       }
       className={cn(
         "h-10 w-full justify-between font-normal",
@@ -371,6 +405,7 @@ function RepList({
   visible,
   chosen,
   toggle,
+  noun,
   className,
 }: {
   listboxId: string;
@@ -378,13 +413,14 @@ function RepList({
   chosen: Set<string>;
   toggle: (id: string) => void;
   className?: string;
+  noun: { singular: string; plural: string };
 }) {
   return (
     <ul
       id={listboxId}
       role="listbox"
       aria-multiselectable
-      aria-label="Representatives"
+      aria-label={noun.plural}
       className={cn("overflow-y-auto", visible.length === 0 && "hidden", className)}
     >
       {visible.map((rep) => {
@@ -473,9 +509,9 @@ function ClearButton({
 /* ------------------------------------------------------------------ */
 
 function RepFilterPopover(props: ShellProps) {
-  const { options, selected, id } = props;
+  const { options, selected, id, noun = REP_NOUN } = props;
   const shell = useShell(props);
-  const summary = summariseReps(options, selected);
+  const summary = summariseReps(options, selected, noun);
 
   return (
     <Popover
@@ -489,6 +525,7 @@ function RepFilterPopover(props: ShellProps) {
           open={shell.open}
           summary={summary}
           count={selected.length}
+          noun={noun}
         />
       </PopoverTrigger>
       <PopoverContent
@@ -506,7 +543,7 @@ function RepFilterPopover(props: ShellProps) {
         {shell.search.searchable && (
           <div className="mb-2">
             <OptionSearchControls
-              label="representatives"
+              label={noun.plural.toLowerCase()}
               listId={shell.listboxId}
               query={shell.search.query}
               setQuery={shell.search.setQuery}
@@ -523,6 +560,7 @@ function RepFilterPopover(props: ShellProps) {
           visible={shell.search.visible}
           chosen={shell.chosen}
           toggle={shell.toggle}
+          noun={noun}
           className="max-h-72"
         />
         {shell.search.visible.length === 0 && (
@@ -546,9 +584,9 @@ function RepFilterPopover(props: ShellProps) {
 }
 
 function RepFilterSheet(props: ShellProps) {
-  const { options, selected, id } = props;
+  const { options, selected, id, noun = REP_NOUN } = props;
   const shell = useShell(props);
-  const summary = summariseReps(options, selected);
+  const summary = summariseReps(options, selected, noun);
 
   return (
     <Sheet
@@ -562,6 +600,7 @@ function RepFilterSheet(props: ShellProps) {
           open={shell.open}
           summary={summary}
           count={selected.length}
+          noun={noun}
         />
       </SheetTrigger>
       <SheetContent
@@ -582,16 +621,16 @@ function RepFilterSheet(props: ShellProps) {
         onOpenAutoFocus={(event) => event.preventDefault()}
       >
         <SheetHeader className="pb-2">
-          <SheetTitle>Representative</SheetTitle>
+          <SheetTitle>{noun.singular}</SheetTitle>
           <SheetDescription className="sr-only">
-            Choose any number of representatives. With none chosen the report
-            covers all of them.
+            Choose any number of {noun.plural.toLowerCase()}. With none chosen
+            the report covers all of them.
           </SheetDescription>
         </SheetHeader>
         {shell.search.searchable && (
           <div className="px-4">
             <OptionSearchControls
-              label="representatives"
+              label={noun.plural.toLowerCase()}
               listId={shell.listboxId}
               query={shell.search.query}
               setQuery={shell.search.setQuery}
@@ -608,6 +647,7 @@ function RepFilterSheet(props: ShellProps) {
             visible={shell.search.visible}
             chosen={shell.chosen}
             toggle={shell.toggle}
+            noun={noun}
             className="h-full"
           />
           {shell.search.visible.length === 0 && (

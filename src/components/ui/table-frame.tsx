@@ -58,6 +58,7 @@ export function TableFrame({
   framed = true,
   className,
   maxHeight,
+  stickyWidths,
 }: {
   children: React.ReactNode;
   /** Header surface. Matches the tint the table used before the frame existed. */
@@ -76,6 +77,39 @@ export function TableFrame({
   className?: string;
   /** Override the default max-height, as the (currently unused) compact grid does. */
   maxHeight?: string;
+  /**
+   * Override the two frozen columns' widths.
+   *
+   * ⚠ ADDITIVE, AND ABSENT MEANS NO INLINE STYLE AT ALL — every existing table
+   * renders exactly the markup it did, so the shared 7rem/10rem and 4rem/6rem
+   * steps in globals.css still decide for all of them.
+   *
+   * ⚠ IT EXISTS BECAUSE ONE TABLE'S TWO FROZEN COLUMNS ARE THE WRONG WAY ROUND
+   * FOR THE DEFAULTS. Those were sized for Daily Field Activity, whose first
+   * column is a rep's NAME (wide) and whose second is Total Meetings (narrow).
+   * The Registered Institutes Report's first column is Sr. No. and its second is
+   * the Institute Name, so the wide one is SECOND — and with the defaults the
+   * name would be frozen into 6rem while a serial number sat in 10rem.
+   *
+   * ⚠ INLINE STYLE RATHER THAN A CLASS, DELIBERATELY. An arbitrary-property
+   * utility (`[--tf-col-2-w:14rem]`) would work only as long as Tailwind's
+   * `utilities` layer stays after `components`, which is a fact about cascade
+   * layers that nothing in this repo asserts and that a reader debugging an
+   * overlapping column would have no reason to suspect. A `style` attribute
+   * beats every layer unconditionally.
+   *
+   * ⚠ SO USE A RESPONSIVE VALUE, NOT A FIXED ONE. Inline style cannot carry a
+   * media query, and the defaults it replaces ARE responsive for a good reason —
+   * the note in globals.css records that 10rem + 6rem ate 256px of a 390px
+   * viewport. `min()` / `clamp()` in the value is how to keep that: pass
+   * `min(14rem, 42vw)` rather than `14rem`.
+   *
+   * `--tf-col-2-left` is NOT settable here and must not become so: globals.css
+   * derives it from `--tf-col-1-w` precisely so the second column's offset and
+   * the first column's width cannot disagree, which is the bug that produced
+   * overlapping columns before the variables existed.
+   */
+  stickyWidths?: { first?: string; second?: string };
 }) {
   return (
     <div
@@ -95,9 +129,31 @@ export function TableFrame({
       data-sticky-columns={
         stickyFirstColumn && stickySecondColumn ? "2" : undefined
       }
-      style={maxHeight ? { maxHeight } : undefined}
+      /*
+        Built as one object so a table can set a max-height, the frozen widths,
+        both, or neither — and so `undefined` is still passed when it sets
+        nothing, which is what keeps every existing table's DOM unchanged.
+      */
+      style={frameStyle({ maxHeight, stickyWidths })}
     >
       {children}
     </div>
   );
+}
+
+/** The inline style, or `undefined` when there is nothing to set. */
+function frameStyle({
+  maxHeight,
+  stickyWidths,
+}: {
+  maxHeight?: string;
+  stickyWidths?: { first?: string; second?: string };
+}): React.CSSProperties | undefined {
+  const style: Record<string, string> = {};
+  if (maxHeight) style.maxHeight = maxHeight;
+  if (stickyWidths?.first) style["--tf-col-1-w"] = stickyWidths.first;
+  if (stickyWidths?.second) style["--tf-col-2-w"] = stickyWidths.second;
+  return Object.keys(style).length > 0
+    ? (style as React.CSSProperties)
+    : undefined;
 }

@@ -225,6 +225,32 @@ export default async function InstitutesPage(props: PageProps<"/institutes">) {
                 </Link>
               </Button>
             )}
+            {/*
+              ⚠ THE REGISTERED INSTITUTES REPORT'S ROUTE FOR A REP AND A TEAM
+              LEAD, AND THE REASON IT IS HERE RATHER THAN ONLY ON
+              /activity.
+              The client places that report under Admin → Activity & Reports,
+              and it IS linked from there — but `/activity` is staff-only, and
+              the report's own section 10 asks for a REPRESENTATIVE to see their
+              own assigned institutes. A screen somebody is entitled to and
+              cannot navigate to is not delivered for them, so the registry —
+              which is where a rep already goes to look at their institutes —
+              carries the other door. Both links point at one route; migration
+              0102 is what decides which rows each reader gets.
+
+              Not a nav tab: a bar entry has to earn its place in a
+              thumb-reachable bar, and this is a report a rep reads occasionally
+              rather than a screen they work from. Same call `/materials/manage`
+              and `/data` are placed by.
+            */}
+            {!activityView && (
+              <Button asChild variant="outline" className="h-11">
+                <Link href="/institutes/registered-institutes">
+                  <TableIcon className="size-4" aria-hidden />
+                  Registered Institutes Report
+                </Link>
+              </Button>
+            )}
             <Button asChild className="h-11">
               <Link href="/institutes/new">
                 <PlusIcon className="size-4" aria-hidden />

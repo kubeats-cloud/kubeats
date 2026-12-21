@@ -17,11 +17,21 @@
  * widths. That is a few hundred lines with no dependency, no advisory to track,
  * and no bundle cost worth measuring.
  *
- * WHAT THIS DELIBERATELY DOES NOT DO: formulas, multiple sheets, dates as
- * serial numbers, number formats, colours, charts, reading. Every one of those
- * is a reason to reach for a real library instead, and if a second export ever
- * needs one, replacing this module is the right move — `buildWorkbook` is the
+ * WHAT THIS DELIBERATELY DOES NOT DO: formulas, dates as serial numbers, number
+ * formats, colours, charts, reading. Every one of those is a reason to reach for
+ * a real library instead, and if a second export ever needs one, replacing this
+ * module is the right move — `buildWorkbook` and `buildWorkbookSheets` are the
  * only exported surface, so the swap is contained to this file and its tests.
+ *
+ * ⚠ "multiple sheets" WAS ON THAT LIST AND CAME OFF IT. It was out of scope
+ * because nothing needed it — every export in the app was one grid — and the
+ * Registered Institutes Report's download is specified as one workbook with
+ * four. `buildWorkbookSheets` is that addition and its own header carries the
+ * argument; `buildWorkbook` is now its n=1 case and emits byte-identical output,
+ * which two existing suites compare rather than take on trust. Nothing else on
+ * the list has moved, and none of it is a reason to add SheetJS: the whole
+ * addition is a `<sheets>` list, one relationship and one content-type Override
+ * per sheet.
  *
  * STORED, NOT DEFLATED. A .xlsx is a ZIP, and this writes every entry with
  * method 0 (store). Compression would need zlib or CompressionStream — one is
@@ -365,10 +375,90 @@ function zip(entries: ZipEntry[]): Uint8Array {
 /* The workbook                                                        */
 /* ------------------------------------------------------------------ */
 
-/** One sheet, as .xlsx bytes. The only export of this module. */
+/** One sheet, as .xlsx bytes. */
 export function buildWorkbook(spec: SheetSpec): Uint8Array {
+  /*
+   * ⚠ ONE SHEET IS THE N=1 CASE OF THE WRITER BELOW, AND THE OUTPUT IS
+   * BYTE-IDENTICAL TO WHAT THIS FUNCTION EMITTED BEFORE IT HAD ONE. That is not
+   * an aspiration: `tests/unit/activity-export.test.ts` and
+   * `tests/unit/activity-grid-bands.test.ts` compare two exports byte for byte
+   * rather than opening them, so a stray newline or a reordered attribute in the
+   * package parts would fail those suites. `buildWorkbookSheets` is written to
+   * produce exactly these strings for a single sheet — see its own header — and
+   * `tests/unit/xlsx-multisheet.test.ts` pins the equivalence directly.
+   *
+   * Kept as its own export rather than asking fourteen call sites to wrap their
+   * spec in an array, which would be a diff across every export in the app for
+   * no behaviour.
+   */
+  return buildWorkbookSheets([spec]);
+}
+
+/**
+ * Several sheets in one workbook.
+ *
+ * ⚠ THE HEADER OF THIS MODULE USED TO LIST "multiple sheets" UNDER WHAT IT
+ * DELIBERATELY DOES NOT DO, and that paragraph has been amended rather than
+ * quietly contradicted. The reason it was out of scope was that nothing needed
+ * it: every export in the app was one grid. The Registered Institutes Report's
+ * download is specified as ONE WORKBOOK WITH FOUR SHEETS — the institute rows, a
+ * representative-wise summary, a campus-wise summary and a state/city-wise
+ * summary — and four separate files would be four downloads a client has to keep
+ * together by hand, which is the thing the single workbook is for.
+ *
+ * ⚠ IT IS STILL NOT A REASON TO REACH FOR SheetJS. The addition is the `<sheets>`
+ * list, one relationship and one content-type Override per sheet, and an index
+ * on the part names — about thirty lines. The module header's argument about
+ * CVE-2023-30533, the frozen npm copy and the portability rule is unchanged.
+ *
+ * ⚠ ONE STYLES PART AND ONE SHARED NOTHING. Every sheet reuses `STYLES_XML`'s
+ * two cell formats (plain and bold) and inline strings, so there is no shared
+ * string table to keep in step across sheets — which is the part of multi-sheet
+ * .xlsx that is genuinely fiddly and which this writer does not have because it
+ * never had a shared string table at all.
+ *
+ * ⚠ DUPLICATE SHEET NAMES ARE MADE UNIQUE, BECAUSE EXCEL REFUSES THE WHOLE FILE
+ * OTHERWISE — the same all-or-nothing failure as an illegal character or a
+ * control byte, and with the same symptom: "unreadable content" and no clue
+ * which sheet did it. `sheetName()` already truncates at 31 characters, which is
+ * how two distinct names become one, so this is reachable from ordinary input
+ * rather than only from a mistake.
+ */
+export function buildWorkbookSheets(specs: readonly SheetSpec[]): Uint8Array {
+  if (specs.length === 0) {
+    throw new Error("A workbook needs at least one sheet.");
+  }
+
   const encoder = new TextEncoder();
-  const name = sheetName(spec.name);
+  const names = uniqueSheetNames(specs.map((spec) => spec.name));
+
+  /*
+   * Each sheet is `sheet<n>.xml` with relationship `rId<n>`, and the STYLES part
+   * takes `rId<count + 1>`. With one sheet that is sheet1.xml / rId1 / rId2,
+   * which is byte for byte what the single-sheet writer emitted.
+   */
+  const stylesRel = `rId${specs.length + 1}`;
+
+  const overrides = specs
+    .map(
+      (_spec, index) =>
+        `<Override PartName="/xl/worksheets/sheet${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`,
+    )
+    .join("\n");
+
+  const sheetList = specs
+    .map(
+      (_spec, index) =>
+        `<sheet name="${xml(names[index] as string)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`,
+    )
+    .join("");
+
+  const sheetRels = specs
+    .map(
+      (_spec, index) =>
+        `<Relationship Id="rId${index + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${index + 1}.xml"/>`,
+    )
+    .join("\n");
 
   const parts: ZipEntry[] = [
     {
@@ -378,7 +468,7 @@ export function buildWorkbook(spec: SheetSpec): Uint8Array {
 <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
 <Default Extension="xml" ContentType="application/xml"/>
 <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
-<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+${overrides}
 <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
 </Types>`),
     },
@@ -393,20 +483,50 @@ export function buildWorkbook(spec: SheetSpec): Uint8Array {
       name: "xl/workbook.xml",
       bytes: encoder.encode(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets><sheet name="${xml(name)}" sheetId="1" r:id="rId1"/></sheets>
+<sheets>${sheetList}</sheets>
 </workbook>`),
     },
     {
       name: "xl/_rels/workbook.xml.rels",
       bytes: encoder.encode(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+${sheetRels}
+<Relationship Id="${stylesRel}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 </Relationships>`),
     },
     { name: "xl/styles.xml", bytes: encoder.encode(STYLES_XML) },
-    { name: "xl/worksheets/sheet1.xml", bytes: encoder.encode(sheetXml(spec)) },
+    ...specs.map((spec, index) => ({
+      name: `xl/worksheets/sheet${index + 1}.xml`,
+      bytes: encoder.encode(sheetXml(spec)),
+    })),
   ];
 
   return zip(parts);
+}
+
+/**
+ * Sheet names, cleaned and then made unique.
+ *
+ * A collision gets " 2", " 3" and so on appended, with the base trimmed so the
+ * result still fits Excel's 31 characters. Deliberately NOT a throw: a workbook
+ * whose third sheet is called "Campus-Wise Summary 2" is a readable document,
+ * and one that refuses to build is a download button that does nothing.
+ */
+function uniqueSheetNames(names: readonly string[]): string[] {
+  const used = new Set<string>();
+  return names.map((raw) => {
+    const base = sheetName(raw);
+    if (!used.has(base)) {
+      used.add(base);
+      return base;
+    }
+    for (let n = 2; ; n += 1) {
+      const suffix = ` ${n}`;
+      const candidate = `${base.slice(0, 31 - suffix.length)}${suffix}`;
+      if (!used.has(candidate)) {
+        used.add(candidate);
+        return candidate;
+      }
+    }
+  });
 }

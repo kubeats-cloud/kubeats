@@ -181,6 +181,28 @@ const TABLES = [
   "components/report/leads-report-table.tsx",
   "components/report/leads-report-totals.tsx",
   "components/report/institute-status-activity-table.tsx",
+  /*
+   * ⚠ THE REGISTERED INSTITUTES REPORT'S TWO TABLES, AND THE FIRST ONE IS THE
+   * FIRST IN THE APP TO OVERRIDE THE FROZEN COLUMNS' WIDTHS.
+   *
+   * `registered-institutes-table.tsx` is twenty-four columns with BOTH flags
+   * set — Sr. No. and Institute Name stay put, which is the client's own
+   * requirement — and it is the one table whose wide frozen column is the
+   * SECOND. The frame's defaults were sized for Daily Field Activity, whose
+   * wide column is first, so with them an institute name would be frozen into
+   * 6rem while a serial number sat in 10rem. `stickyWidths` is the additive
+   * opt-out and that prop's own note records why the value must be a `min()`
+   * rather than a fixed rem: inline style carries no media query, and globals.css
+   * records that 10rem + 6rem ate 256px of a 390px viewport.
+   *
+   * `registered-institutes-rep-summary.tsx` is the ordinary single-frozen-column
+   * case and is here for the same reason every other table is.
+   *
+   * Both keep the frozen cells `p-0` with an inner span of `--tf-col-1-w` /
+   * `--tf-col-2-w`, for the reason the leads grid's entry above gives.
+   */
+  "components/report/registered-institutes-rep-summary.tsx",
+  "components/report/registered-institutes-table.tsx",
   "components/report/rep-institute-table.tsx",
   "components/settings/team-panel.tsx",
   "components/weekly/admin-target-roster.tsx",

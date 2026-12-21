@@ -1,4 +1,7 @@
+import Link from "next/link";
+import { BuildingIcon } from "lucide-react";
 import { PageHeader } from "@/components/page-header";
+import { Button } from "@/components/ui/button";
 import { ErrorState } from "@/components/states";
 import { listTeamMembers, requireStaff } from "@/lib/admin";
 import { listReps } from "@/lib/closing-report";
@@ -337,6 +340,29 @@ export default async function ActivityPage(props: PageProps<"/activity">) {
       <PageHeader
         title="Activity"
         description="Rep Activity, Call Activity, Pipeline by Rep, Institute-Wise Activity and Daily Field Activity, in one place."
+        /*
+          ⚠ A LINK, NOT A SIXTH TAB, AND THE REASON IS THIS PAGE'S OWN SHAPE.
+          `ActivityTabs` switches between five panels that are all fetched
+          ABOVE, in one `Promise.all` — so a sixth tab would make every visit to
+          Activity read the whole institute registry as well, for a report most
+          readers are not opening. The Registered Institutes Report is its own
+          route with its own filters, its own sort, its own paging and its own
+          download, which is also what makes it separately bookmarkable; the two
+          leads reports are separate routes for the same reasons and
+          `ReportToggle` links between them rather than tabbing.
+
+          It is the client's "under Admin → Activity & Reports" placement. The
+          other door is on `/institutes`, because `/activity` is staff-only and
+          a REPRESENTATIVE is entitled to their own rows — see that page's note.
+        */
+        action={
+          <Button asChild variant="outline" className="no-print h-10">
+            <Link href="/institutes/registered-institutes">
+              <BuildingIcon className="size-4" aria-hidden />
+              Registered Institutes Report
+            </Link>
+          </Button>
+        }
       />
 
       <ActivityTabs
