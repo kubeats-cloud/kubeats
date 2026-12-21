@@ -31,6 +31,7 @@ import {
   parseStudentLeadSheet,
   sheetIsStudentLeadSheet,
   noStudentLeadSheetMessage,
+  type StudentImportFlag,
   type StudentImportRow,
   type StudentImportVerdict,
 } from "@/lib/validation/student-lead-import";
@@ -46,19 +47,31 @@ import { cn } from "@/lib/utils";
  * FIRST THING TO BE SURE OF. `leads-upload-form.tsx` REPLACES the Meritto
  * snapshot — `replace_leads()` deletes every row and inserts the payload, and
  * the screen says so. This one only ever ADDS: `bulk_insert_student_leads()`
- * (0089) contains no DELETE and takes no table lock, and the migration's proof
- * block asserts both against the function body so a later edit cannot quietly
- * turn an import into a swap. Nothing a rep has already entered is touched.
+ * contains no DELETE and takes no table lock, and 0104's proof block asserts
+ * both against the function body so a later edit cannot quietly turn an import
+ * into a swap. Nothing a rep has already entered is touched — including on a
+ * duplicate, which is inserted beside the existing lead or skipped, never
+ * merged over it.
  *
  * THE FOUR-STATE MACHINE IS `leads-upload-form.tsx`'s, unchanged in shape:
- * idle -> reading -> ready | failed. What differs is what "ready" holds: that
- * form stages rows it will send, this one stages rows with a VERDICT each, and
- * the rep decides about the duplicates before anything goes up.
+ * idle -> reading -> ready | failed.
  *
- * THE PREVIEW IS `lead-target-upload-form.tsx`'s tabular one — a
- * `TableFrame tone="secondary"` showing what will happen BEFORE the write.
- * That is the whole point of both: an import that reports its damage
- * afterwards is a worse tool than one that shows its intent first.
+ * ⚠ WHAT CHANGED IN THE REWRITE IS WHAT "READY" SHOWS. It used to be a row per
+ * row with a red reason against each — which, when the client uploaded a file
+ * whose Status column simply did not exist, was fifty identical lines of "Status
+ * is required." under a heading saying fifty rows had been read. The client's
+ * section 7 asks for a COMPACT SUMMARY and explicitly not for row-by-row errors
+ * about missing optional information, so:
+ *
+ *   FOUR COUNTS, which are their section 9 word for word — total, importable,
+ *   duplicates, failed.
+ *   ONE LINE PER THING THE IMPORTER DID, counted rather than repeated: "3
+ *   programmes could not be matched", not three rows of red.
+ *   A SAMPLE OF THE ROWS, not all of them, because a preview is for confirming
+ *   that the columns landed in the right fields — which the first twenty rows
+ *   answer as well as five hundred would.
+ *   THE FAILURES IN FULL, because those are the ones somebody has to act on,
+ *   and there are now only three ways to earn one.
  *
  * ⚠ THE FILE IS NEVER UPLOADED. It is parsed here and the chosen rows go up as
  * JSON — `replaceLeads()`'s transport rule, and it buys three things: no raw
@@ -66,16 +79,21 @@ import { cn } from "@/lib/utils";
  * exceed; and a preview that is made of exactly the data that will be sent.
  */
 
+type Ready = {
+  status: "ready";
+  fileName: string;
+  rows: StudentImportRow[];
+  skipped: number;
+  counts: Record<StudentImportVerdict, number>;
+  flagCounts: Record<StudentImportFlag, number>;
+  extraColumns: string[];
+  defaultStatusName: string | null;
+};
+
 type Stage =
   | { status: "idle" }
   | { status: "reading" }
-  | {
-      status: "ready";
-      fileName: string;
-      rows: StudentImportRow[];
-      skipped: number;
-      counts: Record<StudentImportVerdict, number>;
-    }
+  | Ready
   | { status: "failed"; message: string };
 
 const VERDICT_TONE: Record<StudentImportVerdict, "success" | "warning" | "danger"> = {
@@ -90,8 +108,62 @@ const VERDICT_LABEL: Record<StudentImportVerdict, string> = {
   invalid: "Will not import",
 };
 
+/** How many rows the preview table shows before it stops. */
+const PREVIEW_ROWS = 20;
+
 const headCell = "px-3 py-2.5 text-left font-medium whitespace-nowrap";
 const cell = "px-3 py-2.5 align-top";
+
+/**
+ * One sentence per flag, given the number of rows carrying it.
+ *
+ * ⚠ IT IS A FUNCTION OF A COUNT, WHICH IS THE WHOLE POINT. The parser returns
+ * flags rather than sentences precisely so this can say a thing once with a
+ * number in front of it. A note interpolated per row could only have been
+ * grouped by comparing strings.
+ *
+ * Every line here describes something that DID NOT stop the row importing, so
+ * the tone is informational rather than red. The rows that cannot import say
+ * so for themselves, in the table below.
+ */
+function flagSentence(
+  flag: StudentImportFlag,
+  n: number,
+  defaultStatusName: string | null,
+): string | null {
+  const rows = `${n} ${n === 1 ? "row" : "rows"}`;
+  switch (flag) {
+    case "program_approximate":
+      return `${rows}: the programme was matched to the closest one on your list — check the preview.`;
+    case "program_unmatched":
+      return `${rows}: the programme is not on your list, so it is kept as written and the lead reads “Not Assigned” until you set one.`;
+    case "program_missing":
+      return `${rows} have no programme. They will import and read “Not Assigned”.`;
+    case "status_defaulted":
+      return defaultStatusName
+        ? `${rows} have no status. They will be filed as “${defaultStatusName}”.`
+        : `${rows} have no status.`;
+    case "status_unmatched":
+      return defaultStatusName
+        ? `${rows}: the status is not one of yours. It is kept as written and the lead is filed as “${defaultStatusName}”.`
+        : `${rows}: the status is not one of yours and is kept as written.`;
+    case "sub_status_dropped":
+      return `${rows}: the sub status does not belong to that status, so it is kept on the lead rather than set.`;
+    case "follow_up_unreadable":
+      return `${rows}: the follow-up date could not be read. It is kept as written.`;
+    case "follow_up_defaulted":
+      return `${rows} have no follow-up date against an open status, so the follow-up is set for today.`;
+    case "mobile_unreadable":
+      return `${rows}: the mobile number is not ten digits. It is kept on the lead as written.`;
+    case "email_unreadable":
+      return `${rows}: the email address could not be read. It is kept on the lead as written.`;
+    case "remarks_truncated":
+      return `${rows}: the remarks were longer than 2,000 characters and were shortened.`;
+    // Reported as the column list instead, which is more use than a count.
+    case "extras_kept":
+      return null;
+  }
+}
 
 export function StudentLeadImportForm({
   catalogue,
@@ -101,10 +173,11 @@ export function StudentLeadImportForm({
   const [stage, setStage] = useState<Stage>({ status: "idle" });
   /*
    * ⚠ DUPLICATES ARE INCLUDED BY DEFAULT, and that is the deliberate way
-   * round. Two students can share a name and a blank mobile; `student_leads`
-   * has no unique key on either, on purpose. The check is a WARNING, so the
-   * safe default is "import what I gave you and tell me which ones to look
-   * at" rather than silently dropping real people.
+   * round. The check is a WARNING — the import never overwrites, so the worst
+   * a duplicate can do is sit beside the lead it resembles — and the safe
+   * default is "import what I gave you and tell me which ones to look at"
+   * rather than silently dropping real people. The client's section 8 asks
+   * that a rep be able to SKIP them, which is this control.
    */
   const [includeDuplicates, setIncludeDuplicates] = useState(true);
   const [result, setResult] = useState<StudentImportState | null>(null);
@@ -113,6 +186,7 @@ export function StudentLeadImportForm({
 
   /** Kept after a submit, so the error report stays downloadable. */
   const [lastRows, setLastRows] = useState<StudentImportRow[]>([]);
+  const [lastTotal, setLastTotal] = useState(0);
 
   async function handleFile(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
@@ -155,6 +229,9 @@ export function StudentLeadImportForm({
         rows: parsed.rows,
         skipped: parsed.skipped,
         counts: parsed.counts,
+        flagCounts: parsed.flagCounts,
+        extraColumns: parsed.extraColumns,
+        defaultStatusName: parsed.defaultStatusName,
       });
     } catch (error) {
       /*
@@ -178,6 +255,7 @@ export function StudentLeadImportForm({
     setStage({ status: "idle" });
     setResult(null);
     setLastRows([]);
+    setLastTotal(0);
     if (fileInput.current) fileInput.current.value = "";
   }
 
@@ -185,9 +263,9 @@ export function StudentLeadImportForm({
   const sending = ready ? importPayload(ready.rows, includeDuplicates) : [];
 
   /*
-   * The error report is made of two things: the rows the BROWSER refused, and
-   * the rows the SERVER refused. The second only exists after a submit — a
-   * status retired between the preview and the send, say — and the two are
+   * The report is made of two things: the rows the BROWSER refused, and the
+   * rows the SERVER refused. The second only exists after a submit — a status
+   * retired between the preview and the send, say — and the two are
    * concatenated rather than one replacing the other, so a rep fixing a file
    * gets every failure in one sheet.
    */
@@ -200,14 +278,19 @@ export function StudentLeadImportForm({
         rowNumber: failure.row,
         verdict: "invalid" as const,
         reason: failure.reason,
+        flags: [],
         student_name: failure.student_name,
         mobile: source?.mobile ?? null,
         email: source?.email ?? null,
         program: source?.program ?? null,
+        program_name: source?.program_name ?? null,
         status: source?.status ?? null,
+        status_name: source?.status_name ?? null,
         sub_status: source?.sub_status ?? null,
+        sub_status_name: source?.sub_status_name ?? null,
         follow_up_date: source?.follow_up_date ?? null,
         remarks: source?.remarks ?? null,
+        extra_fields: source?.extra_fields ?? {},
       };
     },
   );
@@ -220,17 +303,27 @@ export function StudentLeadImportForm({
   return (
     <div className="space-y-6">
       {/* ------------------------------------------------------------ */}
-      {/* The template                                                  */}
+      {/* The template — offered, never required                        */}
       {/* ------------------------------------------------------------ */}
       <Card>
         <CardContent className="flex flex-wrap items-center justify-between gap-4 pt-6">
           <div>
-            <p className="text-sm font-medium">Start from the template</p>
+            <p className="text-sm font-medium">Upload your own file</p>
+            {/*
+              ⚠ THE WORDING IS THE FEATURE. The old copy opened with "Start
+              from the template" and told a rep to delete the example row
+              before importing, which read as an instruction to reshape their
+              spreadsheet — and the whole point of the rework is that they do
+              not have to. The template is still here because somebody
+              starting from nothing needs a shape to type into; it is no longer
+              presented as the way in.
+            */}
             <p className="text-muted-foreground mt-1 max-w-prose text-sm">
-              It carries the right column headings, one example row, and the
-              exact programme, status and sub-status names your campus uses.
-              Delete the example and the <code>#</code> notes before importing —
-              anything left behind comes back as a row that could not be saved.
+              Any .xlsx with a <strong>Student Name</strong> column and a
+              mobile or an email will do — the columns can be in any order, and
+              Program, Status, Sub Status and Follow-up Date are all optional.
+              Anything else your file carries is kept on the lead. The template
+              below is only if you are starting from scratch.
             </p>
           </div>
           <Button
@@ -283,19 +376,16 @@ export function StudentLeadImportForm({
       </Card>
 
       {/* ------------------------------------------------------------ */}
-      {/* The preview                                                   */}
+      {/* The summary, then the preview                                 */}
       {/* ------------------------------------------------------------ */}
       {ready && (
         <Card>
-          <CardContent className="space-y-4 pt-6">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+          <CardContent className="space-y-5 pt-6">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <p className="text-sm font-medium">
-                  {ready.rows.length.toLocaleString("en-IN")}{" "}
-                  {ready.rows.length === 1 ? "row" : "rows"} read
-                </p>
+                <p className="text-sm font-medium">{ready.fileName}</p>
                 <p className="text-muted-foreground mt-0.5 text-xs">
-                  From {ready.fileName}
+                  Read in your browser
                   {ready.skipped > 0 &&
                     ` · ${ready.skipped} empty ${ready.skipped === 1 ? "row" : "rows"} skipped`}
                 </p>
@@ -305,15 +395,22 @@ export function StudentLeadImportForm({
               </Button>
             </div>
 
-            <div className="flex flex-wrap gap-2">
-              <Badge variant="success">Will import: {ready.counts.valid}</Badge>
-              <Badge variant="warning">
-                Possible duplicates: {ready.counts.duplicate}
-              </Badge>
-              <Badge variant="danger">
-                Will not import: {ready.counts.invalid}
-              </Badge>
-            </div>
+            {/*
+              THE CLIENT'S SECTION 9, WORD FOR WORD AND IN THEIR ORDER. Four
+              numbers, and "Successfully imported" is deliberately phrased as
+              "Will import" until it has actually happened — the receipt below
+              is what reports what landed, and this one is a forecast. A screen
+              that calls a forecast a result is how "50 rows detected" came to
+              mean nothing.
+            */}
+            <SummaryCounts
+              total={ready.rows.length}
+              willImport={ready.counts.valid}
+              duplicates={ready.counts.duplicate}
+              failed={ready.counts.invalid}
+            />
+
+            <ImporterNotes ready={ready} />
 
             {ready.counts.duplicate > 0 && (
               <div className="border-warning flex items-start gap-2 border-l-2 py-0.5 pl-3">
@@ -323,9 +420,10 @@ export function StudentLeadImportForm({
                 />
                 <div className="space-y-2">
                   <p className="text-sm">
-                    Some rows match a lead you already have, or appear twice in
-                    this file. Two students can genuinely share a name, so this
-                    is a warning rather than a refusal — your call.
+                    Some rows carry a mobile number or an email address you
+                    already have, or that appears twice in this file. Nothing is
+                    ever overwritten — a duplicate is imported beside the
+                    existing lead, or skipped. Your call.
                   </p>
                   <div className="flex items-center gap-2.5">
                     <Checkbox
@@ -355,79 +453,80 @@ export function StudentLeadImportForm({
               page. That is the bug the frame exists to prevent and
               `table-frame.test.ts` forbids the wrapper's class in this file.
             */}
-            <TableFrame tone="secondary">
-              <table className="min-w-full text-sm">
-                <thead className="text-muted-foreground">
-                  <tr>
-                    <th scope="col" className={headCell}>
-                      Row
-                    </th>
-                    <th scope="col" className={headCell}>
-                      Student
-                    </th>
-                    <th scope="col" className={headCell}>
-                      Status
-                    </th>
-                    <th scope="col" className={headCell}>
-                      Follow-up
-                    </th>
-                    <th scope="col" className={headCell}>
-                      Outcome
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {ready.rows.map((row) => (
-                    <tr
-                      key={row.rowNumber}
-                      className={cn(
-                        "border-border border-t",
-                        row.verdict === "invalid" && "border-l-danger border-l-2",
-                      )}
-                    >
-                      <td className={cn(cell, "text-muted-foreground tabular-nums")}>
-                        {row.rowNumber}
-                      </td>
-                      <td className={cell}>
-                        <span className="font-medium">
-                          {row.student_name || "—"}
-                        </span>
-                        {row.mobile && (
-                          <span className="text-muted-foreground block text-xs">
-                            {row.mobile}
-                          </span>
-                        )}
-                      </td>
-                      <td className={cn(cell, "whitespace-nowrap")}>
-                        {row.status ?? <span className="text-muted-foreground">—</span>}
-                        {row.sub_status && (
-                          <span className="text-muted-foreground block text-xs">
-                            {row.sub_status}
-                          </span>
-                        )}
-                      </td>
-                      <td className={cn(cell, "whitespace-nowrap")}>
-                        {row.follow_up_date ? (
-                          formatDate(row.follow_up_date)
-                        ) : (
-                          <span className="text-muted-foreground">—</span>
-                        )}
-                      </td>
-                      <td className={cell}>
-                        <Badge variant={VERDICT_TONE[row.verdict]}>
-                          {VERDICT_LABEL[row.verdict]}
-                        </Badge>
-                        {row.reason && (
-                          <p className="text-muted-foreground mt-1 max-w-md text-xs">
-                            {row.reason}
-                          </p>
-                        )}
-                      </td>
+            <div className="space-y-2">
+              <p className="text-muted-foreground text-xs">
+                {ready.rows.length > PREVIEW_ROWS
+                  ? `The first ${PREVIEW_ROWS} rows, so you can check the columns landed in the right places.`
+                  : "Every row, so you can check the columns landed in the right places."}
+              </p>
+              <TableFrame tone="secondary">
+                <table className="min-w-full text-sm">
+                  <thead className="text-muted-foreground">
+                    <tr>
+                      <th scope="col" className={headCell}>
+                        Row
+                      </th>
+                      <th scope="col" className={headCell}>
+                        Student
+                      </th>
+                      <th scope="col" className={headCell}>
+                        Program
+                      </th>
+                      <th scope="col" className={headCell}>
+                        Status
+                      </th>
+                      <th scope="col" className={headCell}>
+                        Follow-up
+                      </th>
+                      <th scope="col" className={headCell}>
+                        Outcome
+                      </th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </TableFrame>
+                  </thead>
+                  <tbody>
+                    {ready.rows.slice(0, PREVIEW_ROWS).map((row) => (
+                      <PreviewRow key={row.rowNumber} row={row} />
+                    ))}
+                  </tbody>
+                </table>
+              </TableFrame>
+            </div>
+
+            {/*
+              THE FAILURES IN FULL AND SEPARATELY, because after the relaxation
+              there are only three ways to earn one — no name, no way to reach
+              the person, a name longer than the column — and every one of them
+              is somebody's to fix. Capped at twenty on screen with the rest in
+              the report, so a wholly wrong file does not render five hundred
+              rows of red.
+            */}
+            {ready.counts.invalid > 0 && (
+              <div className="border-danger space-y-1.5 border-l-2 py-0.5 pl-3">
+                <p className="text-sm font-medium">
+                  {ready.counts.invalid}{" "}
+                  {ready.counts.invalid === 1 ? "row cannot" : "rows cannot"} be
+                  imported
+                </p>
+                <ul className="text-muted-foreground space-y-0.5 text-xs">
+                  {ready.rows
+                    .filter((row) => row.verdict === "invalid")
+                    .slice(0, PREVIEW_ROWS)
+                    .map((row) => (
+                      <li key={row.rowNumber}>
+                        Row {row.rowNumber}
+                        {row.student_name ? ` · ${row.student_name}` : ""} —{" "}
+                        {row.reason}
+                      </li>
+                    ))}
+                  {ready.counts.invalid > PREVIEW_ROWS && (
+                    <li>
+                      …and {ready.counts.invalid - PREVIEW_ROWS} more, in the
+                      report below.
+                    </li>
+                  )}
+                </ul>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center gap-3">
               <Button
@@ -439,6 +538,7 @@ export function StudentLeadImportForm({
                 onClick={() =>
                   startImporting(async () => {
                     setLastRows(ready.rows);
+                    setLastTotal(ready.rows.length);
                     const outcome = await importStudentLeads(sending);
                     setResult(outcome);
                     // The file is spent either way: its rows are now either in
@@ -477,24 +577,42 @@ export function StudentLeadImportForm({
       )}
 
       {/* ------------------------------------------------------------ */}
-      {/* The receipt                                                   */}
+      {/* The receipt — what actually landed                            */}
       {/* ------------------------------------------------------------ */}
       {result && (
         <Card>
           <CardContent className="space-y-3 pt-6">
             {result.error && <FormNotice message={result.error} />}
-            {result.ok && result.message && (
-              <p
-                role="status"
-                className="bg-success-subtle text-success-subtle-foreground rounded-md px-3 py-2 text-sm"
-              >
-                {result.message}
-              </p>
+            {result.ok && result.receipt && (
+              <>
+                {/*
+                  THE SAME FOUR NUMBERS AS THE FORECAST, now as a result — the
+                  RPC's own counts and not the ones the browser promised. A rep
+                  who has just imported two hundred rows is owed what actually
+                  landed, and the two can legitimately differ.
+                */}
+                <SummaryCounts
+                  total={lastTotal}
+                  willImport={result.receipt.inserted}
+                  duplicates={result.receipt.duplicates}
+                  failed={result.receipt.failed}
+                  settled
+                />
+                {result.message && (
+                  <p
+                    role="status"
+                    className="bg-success-subtle text-success-subtle-foreground rounded-md px-3 py-2 text-sm"
+                  >
+                    {result.message} They are on your Student Leads list now,
+                    assigned to you.
+                  </p>
+                )}
+              </>
             )}
 
             {/*
-              The error report stays available AFTER the submit, which is the
-              half that matters: the browser's refusals and the server's are
+              The report stays available AFTER the submit, which is the half
+              that matters: the browser's refusals and the server's are
               concatenated, so a rep fixing their spreadsheet gets every
               failure in one sheet rather than two.
             */}
@@ -511,12 +629,162 @@ export function StudentLeadImportForm({
                 }
               >
                 <FileSpreadsheetIcon className="size-4" aria-hidden />
-                Download error report ({reportRows.length})
+                Download the report ({reportRows.length})
               </Button>
             )}
           </CardContent>
         </Card>
       )}
     </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* The pieces                                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The client's section 9: total, imported, duplicates, failed.
+ *
+ * ⚠ ONE COMPONENT FOR THE FORECAST AND THE RESULT, so the two cannot drift
+ * into different words for one number. `settled` only changes the tense — "Will
+ * import" before the trip, "Imported" after — because a forecast presented as a
+ * result is the thing this screen was already bad at.
+ */
+function SummaryCounts({
+  total,
+  willImport,
+  duplicates,
+  failed,
+  settled = false,
+}: {
+  total: number;
+  willImport: number;
+  duplicates: number;
+  failed: number;
+  settled?: boolean;
+}) {
+  const cells: { label: string; value: number; tone: string }[] = [
+    { label: "Total records", value: total, tone: "text-foreground" },
+    {
+      label: settled ? "Successfully imported" : "Will import",
+      value: willImport,
+      tone: "text-success",
+    },
+    { label: "Duplicate records", value: duplicates, tone: "text-warning" },
+    { label: "Failed records", value: failed, tone: "text-danger" },
+  ];
+
+  return (
+    <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      {cells.map((item) => (
+        <div
+          key={item.label}
+          className="bg-secondary/40 rounded-md px-3 py-2.5"
+        >
+          <dt className="text-muted-foreground text-xs">{item.label}</dt>
+          <dd className={cn("mt-0.5 text-xl font-semibold tabular-nums", item.tone)}>
+            {item.value.toLocaleString("en-IN")}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+/**
+ * What the importer did to rows that still imported, one line per kind.
+ *
+ * Renders nothing at all when a file needed no adjusting — a clean import
+ * should look clean, not come with a list of things that did not happen.
+ */
+function ImporterNotes({ ready }: { ready: Ready }) {
+  const notes = (Object.keys(ready.flagCounts) as StudentImportFlag[])
+    .filter((flag) => ready.flagCounts[flag] > 0)
+    .map((flag) =>
+      flagSentence(flag, ready.flagCounts[flag], ready.defaultStatusName),
+    )
+    .filter((line): line is string => line !== null);
+
+  if (notes.length === 0 && ready.extraColumns.length === 0) return null;
+
+  return (
+    <div className="bg-secondary/40 space-y-1.5 rounded-md px-3 py-2.5">
+      <p className="text-sm font-medium">What this import will do</p>
+      <ul className="text-muted-foreground space-y-1 text-xs">
+        {notes.map((line) => (
+          <li key={line}>{line}</li>
+        ))}
+        {ready.extraColumns.length > 0 && (
+          <li>
+            Columns kept on each lead:{" "}
+            {ready.extraColumns.map((label) => `“${label}”`).join(", ")}.
+          </li>
+        )}
+      </ul>
+    </div>
+  );
+}
+
+/** One preview row. Extracted only to keep the table readable. */
+function PreviewRow({ row }: { row: StudentImportRow }) {
+  return (
+    <tr
+      className={cn(
+        "border-border border-t",
+        row.verdict === "invalid" && "border-l-danger border-l-2",
+      )}
+    >
+      <td className={cn(cell, "text-muted-foreground tabular-nums")}>
+        {row.rowNumber}
+      </td>
+      <td className={cell}>
+        <span className="font-medium">{row.student_name || "—"}</span>
+        <span className="text-muted-foreground block text-xs">
+          {row.mobile ?? row.email ?? "no contact"}
+        </span>
+      </td>
+      {/*
+        ⚠ THE RESOLVED NAME, FALLING BACK TO "NOT ASSIGNED" — the client's
+        section 4. When the two differ, the file's own spelling goes underneath:
+        a rep checking a preview needs to see that "BBA Aviation" became
+        nothing, or that it became "BBA (Aviation)" by an approximate match.
+      */}
+      <td className={cn(cell, "whitespace-nowrap")}>
+        {row.program_name ?? (
+          <span className="text-muted-foreground">Not Assigned</span>
+        )}
+        {row.program && row.program !== row.program_name && (
+          <span className="text-muted-foreground block text-xs">
+            file: {row.program}
+          </span>
+        )}
+      </td>
+      <td className={cn(cell, "whitespace-nowrap")}>
+        {row.status_name}
+        {row.status && row.status !== row.status_name && (
+          <span className="text-muted-foreground block text-xs">
+            file: {row.status}
+          </span>
+        )}
+      </td>
+      <td className={cn(cell, "whitespace-nowrap")}>
+        {row.follow_up_date ? (
+          formatDate(row.follow_up_date)
+        ) : (
+          <span className="text-muted-foreground">—</span>
+        )}
+      </td>
+      <td className={cell}>
+        <Badge variant={VERDICT_TONE[row.verdict]}>
+          {VERDICT_LABEL[row.verdict]}
+        </Badge>
+        {row.verdict !== "valid" && row.reason && (
+          <p className="text-muted-foreground mt-1 max-w-md text-xs">
+            {row.reason}
+          </p>
+        )}
+      </td>
+    </tr>
   );
 }

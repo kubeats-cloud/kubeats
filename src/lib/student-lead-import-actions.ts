@@ -68,11 +68,37 @@ const importRowSchema = z.object({
   student_name: z.string().max(400),
   mobile: z.string().max(40).nullable(),
   email: z.string().max(400).nullable(),
+  /*
+   * ⚠ THE RAW TEXT AND THE MATCHED NAME BOTH TRAVEL, and both are checked for
+   * SHAPE only. `program` is what the file said; `program_name` is the
+   * catalogue spelling the browser matched it to, which the RPC re-resolves
+   * against the live catalogue rather than taking on trust. Asking here
+   * whether either exists would be the third copy of a rule about live rows —
+   * exactly what this schema's header says it is not for.
+   */
   program: z.string().max(400).nullable(),
+  program_name: z.string().max(400).nullable(),
   status: z.string().max(400).nullable(),
+  status_name: z.string().max(400).nullable(),
   sub_status: z.string().max(400).nullable(),
+  sub_status_name: z.string().max(400).nullable(),
   follow_up_date: z.string().max(40).nullable(),
   remarks: z.string().max(4000).nullable(),
+  /*
+   * ⚠ A RECORD OF STRINGS, AND THE BOUNDS ARE HERE RATHER THAN ONLY IN THE
+   * BROWSER. This is the one field that is open-ended by design — it holds
+   * whatever columns a spreadsheet carried that we have no field for — so it
+   * is also the one a forged body would use to post a megabyte. Three caps,
+   * matching `validation/student-lead-import.ts`: at most 30 labels, each 80
+   * characters, each value 500. `student_leads_extra_fields_shape` (0104) is
+   * the floor under both, and the layer a forged request cannot reach.
+   */
+  extra_fields: z
+    .record(z.string().max(80), z.string().max(500))
+    .refine(
+      (value) => Object.keys(value).length <= 30,
+      "One of those rows carries too many extra columns.",
+    ),
   is_duplicate: z.string().max(8),
 });
 
@@ -151,6 +177,13 @@ export async function importStudentLeads(
         "Your account has no campus, so leads cannot be filed against one. Ask an admin to set it.",
       );
     }
+    // FO053 (0104): there is no status to file a lead at, which is an admin's
+    // to fix and not something a rep can do anything about from this screen.
+    if (error.code === "FO053") {
+      return denied(
+        "No lead statuses are configured for your campus, so there is nothing to file these leads at. Ask an admin to add one.",
+      );
+    }
     return denied(toFriendlyMessage(error, "We could not import those leads."));
   }
 
@@ -190,27 +223,36 @@ export async function importStudentLeads(
 }
 
 /**
- * The rep's existing leads, for the duplicate check — name and mobile only.
+ * The rep's existing leads, for the duplicate check — the mobile and the email,
+ * and nothing else at all.
  *
  * ⚠ IT IS AN ACTION RATHER THAN A PAGE READ, because the import screen needs
  * it at the moment a file is PARSED rather than at render: a rep may sit on
  * the page, add a lead in another tab, then upload. Fetching it with the
  * parse means the check is against what exists now.
  *
- * ⚠ AND IT RETURNS NO CONTACT DETAIL BEYOND THE MOBILE IT COMPARES ON. The
- * duplicate rule is `lower(name) + mobile`, so that is exactly what crosses —
- * no email, no remarks, no ids. Scoped entirely by `student_leads_select`
- * (0088), so a rep gets their own and a team lead their reps'.
+ * ⚠ IT RETURNS EXACTLY WHAT IT COMPARES ON AND NOT ONE FIELD MORE. The rule is
+ * "same mobile or same email", so those two cross and nothing else does — no
+ * name, no remarks, no ids. Scoped entirely by `student_leads_select` (0088),
+ * so a rep gets their own and a team lead their reps'.
+ *
+ * ⚠ THE NAME USED TO BE PART OF THE KEY AND IS NOT ANY MORE. The old rule was
+ * `lower(name) + mobile`, which missed the case that actually matters: one
+ * student entered twice as "Asha Mehta" and "Asha M" with one phone number.
+ * A number or an address identifies a person; a name does not — which is also
+ * why two students who share one are no longer flagged at all. Dropping the
+ * name from the SELECT is the privacy half of the same change.
  *
  * CAPPED. A rep with tens of thousands of leads would otherwise pull all of
  * them into a browser to check fifty rows. Beyond the cap the check is
  * incomplete rather than absent — which is honest, because the duplicate
- * verdict is a WARNING a rep may override anyway, not a constraint.
+ * verdict is a WARNING a rep may override anyway, not a constraint, and the
+ * import never overwrites an existing lead whichever way they decide.
  */
 const DUPLICATE_CHECK_LIMIT = 5_000;
 
 export async function listStudentLeadKeys(): Promise<
-  { name: string; mobile: string | null }[]
+  { mobile: string | null; email: string | null }[]
 > {
   const user = await getCurrentUser();
   if (!user) return [];
@@ -218,7 +260,7 @@ export async function listStudentLeadKeys(): Promise<
   const supabase = await createClient();
   const { data, error } = await supabase
     .from("student_leads")
-    .select("student_name, mobile")
+    .select("mobile, email")
     .order("created_at", { ascending: false })
     .limit(DUPLICATE_CHECK_LIMIT);
 
@@ -232,7 +274,7 @@ export async function listStudentLeadKeys(): Promise<
   }
 
   return (data ?? []).map((row) => ({
-    name: row.student_name,
     mobile: row.mobile,
+    email: row.email,
   }));
 }

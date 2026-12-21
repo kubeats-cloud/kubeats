@@ -104,10 +104,16 @@ const TEMPLATE_COLUMNS = [
  * WHICH MEANS THE RULES BLOCK IS READ AS DATA IF IT IS LEFT IN, and that is
  * worth being exact about rather than hoping. `parseStudentLeadSheet()` skips
  * a wholly blank row and CARRIES ON — a blank row is not a terminator — so
- * every "# ..." line below would come back as a row with a name and no
- * status. The consequences are bounded and visible: each lands in the preview
- * as invalid with "Status is required", and in the error report, which is
- * noise rather than damage. Nothing is imported.
+ * every "# ..." line below comes back as a row with a name and nothing else.
+ *
+ * ⚠ IT IS STILL REFUSED AFTER THE RELAXATION, AND BY A DIFFERENT RULE. It used
+ * to land as invalid with "Status is required."; a status is optional now, so
+ * what catches it is the one requirement that remains — a "# ..." row carries
+ * no mobile and no email, and a lead nobody can contact is not a lead. The
+ * consequence is unchanged: each lands in the preview as invalid, and in the
+ * report, which is noise rather than damage. Nothing is imported. That this
+ * still holds is asserted in `student-lead-parse.test.ts` rather than assumed,
+ * because the relaxation could easily have made the notes importable.
  *
  * So every rules line is written into the FIRST column only and prefixed
  * "# ", the first line of the block says to delete it, and the note under the
@@ -142,10 +148,12 @@ export function buildStudentLeadTemplate(
     ],
     [],
     ["# Delete this block and the example row before importing."],
-    [`# ${STUDENT_LEAD_HEADINGS.student_name} is the only column that must be filled in.`],
-    [`# ${STUDENT_LEAD_HEADINGS.mobile}: ten digits, no country code. Leave blank if you do not have one.`],
-    [`# ${STUDENT_LEAD_HEADINGS.follow_up_date}: YYYY-MM-DD. Required when the status is an open one.`],
-    [`# ${STUDENT_LEAD_HEADINGS.program}, ${STUDENT_LEAD_HEADINGS.status} and ${STUDENT_LEAD_HEADINGS.sub_status} must match the lists below exactly.`],
+    [`# ${STUDENT_LEAD_HEADINGS.student_name} is required, and so is one of ${STUDENT_LEAD_HEADINGS.mobile} or ${STUDENT_LEAD_HEADINGS.email}.`],
+    [`# Everything else is optional — a row with no ${STUDENT_LEAD_HEADINGS.program}, ${STUDENT_LEAD_HEADINGS.status}, ${STUDENT_LEAD_HEADINGS.sub_status} or ${STUDENT_LEAD_HEADINGS.follow_up_date} still imports.`],
+    [`# ${STUDENT_LEAD_HEADINGS.mobile}: ten digits. A country code or spacing is fine — it is cleaned up for you.`],
+    [`# ${STUDENT_LEAD_HEADINGS.follow_up_date}: YYYY-MM-DD. Left blank against an open status, the follow-up is set for today.`],
+    [`# ${STUDENT_LEAD_HEADINGS.program} and ${STUDENT_LEAD_HEADINGS.status} are matched to the lists below. Anything we cannot match is kept on the lead for you to set afterwards.`],
+    ["# You can add columns of your own — address, city, parent contact, source and so on. They are kept on the lead."],
     [],
     ["# Statuses you can use:"],
     ...catalogue.statuses.map((row): CellValue[] => [

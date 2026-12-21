@@ -3,14 +3,20 @@ import { strToU8, zipSync } from "fflate";
 
 import {
   STUDENT_LEAD_COLUMNS,
+  STUDENT_LEAD_EXTRA_COLUMNS,
   STUDENT_LEAD_HEADINGS,
   STUDENT_LEAD_REQUIRED_COLUMNS,
+  defaultStudentStatus,
   findStudentLeadHeader,
   importPayload,
+  matchProgram,
   noStudentLeadSheetMessage,
+  normaliseEmail,
+  normaliseMobile,
   parseSheetDate,
   parseStudentLeadSheet,
   sheetIsStudentLeadSheet,
+  type StudentImportRow,
 } from "@/lib/validation/student-lead-import";
 import { readSheetGrid, XlsxReadError } from "@/lib/xlsx-read";
 import type { StudentLeadCatalogue } from "@/lib/validation/student-lead";
@@ -18,7 +24,6 @@ import {
   buildStudentLeadErrorReport,
   buildStudentLeadTemplate,
 } from "@/lib/student-lead-import-files";
-
 /**
  * The student-lead import, from bytes to classified rows.
  *
@@ -137,14 +142,27 @@ function workbookOf(sheets: readonly SheetSpec[]): Uint8Array {
 /* The catalogue every row is judged against                           */
 /* ------------------------------------------------------------------ */
 
+const NEW = "00000000-0000-4000-8000-000000000000";
 const OPEN = "11111111-1111-4111-8111-111111111111";
 const CLOSED = "22222222-2222-4222-8222-222222222222";
 const SUB_OF_OPEN = "33333333-3333-4333-8333-333333333333";
 const SUB_OF_CLOSED = "44444444-4444-4444-8444-444444444444";
 const PROGRAM = "55555555-5555-4555-8555-555555555555";
+const PROGRAM_2 = "66666666-6666-4666-8666-666666666666";
+const PROGRAM_3 = "77777777-7777-4777-8777-777777777777";
 
+/**
+ * ⚠ THE FIRST OPEN STATUS IS THE FALLBACK, AND IT IS FIRST HERE ON PURPOSE.
+ * `listStudentLeadCatalogue()` returns active statuses ordered by `sort_order`
+ * then name, and `defaultStudentStatus()` takes the first OPEN one — never a
+ * row matched by the name "New Lead", because 0087's header is explicit that an
+ * admin may rename every seeded row. So the fixture is ordered as the real
+ * query would return it, and the test that the fallback moves when the ORDER
+ * moves is below.
+ */
 const catalogue: StudentLeadCatalogue = {
   statuses: [
+    { id: NEW, name: "New Lead", category: "open" },
     { id: OPEN, name: "Counselling Pending", category: "open" },
     { id: CLOSED, name: "Not Interested", category: "closed" },
   ],
@@ -152,7 +170,11 @@ const catalogue: StudentLeadCatalogue = {
     { id: SUB_OF_OPEN, statusId: OPEN, name: "Fees Discussion Pending" },
     { id: SUB_OF_CLOSED, statusId: CLOSED, name: "Financial Issue" },
   ],
-  programs: [{ id: PROGRAM, name: "B.Tech Computer Science" }],
+  programs: [
+    { id: PROGRAM, name: "B.Tech Computer Science" },
+    { id: PROGRAM_2, name: "B.Tech Civil Engineering" },
+    { id: PROGRAM_3, name: "BBA (Aviation)" },
+  ],
 };
 
 const HEADER = [
@@ -180,8 +202,16 @@ const GOOD = [
 
 const parse = (
   rows: (string | null)[][],
-  existing: { name: string; mobile: string | null }[] = [],
+  existing: { mobile: string | null; email: string | null }[] = [],
 ) => parseStudentLeadSheet(rows.map((r) => r.map((c) => c ?? "")), catalogue, existing);
+
+/** The one row of a single-row parse, or a thrown test failure. */
+function only(result: ReturnType<typeof parse>): StudentImportRow {
+  if (!result.ok) throw new Error(`expected a parse, got: ${result.error}`);
+  const row = result.rows[0];
+  if (!row) throw new Error("expected one row");
+  return row;
+}
 
 /* ------------------------------------------------------------------ */
 
@@ -193,8 +223,11 @@ describe("the heading alias map", () => {
    * be silently unrecognised, which is the kind of bug that looks like "the
    * importer ignored my Mobile column".
    */
-  it("holds only normalised keys", () => {
-    for (const key of Object.keys(STUDENT_LEAD_COLUMNS)) {
+  it("holds only normalised keys, in both tables", () => {
+    for (const key of [
+      ...Object.keys(STUDENT_LEAD_COLUMNS),
+      ...Object.keys(STUDENT_LEAD_EXTRA_COLUMNS),
+    ]) {
       expect(key, key).toBe(key.toLowerCase().trim());
       expect(key, key).not.toMatch(/\s{2,}/);
       expect(key, key).not.toMatch(/[:*]$/);
@@ -208,9 +241,50 @@ describe("the heading alias map", () => {
     }
   });
 
+  /**
+   * ⚠ THE TWO TABLES MUST BE DISJOINT. A heading in both would be ambiguous
+   * between filling a field and being kept beside it — `headerColumnsIn()`
+   * resolves it in the field's favour, so the entry in the extras table would
+   * be dead code nobody could see was dead.
+   */
+  it("never lists one heading as both a field and an extra", () => {
+    for (const key of Object.keys(STUDENT_LEAD_EXTRA_COLUMNS)) {
+      expect(
+        (STUDENT_LEAD_COLUMNS as Record<string, string>)[key],
+        key,
+      ).toBeUndefined();
+    }
+  });
+
+  /** The client's section 3, spelling by spelling. */
+  it("accepts every alias the brief names", () => {
+    const found = findStudentLeadHeader([
+      [
+        "Full Name",
+        "Contact Number",
+        "Email Address",
+        "Course",
+        "Lead Status",
+        "Sub Stage",
+        "Follow-up Date",
+        "Notes",
+      ],
+    ]);
+    expect([...(found?.columns.values() ?? [])]).toEqual([
+      "student_name",
+      "mobile",
+      "email",
+      "program",
+      "status",
+      "sub_status",
+      "follow_up_date",
+      "remarks",
+    ]);
+  });
+
   it("accepts the spellings a hand-typed sheet actually uses", () => {
     const found = findStudentLeadHeader([
-      ["Name", "Phone", "Email", "Course", "Status", "Sub-Status", "Follow Up Date", "Notes"],
+      ["Name", "Phone", "Email", "Programme", "Status", "Sub-Status", "Follow Up Date", "Remark"],
       ["Asha", "9876543210", "", "", "Counselling Pending", "", "2026-12-20", ""],
     ]);
     expect(found).not.toBeNull();
@@ -234,7 +308,7 @@ describe("the heading alias map", () => {
    */
   it("matches a heading carrying non-breaking spaces and a trailing colon", () => {
     const found = findStudentLeadHeader([
-      ["Student Name", "Status:"],
+      ["Student Name", "Status:"],
       ["Asha", "Counselling Pending"],
     ]);
     expect([...(found?.columns.values() ?? [])]).toEqual([
@@ -251,10 +325,9 @@ describe("the heading alias map", () => {
   });
 
   /**
-   * ⚠ STATUS IS NOT REQUIRED, which looks wrong and is not. A sheet without
-   * it is importable and every row is refused per row with a named reason —
-   * strictly more useful than one message about a missing column, because it
-   * is the same information plus the rows.
+   * ⚠ THE NAME IS THE ONLY COLUMN-LEVEL REQUIREMENT, and after the relaxation
+   * that is the whole of it. Status was never on this list; what has gone is
+   * the per-ROW refusal that made its absence fatal anyway.
    */
   it("requires the name column and nothing else", () => {
     expect([...STUDENT_LEAD_REQUIRED_COLUMNS]).toEqual(["student_name"]);
@@ -317,12 +390,15 @@ describe("finding the sheet in a workbook", () => {
 
   /**
    * A NAME ALONE IS NOT ENOUGH to identify the sheet — "Name" is a column in
-   * almost anything, including a pivot's row labels.
+   * almost anything, including a pivot's row labels. An EMAIL is now one of the
+   * four that qualify, so a file carrying names and addresses and nothing else
+   * is a sheet rather than a mystery.
    */
   it("does not claim a sheet that only has a Name column", () => {
     expect(sheetIsStudentLeadSheet([["Name"], ["Asha"]])).toBe(false);
     expect(sheetIsStudentLeadSheet([["Name", "Status"], ["Asha", "x"]])).toBe(true);
     expect(sheetIsStudentLeadSheet([["Name", "Phone"], ["Asha", "x"]])).toBe(true);
+    expect(sheetIsStudentLeadSheet([["Name", "Email"], ["Asha", "x"]])).toBe(true);
   });
 
   /**
@@ -386,8 +462,7 @@ describe("parseSheetDate", () => {
   /**
    * ⚠ D/M/Y IS READ AND M/D/Y IS NOT GUESSED. 07/12/2026 is valid under both,
    * so guessing would silently file a lead five months out. Indian users write
-   * D/M/Y; anything that does not parse that way is refused and the row says
-   * which column to fix.
+   * D/M/Y; anything that does not parse that way is dropped and flagged.
    */
   it("reads D/M/Y and never guesses M/D/Y", () => {
     expect(parseSheetDate("20/12/2026")).toBe("2026-12-20");
@@ -408,128 +483,426 @@ describe("parseSheetDate", () => {
   });
 });
 
-describe("classifying a row", () => {
-  it("accepts a complete, correct row", () => {
-    const parsed = parse([HEADER, GOOD]);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    expect(parsed.counts).toEqual({ valid: 1, duplicate: 0, invalid: 0 });
-    expect(parsed.rows[0]?.verdict).toBe("valid");
-    expect(parsed.rows[0]?.follow_up_date).toBe("2026-12-20");
-  });
+/* ------------------------------------------------------------------ */
+/* Contact details                                                     */
+/* ------------------------------------------------------------------ */
 
-  it("refuses a row with no name, and says so", () => {
-    const parsed = parse([HEADER, ["", "", "", "", "Not Interested", "", "", ""]]);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    expect(parsed.rows[0]?.verdict).toBe("invalid");
-    expect(parsed.rows[0]?.reason).toContain("Student Name is required");
-  });
-
-  it("refuses a malformed mobile and email, and accepts absent ones", () => {
-    const bad = parse([
-      HEADER,
-      ["Asha", "98765", "not-an-email", "", "Not Interested", "", "", ""],
-    ]);
-    if (!bad.ok) throw new Error("expected a parse");
-    expect(bad.rows[0]?.verdict).toBe("invalid");
-    expect(bad.rows[0]?.reason).toContain("ten digits");
-    expect(bad.rows[0]?.reason).toContain("email address");
-
-    const fine = parse([HEADER, ["Asha", "", "", "", "Not Interested", "", "", ""]]);
-    if (!fine.ok) throw new Error("expected a parse");
-    expect(fine.rows[0]?.verdict).toBe("valid");
+describe("normalising a contact", () => {
+  /**
+   * ⚠ THE COLUMN IS `^[0-9]{10}$` AND A REAL FILE IS NOT. Refusing these was
+   * the second commonest reason a row did not import, and every one of them is
+   * the same phone number written by somebody who was not thinking about a
+   * regex.
+   */
+  it("cleans the shapes a real sheet carries", () => {
+    expect(normaliseMobile("9876543210")).toBe("9876543210");
+    expect(normaliseMobile(" 98765 43210 ")).toBe("9876543210");
+    expect(normaliseMobile("+91-9876543210")).toBe("9876543210");
+    expect(normaliseMobile("91 9876543210")).toBe("9876543210");
+    expect(normaliseMobile("09876543210")).toBe("9876543210");
+    expect(normaliseMobile("(0)98765-43210")).toBe("9876543210");
+    expect(normaliseMobile("+91 (987) 654-3210")).toBe("9876543210");
   });
 
   /**
-   * Names are resolved against the ACTIVE catalogue by the same
-   * `lower(btrim(...))` fold the RPC uses — so the preview cannot promise a
-   * match the server then refuses.
+   * ⚠ A TRAILING ".0" GOES FIRST. A numeric cell can arrive as "9876543210.0",
+   * and stripping punctuation before that leaves eleven digits with a nonsense
+   * one on the end — which would then be read as a trunk-zero number and
+   * silently lose a digit.
    */
+  it("survives a cell Excel decided was a number", () => {
+    expect(normaliseMobile("9876543210.0")).toBe("9876543210");
+    expect(normaliseMobile("9876543210.00")).toBe("9876543210");
+  });
+
+  /** Two numbers in one cell: the first usable one, not their concatenation. */
+  it("takes the first usable number from a cell holding two", () => {
+    expect(normaliseMobile("9876543210 / 9000000000")).toBe("9876543210");
+    expect(normaliseMobile("na, 9000000000")).toBe("9000000000");
+  });
+
+  it("gives up rather than guessing", () => {
+    expect(normaliseMobile("")).toBeNull();
+    expect(normaliseMobile("98765")).toBeNull();
+    expect(normaliseMobile("not a number")).toBeNull();
+    // Fifteen digits is not a phone number with something in front of it.
+    expect(normaliseMobile("123456789012345")).toBeNull();
+  });
+
+  it("reads an address out of the shapes a sheet carries", () => {
+    expect(normaliseEmail("asha@example.com")).toBe("asha@example.com");
+    expect(normaliseEmail("  asha@example.com ")).toBe("asha@example.com");
+    expect(normaliseEmail("Asha <asha@example.com>")).toBe("asha@example.com");
+    expect(normaliseEmail("mailto:asha@example.com")).toBe("asha@example.com");
+    // One student, two addresses; the lead holds one.
+    expect(normaliseEmail("asha@example.com, parent@example.com")).toBe(
+      "asha@example.com",
+    );
+  });
+
+  /**
+   * ⚠ NOTHING IS LOWER-CASED. The local part of an address is case-sensitive
+   * by the standard even though almost nobody treats it so, and this module
+   * has no business deciding that on a rep's behalf.
+   */
+  it("does not rewrite the case of an address", () => {
+    expect(normaliseEmail("Asha.Mehta@Example.com")).toBe("Asha.Mehta@Example.com");
+  });
+
+  it("gives up on something that is not an address", () => {
+    expect(normaliseEmail("")).toBeNull();
+    expect(normaliseEmail("not-an-email")).toBeNull();
+    expect(normaliseEmail("asha@example")).toBeNull();
+    expect(normaliseEmail("n/a")).toBeNull();
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Matching a programme                                                */
+/* ------------------------------------------------------------------ */
+
+describe("matching a programme", () => {
+  it("matches the catalogue's own spelling exactly", () => {
+    expect(matchProgram(catalogue, "B.Tech Computer Science")).toEqual({
+      kind: "exact",
+      name: "B.Tech Computer Science",
+    });
+    // Case and padding fold, which is the comparison the RPC makes.
+    expect(matchProgram(catalogue, "  b.tech COMPUTER science ").kind).toBe(
+      "exact",
+    );
+  });
+
+  /** Punctuation and spacing stop mattering once both sides are slugged. */
+  it("matches past punctuation and spacing", () => {
+    expect(matchProgram(catalogue, "BTech Computer Science").name).toBe(
+      "B.Tech Computer Science",
+    );
+    expect(matchProgram(catalogue, "bba aviation").name).toBe("BBA (Aviation)");
+  });
+
+  /**
+   * ⚠ CONTAINMENT ONLY WHEN IT IS UNIQUE, and this is the pair that proves it.
+   * "Computer Science" picks out one programme; "B.Tech" is the prefix of two,
+   * so it has no answer at all rather than the first one.
+   */
+  it("matches a unique containment and refuses an ambiguous one", () => {
+    expect(matchProgram(catalogue, "Computer Science")).toEqual({
+      kind: "approximate",
+      name: "B.Tech Computer Science",
+    });
+    expect(matchProgram(catalogue, "B.Tech")).toEqual({
+      kind: "none",
+      name: null,
+    });
+  });
+
+  /**
+   * ⚠ A WRONG MATCH IS WORSE THAN NO MATCH. "Not Assigned" is a visible gap a
+   * rep fixes in ten seconds; a lead quietly filed under the wrong programme is
+   * a reporting error nobody ever notices. So a genuinely different programme
+   * does not match at any distance.
+   */
+  it("never matches a different programme", () => {
+    expect(matchProgram(catalogue, "M.Sc Physics").kind).toBe("none");
+    expect(matchProgram(catalogue, "MBA").kind).toBe("none");
+    expect(matchProgram(catalogue, "").kind).toBe("none");
+  });
+
+  it("reports an approximate match as approximate", () => {
+    const match = matchProgram(catalogue, "B Tech Computer Sciences");
+    expect(match.name).toBe("B.Tech Computer Science");
+    expect(match.kind).toBe("approximate");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* The fallback status                                                 */
+/* ------------------------------------------------------------------ */
+
+describe("the status a row with no status is filed at", () => {
+  /**
+   * ⚠ BY POSITION, NEVER BY NAME. 0087's header: "nothing in the application
+   * matches any of them by name", because an admin may rename every seeded row
+   * from Settings. The first ACTIVE OPEN status in their own sort order is the
+   * pipeline's entry point by construction.
+   */
+  it("is the first open status in the admin's order", () => {
+    expect(defaultStudentStatus(catalogue)?.name).toBe("New Lead");
+  });
+
+  it("follows the order rather than the name", () => {
+    const reordered: StudentLeadCatalogue = {
+      ...catalogue,
+      statuses: [
+        { id: OPEN, name: "Counselling Pending", category: "open" },
+        { id: NEW, name: "New Lead", category: "open" },
+      ],
+    };
+    expect(defaultStudentStatus(reordered)?.name).toBe("Counselling Pending");
+  });
+
+  /** A closed-only catalogue still has to put a row somewhere. */
+  it("falls back to the first status when none is open", () => {
+    const closedOnly: StudentLeadCatalogue = {
+      ...catalogue,
+      statuses: [{ id: CLOSED, name: "Not Interested", category: "closed" }],
+    };
+    expect(defaultStudentStatus(closedOnly)?.name).toBe("Not Interested");
+  });
+
+  it("has no answer for an empty catalogue", () => {
+    expect(
+      defaultStudentStatus({ statuses: [], subStatuses: [], programs: [] }),
+    ).toBeNull();
+  });
+
+  /**
+   * ⚠ AND THE PARSE REFUSES THE FILE RATHER THAN EVERY ROW IN IT. With no
+   * statuses there is nowhere for ANY row to go, and reporting that fifty times
+   * as "that row could not be saved" would bury the one thing an admin has to
+   * do about it.
+   */
+  it("refuses the whole file when no status is configured", () => {
+    const parsed = parseStudentLeadSheet(
+      [HEADER, GOOD],
+      { statuses: [], subStatuses: [], programs: [] },
+    );
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) expect(parsed.error).toContain("No lead statuses");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Classifying a row                                                   */
+/* ------------------------------------------------------------------ */
+
+describe("the only two hard requirements", () => {
+  /** The client's section 2, both halves. */
+  it("imports a name with a mobile and nothing else", () => {
+    const row = only(parse([HEADER, ["Asha", "9876543210", "", "", "", "", "", ""]]));
+    expect(row.verdict).toBe("valid");
+    expect(row.reason).toBe("");
+  });
+
+  it("imports a name with an email and nothing else", () => {
+    const row = only(
+      parse([HEADER, ["Asha", "", "asha@example.com", "", "", "", "", ""]]),
+    );
+    expect(row.verdict).toBe("valid");
+  });
+
+  it("refuses a row with neither a mobile nor an email", () => {
+    const row = only(parse([HEADER, ["Asha", "", "", "BBA", "", "", "", "Keen"]]));
+    expect(row.verdict).toBe("invalid");
+    expect(row.reason).toContain("mobile number or an email address");
+  });
+
+  it("refuses a row with no name", () => {
+    const row = only(
+      parse([HEADER, ["", "9876543210", "", "", "Not Interested", "", "", ""]]),
+    );
+    expect(row.verdict).toBe("invalid");
+    expect(row.reason).toContain("Student Name is required");
+  });
+
+  /** The column is 160; truncating a person's name is not a cleaning op. */
+  it("refuses a name longer than the column", () => {
+    const row = only(
+      parse([HEADER, ["A".repeat(161), "9876543210", "", "", "", "", "", ""]]),
+    );
+    expect(row.verdict).toBe("invalid");
+    expect(row.reason).toContain("longer than 160");
+  });
+});
+
+describe("what used to refuse a row and no longer does", () => {
+  /**
+   * ⚠ THESE FOUR ARE THE CLIENT'S FILE. Fifty rows, no Status column, no
+   * Follow-up Date column, programmes spelled their way — and under the old
+   * rules each of these was a refusal, which is how "50 rows detected, 0
+   * imported" happened.
+   */
+  it("imports a row with no status, and names where it went", () => {
+    const row = only(
+      parse([HEADER, ["Asha", "9876543210", "", "", "", "", "", ""]]),
+    );
+    expect(row.verdict).toBe("valid");
+    expect(row.status).toBeNull();
+    expect(row.status_name).toBe("New Lead");
+    expect(row.flags).toContain("status_defaulted");
+  });
+
+  it("imports a row whose status is not one of ours, and preserves it", () => {
+    const row = only(
+      parse([HEADER, ["Asha", "9876543210", "", "", "Hot Lead", "", "", ""]]),
+    );
+    expect(row.verdict).toBe("valid");
+    // The raw text travels so the RPC can store it in unmapped_status.
+    expect(row.status).toBe("Hot Lead");
+    expect(row.status_name).toBe("New Lead");
+    expect(row.flags).toContain("status_unmatched");
+  });
+
+  it("imports a row whose programme is not on the list, and preserves it", () => {
+    const row = only(
+      parse([HEADER, ["Asha", "9876543210", "", "BBA Aeronautics", "", "", "", ""]]),
+    );
+    expect(row.verdict).toBe("valid");
+    expect(row.program).toBe("BBA Aeronautics");
+    expect(row.program_name).toBeNull();
+    expect(row.flags).toContain("program_unmatched");
+  });
+
+  /**
+   * ⚠ FO048 IS SATISFIED, NOT BYPASSED. The database still demands a follow-up
+   * date on an open status; the IMPORT stops demanding one from the file, and
+   * `bulk_insert_student_leads()` fills it from `app_today()`. All the parser
+   * does is flag the rows that will be affected, so the summary can say so.
+   */
+  it("imports an open status with no follow-up date, and flags it", () => {
+    const row = only(
+      parse([
+        HEADER,
+        ["Asha", "9876543210", "", "", "Counselling Pending", "", "", ""],
+      ]),
+    );
+    expect(row.verdict).toBe("valid");
+    expect(row.follow_up_date).toBeNull();
+    expect(row.flags).toContain("follow_up_defaulted");
+  });
+
+  /** A closed status owes nothing, so nothing is flagged. */
+  it("does not flag a closed status with no date", () => {
+    const row = only(
+      parse([HEADER, ["Asha", "9876543210", "", "", "Not Interested", "", "", ""]]),
+    );
+    expect(row.flags).not.toContain("follow_up_defaulted");
+  });
+
+  it("imports a sub status under the wrong parent, dropping it", () => {
+    const row = only(
+      parse([
+        HEADER,
+        [
+          "Asha",
+          "9876543210",
+          "",
+          "",
+          "Counselling Pending",
+          "Financial Issue",
+          "2026-12-20",
+          "",
+        ],
+      ]),
+    );
+    expect(row.verdict).toBe("valid");
+    expect(row.sub_status_name).toBeNull();
+    expect(row.flags).toContain("sub_status_dropped");
+    // Kept where the rep can see it rather than thrown away.
+    expect(row.extra_fields["Sub Status (as in the file)"]).toBe("Financial Issue");
+  });
+
+  it("imports a mobile it cannot read, keeping the text", () => {
+    const row = only(
+      parse([HEADER, ["Asha", "98765", "asha@example.com", "", "", "", "", ""]]),
+    );
+    expect(row.verdict).toBe("valid");
+    expect(row.mobile).toBeNull();
+    expect(row.flags).toContain("mobile_unreadable");
+    expect(row.extra_fields["Mobile Number (as in the file)"]).toBe("98765");
+  });
+
+  it("imports a follow-up date it cannot read, keeping the text", () => {
+    const row = only(
+      parse([
+        HEADER,
+        ["Asha", "9876543210", "", "", "Not Interested", "", "next week", ""],
+      ]),
+    );
+    expect(row.verdict).toBe("valid");
+    expect(row.follow_up_date).toBeNull();
+    expect(row.flags).toContain("follow_up_unreadable");
+    expect(row.extra_fields["Follow-up Date (as in the file)"]).toBe("next week");
+  });
+
+  /**
+   * ⚠ AND THE WHOLE FILE, END TO END. A fifty-row sheet shaped like the
+   * client's — no Status column at all, programmes spelled their way, no
+   * Follow-up Date — imports fifty.
+   */
+  it("imports the client's shape: fifty rows, no status column, no dates", () => {
+    const header = ["Full Name", "Contact Number", "Email ID", "Course"];
+    const rows = Array.from({ length: 50 }, (_, i) => [
+      `Student ${i + 1}`,
+      `98765${String(43210 + i).padStart(5, "0")}`,
+      `student${i + 1}@example.com`,
+      // A mix: matched exactly, matched approximately, and not at all.
+      i % 3 === 0 ? "B.Tech Computer Science" : i % 3 === 1 ? "BTech Civil" : "BBA Aeronautics",
+    ]);
+
+    const parsed = parse([header, ...rows]);
+    if (!parsed.ok) throw new Error(`expected a parse, got: ${parsed.error}`);
+
+    expect(parsed.rows).toHaveLength(50);
+    expect(parsed.counts).toEqual({ valid: 50, duplicate: 0, invalid: 0 });
+    expect(importPayload(parsed.rows, true)).toHaveLength(50);
+
+    // Every row went to the pipeline's entry status, and every one of them
+    // will be given a follow-up for today.
+    expect(parsed.flagCounts.status_defaulted).toBe(50);
+    expect(parsed.flagCounts.follow_up_defaulted).toBe(50);
+    expect(parsed.defaultStatusName).toBe("New Lead");
+
+    // 17 exact, 17 approximate ("BTech Civil" -> B.Tech Civil Engineering),
+    // 16 kept as written.
+    expect(parsed.flagCounts.program_unmatched).toBe(16);
+    expect(parsed.flagCounts.program_approximate).toBe(17);
+  });
+});
+
+describe("rows that still behave exactly as they did", () => {
+  it("accepts a complete, correct row", () => {
+    const parsed = parse([HEADER, GOOD]);
+    if (!parsed.ok) throw new Error("expected a parse");
+    expect(parsed.counts).toEqual({ valid: 1, duplicate: 0, invalid: 0 });
+    expect(parsed.rows[0]?.follow_up_date).toBe("2026-12-20");
+    expect(parsed.rows[0]?.sub_status_name).toBe("Fees Discussion Pending");
+    // A clean row adjusts nothing, so the summary has nothing to say about it.
+    expect(parsed.rows[0]?.flags).toEqual([]);
+  });
+
   it("matches a status and programme case- and padding-insensitively", () => {
-    const parsed = parse([
-      HEADER,
-      [
-        "Asha",
-        "",
-        "",
-        "  b.tech COMPUTER science ",
-        " counselling PENDING ",
-        "",
-        "2026-12-20",
-        "",
-      ],
-    ]);
-    if (!parsed.ok) throw new Error("expected a parse");
-    expect(parsed.rows[0]?.verdict).toBe("valid");
-  });
-
-  it("refuses an unknown programme, status and sub-status by name", () => {
-    const parsed = parse([
-      HEADER,
-      ["Asha", "", "", "BBA", "Counselling Pending", "", "2026-12-20", ""],
-      ["Bina", "", "", "", "Thinking about it", "", "", ""],
-    ]);
-    if (!parsed.ok) throw new Error("expected a parse");
-    expect(parsed.rows[0]?.reason).toContain("“BBA” is not on the list");
-    expect(parsed.rows[1]?.reason).toContain("“Thinking about it” is not on the list");
-  });
-
-  /** FO047's browser half: the pair, not either field alone. */
-  it("refuses a sub-status belonging to another status", () => {
-    const parsed = parse([
-      HEADER,
-      [
-        "Asha",
-        "",
-        "",
-        "",
-        "Counselling Pending",
-        "Financial Issue",
-        "2026-12-20",
-        "",
-      ],
-    ]);
-    if (!parsed.ok) throw new Error("expected a parse");
-    expect(parsed.rows[0]?.verdict).toBe("invalid");
-    expect(parsed.rows[0]?.reason).toContain("does not belong to status");
-  });
-
-  /** FO048's browser half, and only asked once the status has resolved. */
-  it("requires a date on an open status and not on a closed one", () => {
-    const missing = parse([
-      HEADER,
-      ["Asha", "", "", "", "Counselling Pending", "", "", ""],
-    ]);
-    if (!missing.ok) throw new Error("expected a parse");
-    expect(missing.rows[0]?.verdict).toBe("invalid");
-    expect(missing.rows[0]?.reason).toContain("Follow-up Date is needed");
-
-    const closed = parse([
-      HEADER,
-      ["Bina", "", "", "", "Not Interested", "", "", ""],
-    ]);
-    if (!closed.ok) throw new Error("expected a parse");
-    expect(closed.rows[0]?.verdict).toBe("valid");
-  });
-
-  it("does not ask for a date against a status that does not exist", () => {
-    const parsed = parse([HEADER, ["Asha", "", "", "", "Nonsense", "", "", ""]]);
-    if (!parsed.ok) throw new Error("expected a parse");
-    // One mistake, one reason. "A date is needed" against a status nobody has
-    // heard of would be a second error about the same thing.
-    expect(parsed.rows[0]?.reason).not.toContain("Follow-up Date is needed");
+    const row = only(
+      parse([
+        HEADER,
+        [
+          "Asha",
+          "9876543210",
+          "",
+          "  b.tech COMPUTER science ",
+          " counselling PENDING ",
+          "",
+          "2026-12-20",
+          "",
+        ],
+      ]),
+    );
+    expect(row.verdict).toBe("valid");
+    expect(row.program_name).toBe("B.Tech Computer Science");
+    expect(row.status_name).toBe("Counselling Pending");
   });
 
   it("normalises a serial date into the row it hands on", () => {
-    const parsed = parse([
-      HEADER,
-      ["Asha", "", "", "", "Counselling Pending", "", "46376", ""],
-    ]);
-    if (!parsed.ok) throw new Error("expected a parse");
-    expect(parsed.rows[0]?.verdict).toBe("valid");
+    const row = only(
+      parse([
+        HEADER,
+        ["Asha", "9876543210", "", "", "Counselling Pending", "", "46376", ""],
+      ]),
+    );
+    expect(row.verdict).toBe("valid");
     // What the preview shows is what goes up.
-    expect(parsed.rows[0]?.follow_up_date).toBe("2026-12-20");
+    expect(row.follow_up_date).toBe("2026-12-20");
   });
 
   it("skips wholly blank rows and counts them", () => {
@@ -542,34 +915,150 @@ describe("classifying a row", () => {
   });
 
   it("refuses a sheet with a header and no data", () => {
-    const parsed = parse([HEADER]);
-    expect(parsed.ok).toBe(false);
+    expect(parse([HEADER]).ok).toBe(false);
   });
 
   it("refuses a sheet with no recognisable header at all", () => {
-    const parsed = parse([["Total", "Count"], ["12", "4"]]);
-    expect(parsed.ok).toBe(false);
+    expect(parse([["Total", "Count"], ["12", "4"]]).ok).toBe(false);
   });
 });
 
+/* ------------------------------------------------------------------ */
+/* Extra columns                                                       */
+/* ------------------------------------------------------------------ */
+
+describe("preserving the columns we have no field for", () => {
+  const EXTRA_HEADER = [
+    "Student Name",
+    "Mobile",
+    "Institute Name",
+    "City",
+    "Pin Code",
+    "Parent Mobile",
+    "Lead Source",
+    "Hostel Required",
+  ];
+  const EXTRA_ROW = [
+    "Asha Mehta",
+    "9876543210",
+    "St Xavier's",
+    "Kolkata",
+    "700016",
+    "9000000000",
+    "Walk-in",
+    "Yes",
+  ];
+
+  /** The client's section 6 — named columns under a canonical label. */
+  it("keeps the named extras under one label each", () => {
+    const row = only(parse([EXTRA_HEADER, EXTRA_ROW]));
+    expect(row.verdict).toBe("valid");
+    expect(row.extra_fields).toEqual({
+      Institute: "St Xavier's",
+      City: "Kolkata",
+      PIN: "700016",
+      "Parent Contact": "9000000000",
+      Source: "Walk-in",
+      // ⚠ "and others": a heading we cannot name keeps the rep's own wording,
+      // which is better than a label we invented for it.
+      "Hostel Required": "Yes",
+    });
+    expect(row.flags).toContain("extras_kept");
+  });
+
+  /** The screen lists them, so the rep knows what is being carried along. */
+  it("reports the extra columns it is keeping", () => {
+    const parsed = parse([EXTRA_HEADER, EXTRA_ROW]);
+    if (!parsed.ok) throw new Error("expected a parse");
+    expect(parsed.extraColumns).toEqual([
+      "Institute",
+      "City",
+      "PIN",
+      "Parent Contact",
+      "Source",
+      "Hostel Required",
+    ]);
+  });
+
+  /** An empty cell is absent, not an empty string on the lead. */
+  it("keeps nothing for a blank cell", () => {
+    const row = only(
+      parse([EXTRA_HEADER, ["Asha", "9876543210", "", "Kolkata", "", "", "", ""]]),
+    );
+    expect(row.extra_fields).toEqual({ City: "Kolkata" });
+  });
+
+  /** A blank heading is a spacer; "" is not a label anybody can read. */
+  it("ignores a column with no heading", () => {
+    const row = only(
+      parse([
+        ["Student Name", "Mobile", "", "City"],
+        ["Asha", "9876543210", "ignored", "Kolkata"],
+      ]),
+    );
+    expect(row.extra_fields).toEqual({ City: "Kolkata" });
+  });
+
+  /**
+   * ⚠ A SECOND SPELLING OF A FIELD IS NOT AN EXTRA. A sheet carrying both
+   * "Mobile" and "Phone" takes the leftmost as the field; printing the other
+   * as a kept column would show the number twice on the lead, once as a field
+   * and once as a note.
+   */
+  it("does not keep a duplicate spelling of a mapped field", () => {
+    const row = only(
+      parse([
+        ["Student Name", "Mobile", "Phone"],
+        ["Asha", "9876543210", "9000000000"],
+      ]),
+    );
+    expect(row.extra_fields).toEqual({});
+  });
+
+  /** An extras-only row is not a lead: a city with no student is nothing. */
+  it("skips a row that has nothing but extras", () => {
+    const parsed = parse([EXTRA_HEADER, EXTRA_ROW, ["", "", "", "Kolkata", "", "", "", ""]]);
+    if (!parsed.ok) throw new Error("expected a parse");
+    // Counted as a row, because something was in it — but refused for having
+    // no name and no contact rather than silently dropped.
+    expect(parsed.rows).toHaveLength(2);
+    expect(parsed.rows[1]?.verdict).toBe("invalid");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Duplicates                                                          */
+/* ------------------------------------------------------------------ */
+
 describe("duplicate detection", () => {
   /**
-   * ⚠ A WARNING, NEVER AN AUTOMATIC EXCLUSION. Two students can share a name
-   * and a blank mobile; `student_leads` has no unique key on either, on
-   * purpose. The rep is the one who knows.
+   * ⚠ A WARNING, NEVER AN AUTOMATIC EXCLUSION, AND NEVER AN OVERWRITE. The
+   * import only ever inserts, so the worst a duplicate can do is sit beside
+   * the lead it resembles. The rep is the one who knows.
    */
-  it("flags a row matching an existing lead, and keeps it importable", () => {
+  it("flags a row matching an existing lead's mobile, and keeps it importable", () => {
     const parsed = parse([HEADER, GOOD], [
-      { name: "asha mehta", mobile: "9876543210" },
+      { mobile: "9876543210", email: null },
     ]);
     if (!parsed.ok) throw new Error("expected a parse");
     expect(parsed.rows[0]?.verdict).toBe("duplicate");
     expect(parsed.counts).toEqual({ valid: 0, duplicate: 1, invalid: 0 });
 
-    // Included when the rep says so, excluded when they do not. Never dropped
-    // by the parser.
+    // Included by default, excluded when the rep skips them. Never dropped by
+    // the parser.
     expect(importPayload(parsed.rows, true)).toHaveLength(1);
     expect(importPayload(parsed.rows, false)).toHaveLength(0);
+  });
+
+  /** ⚠ THE EMAIL IS HALF THE RULE, which is what the old name+mobile key missed. */
+  it("flags a row matching an existing lead's email", () => {
+    const parsed = parse([HEADER, GOOD], [
+      { mobile: null, email: "ASHA@EXAMPLE.COM" },
+    ]);
+    if (!parsed.ok) throw new Error("expected a parse");
+    // Folded on both sides: an address differing only in case is the same
+    // address for this purpose.
+    expect(parsed.rows[0]?.verdict).toBe("duplicate");
   });
 
   /**
@@ -578,31 +1067,46 @@ describe("duplicate detection", () => {
    * student twice and nothing in the database can catch it, because neither
    * row exists yet.
    */
-  it("flags the SECOND of two identical rows in one file", () => {
-    const parsed = parse([HEADER, GOOD, GOOD]);
+  it("flags the SECOND of two rows sharing a number in one file", () => {
+    const parsed = parse([
+      HEADER,
+      GOOD,
+      // A different name and no email — the same person, entered twice.
+      ["Asha M", "9876543210", "", "", "Not Interested", "", "", ""],
+    ]);
     if (!parsed.ok) throw new Error("expected a parse");
     expect(parsed.rows[0]?.verdict).toBe("valid");
     expect(parsed.rows[1]?.verdict).toBe("duplicate");
   });
 
-  it("matches on name AND mobile, so a namesake with another number is not one", () => {
-    const parsed = parse([HEADER, GOOD], [
-      { name: "asha mehta", mobile: "9000000000" },
+  /**
+   * ⚠ A NAME IS NOT PART OF THE KEY ANY MORE, and this is the pair that says
+   * why. Two students really can share a name; one student entered under two
+   * spellings of theirs really is one student. The number decides.
+   */
+  it("does not flag a namesake with another number", () => {
+    const parsed = parse([
+      HEADER,
+      GOOD,
+      ["Asha Mehta", "9000000000", "other@example.com", "", "Not Interested", "", "", ""],
     ]);
     if (!parsed.ok) throw new Error("expected a parse");
-    expect(parsed.rows[0]?.verdict).toBe("valid");
+    expect(parsed.rows[1]?.verdict).toBe("valid");
   });
 
   /** An INVALID row is never also a duplicate: one verdict, the actionable one. */
   it("reports a broken row as invalid rather than as a duplicate", () => {
-    const parsed = parse(
-      [HEADER, ["Asha Mehta", "9876543210", "", "", "Nonsense", "", "", ""]],
-      [{ name: "asha mehta", mobile: "9876543210" }],
-    );
+    const parsed = parse([HEADER, ["", "9876543210", "", "", "", "", "", ""]], [
+      { mobile: "9876543210", email: null },
+    ]);
     if (!parsed.ok) throw new Error("expected a parse");
     expect(parsed.rows[0]?.verdict).toBe("invalid");
   });
 });
+
+/* ------------------------------------------------------------------ */
+/* The payload                                                         */
+/* ------------------------------------------------------------------ */
 
 describe("the payload posted to the server", () => {
   it("sends only the chosen rows, never the invalid ones", () => {
@@ -610,10 +1114,11 @@ describe("the payload posted to the server", () => {
       [
         HEADER,
         GOOD,
-        ["Bina", "", "", "", "Nonsense", "", "", ""],
-        ["Chandni", "", "", "", "Not Interested", "", "", ""],
+        // No name and no contact: the only kinds of refusal left.
+        ["", "", "", "", "", "", "", "Keen"],
+        ["Chandni", "9111111111", "", "", "Not Interested", "", "", ""],
       ],
-      [{ name: "asha mehta", mobile: "9876543210" }],
+      [{ mobile: "9876543210", email: null }],
     );
     if (!parsed.ok) throw new Error("expected a parse");
 
@@ -628,6 +1133,38 @@ describe("the payload posted to the server", () => {
   });
 
   /**
+   * ⚠ THE RAW TEXT AND THE MATCHED NAME BOTH TRAVEL, and the pair is the whole
+   * contract with `bulk_insert_student_leads()`: it resolves the NAME against
+   * the live catalogue under the caller's own session, and PRESERVES the raw
+   * text when nothing resolves. A payload carrying only one of the two would
+   * mean either no fuzzy matching or no preservation.
+   */
+  it("sends both the file's text and the catalogue's spelling", () => {
+    const parsed = parse([
+      HEADER,
+      ["Asha", "9876543210", "", "Computer Science", "Hot Lead", "", "", ""],
+    ]);
+    if (!parsed.ok) throw new Error("expected a parse");
+    const [row] = importPayload(parsed.rows, true);
+
+    expect(row?.program).toBe("Computer Science");
+    expect(row?.program_name).toBe("B.Tech Computer Science");
+    expect(row?.status).toBe("Hot Lead");
+    expect(row?.status_name).toBe("New Lead");
+  });
+
+  it("carries the extra columns up with the row", () => {
+    const parsed = parse([
+      ["Student Name", "Mobile", "City"],
+      ["Asha", "9876543210", "Kolkata"],
+    ]);
+    if (!parsed.ok) throw new Error("expected a parse");
+    expect(importPayload(parsed.rows, true)[0]?.extra_fields).toEqual({
+      City: "Kolkata",
+    });
+  });
+
+  /**
    * Every field crosses as text, because the RPC reads the whole row with
    * `->>`. `is_duplicate` is the string "true"/"false" for that reason.
    */
@@ -637,6 +1174,10 @@ describe("the payload posted to the server", () => {
     expect(typeof importPayload(parsed.rows, true)[0]?.is_duplicate).toBe("string");
   });
 });
+
+/* ------------------------------------------------------------------ */
+/* The workbooks this feature hands out                                */
+/* ------------------------------------------------------------------ */
 
 describe("the workbooks this feature hands out", () => {
   /**
@@ -656,12 +1197,32 @@ describe("the workbooks this feature hands out", () => {
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
 
-    // The example row is valid, and every "# ..." note is a row with a name
-    // and no status — refused, reported, and never imported. Documented in
-    // `buildStudentLeadTemplate()`'s header rather than hidden.
     expect(parsed.rows[0]?.verdict).toBe("valid");
     expect(parsed.rows[0]?.student_name).toBe("Asha Mehta");
-    expect(parsed.rows.slice(1).every((row) => row.verdict === "invalid")).toBe(true);
+  });
+
+  /**
+   * ⚠ THE "# ..." NOTES MUST STILL BE REFUSED, AND NOW BY A DIFFERENT RULE.
+   * They used to land as invalid with "Status is required."; a status is
+   * optional now, so what catches them is the one requirement that remains —
+   * a note carries no mobile and no email. The relaxation could easily have
+   * made the whole rules block importable, which is why this is asserted
+   * rather than assumed.
+   */
+  it("still refuses its own rules block, for want of a contact", () => {
+    const bytes = buildStudentLeadTemplate(catalogue);
+    const grid = readSheetGrid(
+      bytes,
+      sheetIsStudentLeadSheet,
+      noStudentLeadSheetMessage,
+    );
+    const parsed = parseStudentLeadSheet(grid, catalogue);
+    if (!parsed.ok) throw new Error("expected a parse");
+
+    const notes = parsed.rows.slice(1);
+    expect(notes.length).toBeGreaterThan(0);
+    expect(notes.every((row) => row.verdict === "invalid")).toBe(true);
+    expect(notes[0]?.reason).toContain("mobile number or an email address");
   });
 
   /**
@@ -676,7 +1237,7 @@ describe("the workbooks this feature hands out", () => {
       sheetIsStudentLeadSheet,
       noStudentLeadSheetMessage,
     );
-    expect(grid[1]).toContain("Counselling Pending");
+    expect(grid[1]).toContain("New Lead");
     expect(grid[1]).toContain("B.Tech Computer Science");
   });
 
@@ -695,7 +1256,7 @@ describe("the workbooks this feature hands out", () => {
    * Reason, deletes Row and Reason, and re-uploads the same file.
    */
   it("writes an error report in the template's column order", () => {
-    const parsed = parse([HEADER, ["Asha", "", "", "", "Nonsense", "", "", ""]]);
+    const parsed = parse([HEADER, ["Asha", "", "", "", "", "", "", "Keen"]]);
     if (!parsed.ok) throw new Error("expected a parse");
 
     const bytes = buildStudentLeadErrorReport(parsed.rows);
@@ -709,6 +1270,8 @@ describe("the workbooks this feature hands out", () => {
     expect(grid[0]?.[0]).toBe("Row");
     expect(grid[0]?.[1]).toBe("Student Name");
     expect(grid[0]?.[grid[0].length - 1]).toBe("Reason");
-    expect(grid[1]?.[grid[1].length - 1]).toContain("not on the list");
+    expect(grid[1]?.[grid[1].length - 1]).toContain(
+      "mobile number or an email address",
+    );
   });
 });

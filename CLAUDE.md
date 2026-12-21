@@ -310,10 +310,13 @@ Concretely, and true as of Phase 9:
 ## Deployment ceiling
 
 **The client is on the Workers Paid plan: 10 MiB gzipped**, and this app is at
-**3580 KiB** — about 35% of the ceiling, re-measured when the rep's
-consolidated institute-activity report landed (it read 3579 KiB before it; the
-twenty-five column sheet, the three number formats and the autofilter are the
-1.4 KiB between the two). 3579 was the figure when the Registered Institutes
+**3585 KiB** — about 35% of the ceiling, re-measured when the rep's student-lead
+import was relaxed (it read 3580 before it; the programme matcher, the two
+heading-alias tables and the compact summary are the 5 KiB between the two).
+3580 was the figure when the rep's consolidated institute-activity report
+landed, and 3579 before it — the twenty-five column sheet, the three number
+formats and the autofilter are the 1.4 KiB between those two. 3579 was the
+figure when the Registered Institutes
 Report landed, 3551 before it — the report's twenty-four column table, its
 four-sheet export and the multi-sheet .xlsx writer are those 28 KiB — and
 3523 KiB was the figure at 0092. The plan change that this file spent
@@ -339,6 +342,82 @@ between them and both stay — they cost nothing and a smaller Worker still star
 faster. See README for both.
 
 ## Engineering notes
+
+- **The REP's student-lead import takes the rep's file; the ADMIN's lead upload
+  takes the client's export. They are different features and the second one is
+  not relaxed.** The client uploaded a fifty-row sheet to Student Leads →
+  Import and the screen read fifty rows and imported none, because three rules
+  that are each defensible alone compose into a template validator: Status was
+  required per row, a programme had to match `public.programs` exactly, and
+  FO048 demanded a follow-up date against the status a date-less row defaults
+  to — "New Lead" is seeded `category = 'open'` (0087 §8), so the fallback
+  itself asked for the thing their file did not carry.
+
+  Migration 0104 relaxes it. **The only hard requirements are a name and one of
+  mobile/email**; programme, status, sub-status and follow-up date may all be
+  absent. Nothing is refused for being unrecognised — an unmatched programme
+  keeps its text in `student_leads.unmapped_program`, an unmatched status in
+  `unmapped_status`, and every column we have no field for in `extra_fields`.
+
+  ⚠ **FO048 IS SATISFIED, NOT BYPASSED, and that is the decision to argue with
+  rather than discover.** An open status with no date is given
+  `public.app_today()`. The alternatives were narrowing
+  `enforce_student_follow_up_when_open()` to UPDATE (which deletes the MANUAL
+  path's insert guarantee to fix the import's), a transaction-local GUC the
+  trigger reads (a bypass is a thing that gets reused), or leaving the date
+  null (fifty open leads nothing will ever remind the rep about — the dashboard
+  buckets read `student_follow_ups`). Today is not an invented measurement, it
+  is a PLAN, and it is the only honest plan for a new enquiry. 0104 §7b asserts
+  the trigger has grown neither a `tg_op` branch nor a `current_setting` read,
+  because a later edit "fixing" the import that way would silently remove the
+  rule from the manual path too.
+
+  ⚠ **The fallback status is resolved BY POSITION, never by the name "New
+  Lead"** — the first active OPEN status in the admin's own sort order, which
+  is the pipeline's entry point by construction. 0087's header is explicit that
+  "nothing in the application matches any of them by name"; §7d refuses to
+  apply if that literal appears in the function body, and
+  `defaultStudentStatus()` resolves identically in TypeScript so the preview
+  and the write cannot disagree about where a status-less row goes.
+
+  **The browser's match is an OFFER, not an instruction.** Each row carries
+  both the raw text and the catalogue spelling the browser matched it to; the
+  RPC resolves the name first and the raw second, against the ACTIVE catalogue
+  under the caller's own session, and preserves the raw when neither resolves.
+  That is what lets the fuzzy matching live in TypeScript — four passes, each
+  narrower than a guess, with a UNIQUENESS requirement that is the whole
+  difference from guessing: "B.Tech" against four B.Tech streams has four
+  answers, so it has none. **A wrong match is worse than no match**, because
+  "Not Assigned" is a visible gap a rep fixes in ten seconds and a lead quietly
+  filed under the wrong programme is a reporting error nobody notices.
+
+  ⚠ **AND THE FUZZINESS IS IN THE VALUES, NEVER IN THE HEADINGS.** A HEADING is
+  still resolved by exact alias and by nothing else — the note below is 0097's
+  and it is not reversed here; what the rep's importer adds is two alias tables
+  (one per field, one per kept column) and the rule that an unrecognised
+  heading is KEPT under its own wording rather than skipped. There is no
+  keyword matching on headings, no per-column dropdown and no remembered
+  answer, which is exactly what 0096 built and 0097 took out again.
+
+  **Duplicates are MOBILE OR EMAIL now, not `lower(name) + mobile`** — within
+  the file and against the rep's own leads. The old key missed the case that
+  matters: one student entered twice as "Asha Mehta" and "Asha M". A number or
+  an address identifies a person; a name does not, which is also why two
+  students sharing one are no longer flagged. Nothing is ever overwritten
+  either way: the import only inserts.
+
+  ⚠ **`extra_fields` IS ONE jsonb DOCUMENT AND THE TWO `unmapped_*` COLUMNS ARE
+  NOT KEYS IN IT**, because they are a different kind of fact. An extra field is
+  additional information; an unmapped spelling is work OWED, which is why it
+  gets a column a trigger can clear and a query can find.
+  `clear_student_lead_unmapped()` retires it the moment the real field is set —
+  a trigger rather than a line in each RPC, for 0088 decision 3's reason: there
+  are already three writers and the fourth would forget.
+
+  **0104 is deploy-coupled the ordinary way round: MIGRATION FIRST.**
+  `getStudentLead()` selects the three columns, so the code against an unmigrated
+  database answers PGRST204/42703 on the lead's own page. Applied early it is
+  inert — three nullable columns nothing writes.
 
 - **A spreadsheet heading resolves to a field by EXACT ALIAS, and by nothing
   else.** `LEAD_COLUMNS` in `src/lib/validation/lead.ts` is the whole of it:

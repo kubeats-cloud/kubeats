@@ -104,6 +104,21 @@ export default async function StudentLeadPage(
             </Badge>
           </div>
 
+          {/*
+            The status the FILE said, when it was not one of ours. The lead is
+            sitting at the pipeline's entry status (0104 section 3d resolves
+            that by position, never by name) and this is the spelling it came
+            in with — so a rep can see that "Hot Lead" became "New Lead"
+            rather than wondering why their column was ignored. Any status
+            change clears it.
+          */}
+          {lead.unmappedStatus && (
+            <p className="bg-warning-subtle text-warning-subtle-foreground w-fit rounded px-2 py-1 text-xs">
+              Imported with the status “{lead.unmappedStatus}”, which is not
+              one of yours — set the right one below.
+            </p>
+          )}
+
           <dl className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
             <Fact label="Mobile">
               {lead.mobile ? (
@@ -116,7 +131,33 @@ export default async function StudentLeadPage(
               ) : null}
             </Fact>
             <Fact label="Email">{lead.email}</Fact>
-            <Fact label="Program">{lead.programName}</Fact>
+            {/*
+              ⚠ "NOT ASSIGNED" RATHER THAN NOTHING, and it is the one Fact on
+              this page that renders when its value is absent. A programme is
+              the field an imported lead is most likely to be missing — the
+              client's section 4 asks for exactly this wording — and a blank
+              where the others show nothing reads as "there is no such thing
+              here" rather than "this is yours to fill in". `Fact` hides an
+              empty value, so the fallback is passed as a child rather than
+              left to it.
+
+              The unmatched spelling sits UNDER it, not instead of it: the
+              lead has no programme AND the file said something we could not
+              place, and both halves are things the rep needs to see to fix
+              it. `clear_student_lead_unmapped()` (0104) retires the text the
+              moment they pick one, so this cannot linger once it is answered.
+            */}
+            <Fact label="Program">
+              {lead.programName ?? (
+                <span className="text-muted-foreground">Not Assigned</span>
+              )}
+              {lead.unmappedProgram && (
+                <span className="text-warning-subtle-foreground bg-warning-subtle mt-1 block w-fit rounded px-1.5 py-0.5 text-xs">
+                  Imported as “{lead.unmappedProgram}” — pick the matching
+                  programme below
+                </span>
+              )}
+            </Fact>
             <Fact label="Follow-up">
               {lead.followUpDate ? formatDate(lead.followUpDate) : null}
             </Fact>
@@ -135,6 +176,43 @@ export default async function StudentLeadPage(
           )}
         </CardContent>
       </Card>
+
+      {/*
+        ⚠ EVERY COLUMN THE IMPORTED SPREADSHEET CARRIED THAT THIS TABLE HAS NO
+        FIELD FOR — the client's section 6, and the reason `extra_fields`
+        exists at all (0104). Institute, address, city, PIN, parent contact,
+        source, registration date, and whatever else their file happened to
+        have: preserved on the row and shown here, because a value kept in a
+        column nobody renders has not been preserved in any sense a person
+        would recognise.
+
+        IT RENDERS NOTHING WHEN THERE IS NOTHING, so a manually added lead —
+        which never writes the column — looks exactly as it did before 0104.
+        No heading, no empty card.
+
+        READ-ONLY, DELIBERATELY. These are a record of what arrived, not
+        fields of the lead: there is no schema behind them, no validation and
+        no vocabulary, so offering an edit control would be offering to let a
+        rep rewrite the evidence. Correcting one means correcting the
+        spreadsheet and the fields it maps to.
+      */}
+      {Object.keys(lead.extraFields).length > 0 && (
+        <>
+          <SectionTitle className="mt-8">From the imported file</SectionTitle>
+          <Card>
+            <CardContent className="pt-6">
+              <dl className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
+                {Object.entries(lead.extraFields).map(([label, value]) => (
+                  <div key={label}>
+                    <dt className="text-muted-foreground text-xs">{label}</dt>
+                    <dd className="mt-0.5 whitespace-pre-wrap">{value}</dd>
+                  </div>
+                ))}
+              </dl>
+            </CardContent>
+          </Card>
+        </>
+      )}
 
       {/*
         THE STATUS CONTROL IS FIRST, ABOVE THE DETAILS FORM, because moving a

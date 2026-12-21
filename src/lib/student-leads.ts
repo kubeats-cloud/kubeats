@@ -385,6 +385,39 @@ export interface StudentLeadDetail {
   subStatusName: string | null;
   programName: string | null;
   repName: string | null;
+  /*
+   * ⚠ THE THREE 0104 COLUMNS, AND THEY ARE READ ON THE DETAIL PAGE ONLY.
+   * `listStudentLeads()` deliberately does not select them: the listing is a
+   * paged table of fifteen rows that shows a programme, a status and a date,
+   * and pulling an 8 KB document per row to render none of it would be a cost
+   * with no reader. The lead's own page is where an imported spreadsheet's
+   * extra columns are shown, which is what the client's section 6 asks for.
+   */
+  extraFields: Record<string, string>;
+  /** The programme text the file carried when nothing in the catalogue matched. */
+  unmappedProgram: string | null;
+  /** The status text the file carried when nothing in the catalogue matched. */
+  unmappedStatus: string | null;
+}
+
+/**
+ * `extra_fields` as the page can render it: a flat label -> text map.
+ *
+ * ⚠ IT IS VALIDATED, NOT CAST, and the reason is that jsonb is jsonb. The
+ * column has a CHECK requiring an object (0104 section 1) and the import is the
+ * only writer, so in practice it is always the right shape — but "in practice"
+ * is what a cast assumes and a page that renders `[object Object]` into a
+ * definition list is a worse outcome than one that skips a value. Anything
+ * that is not a string is skipped rather than coerced: a nested object has no
+ * honest one-line rendering.
+ */
+function extraFieldsOf(value: unknown): Record<string, string> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, string> = {};
+  for (const [label, cell] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof cell === "string" && cell.trim() !== "") out[label] = cell;
+  }
+  return out;
 }
 
 /** One lead, or null when RLS does not return it. */
@@ -396,6 +429,7 @@ export async function getStudentLead(id: string): Promise<StudentLeadDetail | nu
     .select(
       "id, rep_id, campus_id, program_id, status_id, sub_status_id, student_name, " +
         "mobile, email, follow_up_date, remarks, created_at, updated_at, " +
+        "extra_fields, unmapped_program, unmapped_status, " +
         "programs(name), lead_statuses(name, category, tone), " +
         "lead_sub_statuses(name), profiles!student_leads_rep_id_fkey(name)",
     )
@@ -415,6 +449,9 @@ export async function getStudentLead(id: string): Promise<StudentLeadDetail | nu
     status_id: string;
     sub_status_id: string | null;
     remarks: string | null;
+    extra_fields: unknown;
+    unmapped_program: string | null;
+    unmapped_status: string | null;
   };
   const status = firstOf(row.lead_statuses);
 
@@ -441,6 +478,9 @@ export async function getStudentLead(id: string): Promise<StudentLeadDetail | nu
     subStatusName: firstOf(row.lead_sub_statuses)?.name ?? null,
     programName: firstOf(row.programs)?.name ?? null,
     repName: firstOf(row.profiles)?.name ?? null,
+    extraFields: extraFieldsOf(row.extra_fields),
+    unmappedProgram: row.unmapped_program,
+    unmappedStatus: row.unmapped_status,
   };
 }
 
