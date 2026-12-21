@@ -234,9 +234,10 @@ describe("the grid sheet's body", () => {
   });
 
   it("writes a sheet for an empty report rather than refusing one", () => {
-    // Both dynamic bands are omitted when there are no keys, so the header is
-    // the two fixed bands — and a `colSpan` of zero, which is invalid markup
-    // and an invalid merge, cannot arise.
+    // Lead Disposition is omitted when there are no keys, so the header is the
+    // two fixed bands plus the counsellor allowlist — which is a FIXED five
+    // whatever the data holds — and a `colSpan` of zero, which is invalid
+    // markup and an invalid merge, cannot arise.
     const empty = buildLeadsReportGridSheet(
       shapeLeadsReportV2([], shapeLeadsReportSummary(null)),
     );
@@ -251,8 +252,37 @@ describe("the grid sheet's body", () => {
       null,
       null,
       null,
+      "Counsellor Status",
+      null,
+      null,
+      null,
       null,
     ]);
     expect(empty.merges?.every((m) => m.colSpan > 0)).toBe(true);
+
+    /*
+     * ⚠ AND THE SHEET'S COLUMNS ARE THE SCREEN'S COLUMNS, which is the whole
+     * reason the export reads `leadsReportGroups()` rather than a list of its
+     * own. The counsellor band is the five buckets by name and the Verification
+     * band has no "Not set" — both of those are decisions made once, in
+     * `leads-report-v2.ts`, and this is where the file is held to them.
+     */
+    expect(empty.rows[1]).toEqual([
+      null,
+      null,
+      "Approved",
+      "Pending",
+      "Other",
+      "Total verified",
+      "Mobile only",
+      "Email only",
+      "Both",
+      "Not verified",
+      "Interested",
+      "Not Interested",
+      "Follow-up",
+      "Interested Lead",
+      "Other / Not Set",
+    ]);
   });
 });

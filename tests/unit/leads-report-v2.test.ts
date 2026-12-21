@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  COUNSELLOR_BUCKETS,
   LEADS_REPORT_GROUPS,
   LEAD_DRILL_FIELDS,
   NOT_SET_KEY,
   NOT_SET_LABEL,
+  counsellorColumnsFrom,
   countsFromRow,
   dynamicColumnsFrom,
   leadsReportColumnCount,
@@ -96,7 +98,14 @@ const SHARED = {
   both_verified: 1,
   not_verified: 0,
   verification_not_set: 1,
-  counsellor_statuses: { Interested: 1, "Not Interested": 1, [NOT_SET_KEY]: 2 },
+  // ⚠ BUCKET-KEYED, as `leads_report_v2()` returns it since 0105. The blanks
+  // and anything unrecognised are already inside "Other / Not Set"; the RPC
+  // sends no `(not set)` key on this band any more.
+  counsellor_statuses: {
+    Interested: 1,
+    "Not Interested": 1,
+    "Other / Not Set": 2,
+  },
   form_initiations: { "FORM INITIATED": 2, [NOT_SET_KEY]: 2 },
 } satisfies Partial<LeadsReportV2Row>;
 
@@ -113,8 +122,10 @@ const rows: LeadsReportV2Row[] = [
     // ⚠ A KEY NO OTHER ROW CARRIES, which is what makes the union test able to
     // FAIL. With rep A and rep B holding identical key sets the assertion that
     // the column set is not per-rep would pass against a per-rep implementation.
-    counsellor_statuses: { Interested: 1, "Call Back": 1 },
-    form_initiations: { [NOT_SET_KEY]: 2 },
+    // It sits on `form_initiations` because that is the band still built from
+    // the data; the counsellor band is the fixed allowlist either way.
+    counsellor_statuses: { Interested: 1, "Follow-up": 1 },
+    form_initiations: { "NOT INITIATED": 2 },
   }),
   row({ rep_id: "rep-b", rep_name: "Binod", ...SHARED }),
 ];
@@ -186,24 +197,24 @@ describe("the dynamic column set", () => {
    * comparing two cards would be comparing two column sets without being told.
    */
   it("is the union across ALL rows and not any one rep's keys", () => {
-    const columns = dynamicColumnsFrom(rows, (r) => r.counsellor_statuses);
+    const columns = dynamicColumnsFrom(rows, (r) => r.form_initiations);
 
-    // Rep B's row carries no "Solo" source and so no second "Interested"
-    // grouping of its own, yet every key in the report is a column.
+    // Rep B's row carries no "Solo" source and so no grouping of its own for
+    // that source's values, yet every key in the report is a column.
     expect(columns.map((c) => c.key).sort()).toEqual(
-      ["Interested", "Not Interested", "Call Back", NOT_SET_KEY].sort(),
+      ["FORM INITIATED", "NOT INITIATED", NOT_SET_KEY].sort(),
     );
 
     // And the model agrees — this is what every card is handed.
     const model = shapeLeadsReportV2(rows, shapeLeadsReportSummary(summaryRow()));
-    expect(model.counsellorColumns.map((c) => c.key).sort()).toEqual(
+    expect(model.formColumns.map((c) => c.key).sort()).toEqual(
       columns.map((c) => c.key).sort(),
     );
 
-    // The proof it is not per-rep: rep B has no "Interested"-from-Solo lead,
-    // but the key set either rep's table renders is the same object.
+    // The proof it is not per-rep: the two reps hold different key sets, but
+    // the column list either table renders is the same object.
     const perRepKeys = model.reps.map((rep) =>
-      Object.keys(rep.counsellorStatuses).sort(),
+      Object.keys(rep.formInitiations).sort(),
     );
     expect(perRepKeys[0]).not.toEqual(perRepKeys[1]);
   });
@@ -265,13 +276,13 @@ describe("the dynamic column set", () => {
     expect(columns[0].key).toBe(NOT_SET_KEY);
   });
 
-  it("keeps a counsellor status and a form value spelled alike apart", () => {
+  it("keeps a counsellor bucket and a form value spelled alike apart", () => {
     const model = shapeLeadsReportV2(
       [
         row({
           total: 3,
-          counsellor_statuses: { Pending: 3 },
-          form_initiations: { Pending: 1, Done: 2 },
+          counsellor_statuses: { "Follow-up": 3 },
+          form_initiations: { "Follow-up": 1, Done: 2 },
         }),
       ],
       shapeLeadsReportSummary(summaryRow()),
@@ -280,16 +291,136 @@ describe("the dynamic column set", () => {
     const counsellor = groups.find((g) => g.key === "counsellor");
     const form = groups.find((g) => g.key === "form");
 
-    // Different React keys — a key is unique per TABLE, not per band.
-    expect(counsellor?.columns[0].key).toBe("counsellor:Pending");
-    expect(form?.columns.map((c) => c.key)).toContain("form:Pending");
+    // Different React keys — a key is unique per TABLE, not per band. A
+    // "Follow-up" bucket and a Lead Disposition value spelled identically is not
+    // far-fetched: both vocabularies come out of the same report writer.
+    expect(counsellor?.columns.map((c) => c.key)).toContain(
+      "counsellor:Follow-up",
+    );
+    expect(form?.columns.map((c) => c.key)).toContain("form:Follow-up");
 
     // And each accessor reads its OWN map, so they cannot read each other's.
     const rep = model.reps[0];
-    expect(counsellor?.columns[0].value(rep)).toBe(3);
     expect(
-      form?.columns.find((c) => c.key === "form:Pending")?.value(rep),
+      counsellor?.columns.find((c) => c.key === "counsellor:Follow-up")?.value(rep),
+    ).toBe(3);
+    expect(
+      form?.columns.find((c) => c.key === "form:Follow-up")?.value(rep),
     ).toBe(1);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* The counsellor-status allowlist                                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * ⚠ THE BAND IS AN ALLOWLIST AND THE FOLD IS IN SQL. `public.lead_counsellor_bucket()`
+ * (migration 0105) is the only normaliser, and its own proof block exercises it
+ * against the client's spellings, Meritto's uppercase, the separator variants
+ * and the junk the client named. What THIS suite owns is the other half: that
+ * the grid renders exactly those five buckets as columns, in a fixed order,
+ * whatever the map happens to carry — which is the thing no signature can see
+ * and no SQL assertion can reach.
+ */
+describe("the counsellor-status allowlist", () => {
+  it("is the four kept statuses plus a remainder, in that order", () => {
+    // The spec's four, each its own column, and the remainder LAST. "Interested
+    // Lead" and "Not Interested" are columns of their own and are never merged
+    // into "Interested" — the SQL matches the WHOLE normalised value for
+    // exactly that reason.
+    expect([...COUNSELLOR_BUCKETS]).toEqual([
+      "Interested",
+      "Not Interested",
+      "Follow-up",
+      "Interested Lead",
+      "Other / Not Set",
+    ]);
+  });
+
+  /*
+   * ⚠ ALL FIVE, ALWAYS, EVEN THE ONES WITH NO LEADS. The RPC's map carries
+   * only the buckets a source actually has, so building the list from the keys
+   * PRESENT would make the column set move as the filters move — and a client
+   * cannot read this month's printout against last month's if the columns
+   * shuffle. A missing bucket reads 0 through the accessor.
+   */
+  it("renders all five columns even when the data carries only one", () => {
+    const columns = counsellorColumnsFrom([
+      row({ total: 2, counsellor_statuses: { "Other / Not Set": 2 } }),
+    ]);
+    expect(columns.map((c) => c.key)).toEqual([...COUNSELLOR_BUCKETS]);
+    expect(columns.map((c) => c.total)).toEqual([0, 0, 0, 0, 2]);
+  });
+
+  /*
+   * ⚠ AND THE ORDER IS FIXED, NOT SORTED BY TOTAL. `dynamicColumnsFrom()`
+   * sorts descending because 25 columns are only readable with the big ones at
+   * the left; five are readable in any order, and the stable one is worth more.
+   */
+  it("does not reorder by total the way the dynamic band does", () => {
+    const columns = counsellorColumnsFrom([
+      row({
+        total: 100,
+        counsellor_statuses: { "Other / Not Set": 90, Interested: 10 },
+      }),
+    ]);
+    expect(columns.map((c) => c.key)).toEqual([...COUNSELLOR_BUCKETS]);
+    expect(columns[0].key).toBe("Interested");
+  });
+
+  /*
+   * ⚠ NO SENTINEL AND NO NULL FLAG ON THIS BAND. A blank counsellor status is
+   * INSIDE "Other / Not Set" since 0105, so that column opens its drill-down on
+   * its NAME — `p_value`, never `p_value_null`. Sending the flag would ask
+   * `lead_rows()` about `form_initiated`'s blank predicate instead, and the
+   * panel would disagree with the figure that opened it.
+   */
+  it("opens every column on its bucket name and never on the null flag", () => {
+    for (const column of counsellorColumnsFrom(rows)) {
+      expect(column.isNotSet).toBe(false);
+      expect(column.rawValue).toBe(column.key);
+      expect(column.label).toBe(column.key);
+    }
+  });
+
+  /*
+   * ⚠ THE RECONCILIATION, WHICH IS THE WHOLE POINT OF THE REMAINDER. The five
+   * buckets partition the row — the SQL's `else` claims every unrecognised
+   * value, a blank and a null — so the band adds up to `total` at every level
+   * the screen prints one: a source, a rep's All-sources row, and the grand
+   * total card.
+   */
+  it("adds up to the row total per source, per rep and in the grand total", () => {
+    const model = shapeLeadsReportV2(rows, shapeLeadsReportSummary(summaryRow()));
+    const sumOf = (counts: { counsellorStatuses: Record<string, number> }) =>
+      COUNSELLOR_BUCKETS.reduce(
+        (total, key) => total + (counts.counsellorStatuses[key] ?? 0),
+        0,
+      );
+
+    for (const rep of model.reps) {
+      for (const source of rep.sources) {
+        expect(sumOf(source)).toBe(source.total);
+      }
+      expect(sumOf(rep)).toBe(rep.total);
+    }
+    expect(sumOf(model.cardSum)).toBe(model.cardSum.total);
+  });
+
+  /*
+   * ⚠ A KEY THE ALLOWLIST DOES NOT NAME GETS NO COLUMN, which is the guard
+   * against the two halves drifting. The RPC cannot emit one — 0105 §5b asserts
+   * the fold produces exactly these five — so a sixth key arriving here means
+   * the function was edited and this constant was not, and the honest failure is
+   * a visible gap in the reconciliation rather than a column nobody specified.
+   */
+  it("gives no column to a key outside the allowlist", () => {
+    const columns = counsellorColumnsFrom([
+      row({ total: 3, counsellor_statuses: { "Prospect 2027": 3 } }),
+    ]);
+    expect(columns.map((c) => c.key)).toEqual([...COUNSELLOR_BUCKETS]);
+    expect(columns.every((c) => c.total === 0)).toBe(true);
   });
 });
 
@@ -314,8 +445,9 @@ describe("the shaped model", () => {
     expect(asha.approved).toBe(3);
     // Shared's one plus Solo's one.
     expect(asha.counsellorStatuses.Interested).toBe(2);
-    expect(asha.counsellorStatuses["Call Back"]).toBe(1);
-    expect(asha.formInitiations[NOT_SET_KEY]).toBe(4);
+    expect(asha.counsellorStatuses["Follow-up"]).toBe(1);
+    expect(asha.formInitiations[NOT_SET_KEY]).toBe(2);
+    expect(asha.formInitiations["NOT INITIATED"]).toBe(2);
   });
 
   it("reconciles the five verification buckets on every row and every card", () => {
@@ -373,7 +505,15 @@ describe("the shaped model", () => {
   it("shapes an empty report rather than refusing it", () => {
     const model = shapeLeadsReportV2([], shapeLeadsReportSummary(null));
     expect(model.reps).toEqual([]);
-    expect(model.counsellorColumns).toEqual([]);
+    // ⚠ THE DYNAMIC BAND IS EMPTY AND THE ALLOWLIST BAND IS NOT. Lead
+    // Disposition has no keys to discover; the counsellor band is the fixed
+    // five whatever the data holds, which is what keeps the column set stable
+    // between an empty report and a full one.
+    expect(model.formColumns).toEqual([]);
+    expect(model.counsellorColumns.map((c) => c.key)).toEqual([
+      ...COUNSELLOR_BUCKETS,
+    ]);
+    expect(model.counsellorColumns.every((c) => c.total === 0)).toBe(true);
     expect(model.cardSum.total).toBe(0);
     expect(model.summary.admissionAvailable).toBe(false);
   });
@@ -485,12 +625,18 @@ describe("the grouped column layout", () => {
 
   it("omits an empty band rather than rendering a colSpan of zero", () => {
     // Invalid markup, and it happens on a fresh database — which is the first
-    // thing anybody sees.
+    // thing anybody sees. Since 0105 only Lead Disposition can BE empty: the
+    // counsellor band is the fixed five whatever the data holds.
     const empty = shapeLeadsReportV2([], shapeLeadsReportSummary(null));
     expect(leadsReportGroups(empty).map((g) => g.key)).toEqual([
       "payment",
       "verification",
+      "counsellor",
     ]);
+    // And the header still agrees with the body, which is what the guard is for.
+    expect(leadsReportColumnCount(leadsReportGroups(empty))).toBe(
+      2 + leadsReportColumns(leadsReportGroups(empty)).length,
+    );
   });
 
   /*
@@ -503,7 +649,55 @@ describe("the grouped column layout", () => {
     const columns = leadsReportColumns(LEADS_REPORT_GROUPS);
     const derived = columns.filter((c) => c.field === null);
     expect(derived.map((c) => c.key)).toEqual(["verified_total"]);
-    expect(columns.length - derived.length).toBe(8);
+    // Seven, not eight: the Verification "Not set" column came off the grid in
+    // the same release as the counsellor allowlist. Its COUNT did not — see
+    // below.
+    expect(columns.length - derived.length).toBe(7);
+  });
+
+  /*
+   * ⚠ THE VERIFICATION "Not set" COLUMN IS GONE AND ITS COUNT IS NOT, and the
+   * second half is what this pins. `verificationNotSet` is the REMAINDER that
+   * makes the other four partition `total` — 0099 writes it as a `not in` so it
+   * holds whatever arrives in the column, `reconcilesVerification()` asserts it
+   * and the page prints a notice when it fails. Drop the count with the column
+   * and the day their report emits a fifth value the four remaining figures
+   * silently stop adding up, with nothing on screen to account for the gap.
+   */
+  it("has no Verification Not-set column, and still reconciles without one", () => {
+    const keys = leadsReportColumns(LEADS_REPORT_GROUPS).map((c) => c.key);
+    expect(keys).not.toContain("verified_unset");
+    expect(keys.filter((k) => k.startsWith("verified_"))).toEqual([
+      "verified_total",
+      "verified_mobile",
+      "verified_email",
+      "verified_both",
+      "verified_not",
+    ]);
+
+    // The count is still shaped, and the partition still holds, with one of the
+    // five buckets now carrying leads nothing on the grid links to.
+    const counts = countsFromRow(
+      row({
+        total: 10,
+        mobile_verified: 1,
+        email_verified: 1,
+        both_verified: 1,
+        not_verified: 5,
+        verification_not_set: 2,
+      }),
+    );
+    expect(counts.verificationNotSet).toBe(2);
+    expect(reconcilesVerification(counts)).toBe(true);
+    // And the four printed columns deliberately do NOT come to the total — the
+    // missing two are the remainder, which is why the band's first column reads
+    // "Total verified" rather than anything suggesting a subtotal.
+    expect(
+      counts.mobileVerified +
+        counts.emailVerified +
+        counts.bothVerified +
+        counts.notVerified,
+    ).toBe(counts.total - counts.verificationNotSet);
   });
 
   /*
@@ -558,7 +752,6 @@ describe("the grouped column layout", () => {
       verified_email: 1,
       verified_both: 1,
       verified_not: 6,
-      verified_unset: 1,
     });
   });
 

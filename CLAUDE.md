@@ -778,6 +778,76 @@ faster. See README for both.
   and stays: it is a real foreign key, it predates all of this, and removing it
   would trade a correctness guarantee for about a second.
 
+- **The leads report's Counsellor Status band is an ALLOWLIST; Lead Disposition
+  is not, and the asymmetry is the client's own.** 0099 gave every distinct
+  `counsellor_status` in the export a column of its own, which was right for a
+  band nobody had read: a value arriving without a column is a figure the screen
+  is silently short. The client then read it and found twenty columns of
+  data-entry noise — Invalid, Duplicate Lead, Prospect 2027, Lateral Entry —
+  hiding the four that are the pipeline. Migration 0105 keeps **Interested, Not
+  Interested, Follow-up and Interested Lead** and folds everything else into one
+  **Other / Not Set**. `form_initiated` is untouched and still fully dynamic.
+
+  **The allowlist is `public.lead_counsellor_bucket()` and nothing else in SQL**,
+  with `COUNSELLOR_BUCKETS` in `src/lib/leads-report-v2.ts` as the COLUMN ORDER
+  rather than a second copy of the rule. Adding a status is one `when`, one
+  array entry and 0105's five-bucket assertion extended.
+
+  ⚠ **THE FOLD IS IN SQL BECAUSE THE DRILL-DOWN HAS TO AGREE WITH THE FIGURE.**
+  Bucketing in the UI would leave `lead_rows()` matching the raw value, so
+  clicking "Other / Not Set" would open an empty panel under a four-figure
+  count. The grid's map, the panel's predicate and the .xlsx all go through one
+  function, which is why 0105 asserts the shared CALL instead of asserting that
+  two copies of a predicate agree — the thing 0099 §8g has to do for payment and
+  verification.
+
+  ⚠ **THE FIFTH BUCKET IS AN `else`, AND THAT IS WHAT MAKES THE BAND
+  RECONCILE.** Five named predicates would leave an unrecognised value in NO
+  bucket and the band would quietly come up short; a remainder claims everything
+  the four do not — blank and null included — so junk their report author
+  invents next month lands there with no code change. Same argument, same words,
+  as 0099 §4c's verification remainder.
+
+  ⚠ **THE MATCH IS ON THE WHOLE NORMALISED VALUE, NEVER A PREFIX.**
+  `lower()` then `regexp_replace(…, '[^a-z0-9]+', '', 'g')`, so Meritto's
+  "FOLLOW UP", the client's "Follow-up" and a future "FollowUp" are one bucket —
+  and the non-breaking space a spreadsheet export carries, which `btrim` does
+  NOT strip, goes with them. A prefix match would put "Interested Lead" and
+  "Interested in KU Course" under "Interested"; the band would STILL add up, so
+  nothing on screen would say it was wrong. It is also deliberately **not
+  `strict`**: a null status must reach the remainder, not become a null bucket
+  outside all five.
+
+  **A bucket name is the key, the label and the drill-down's value, all three.**
+  0099 needed the `(not set)` sentinel and the `p_value_null` flag because a KEY
+  was raw data and could collide with a label; a bucket name is a closed
+  vocabulary the database alone emits, so `lead_rows()` compares the bucket to
+  `p_value` directly. **The flag stays** — it is still `form_initiated`'s blank
+  door, and 0105 only stopped consulting it on the counsellor branch.
+
+  **The FILTER picker still offers every raw value.** The allowlist decides which
+  values get a COLUMN, never which exist, so an admin can still filter the whole
+  report to the eleven leads somebody filed under "Prospect 2027".
+  `leads_report_summary()` is untouched.
+
+  ⚠ **0105 is deploy-coupled MIGRATION-FIRST**, the reverse of 0097's. Applied
+  first, the previous build simply discovers five keys instead of twenty-five
+  and renders them; code first, the new build asks for five columns by name
+  against a grid that returns raw spellings — four match by luck, "Other / Not
+  Set" reads 0 everywhere, and every junk value's leads sit in `total` and in no
+  column. The band stops reconciling with nothing on screen to explain it.
+
+  **And the Verification "Not Set" COLUMN came off the grid in the same release,
+  which is CODE-ONLY and is a different kind of change.** The COUNT stays in all
+  three RPCs and on `LeadsReportV2Counts`, because it is the remainder that makes
+  the other four partition `total` — `reconcilesVerification()` asserts it and
+  the page prints a notice when it fails. Drop the count with the column and the
+  day their report emits a fifth verification value the four remaining figures
+  silently stop adding up, which is exactly how 0082's broken Verified predicate
+  read a wrong figure for two migrations. `verification_not_set` is still a
+  `p_field` the RPC accepts, so a bookmarked drill-down still opens; nothing on
+  the grid links to it.
+
 - **The Registered Institutes Report scopes by OWNER, once, and then joins.**
   `institutes_select` is `using (public.supervises(registered_by))` (0042), so
   "which institutes may this person read" is a question about the owner — and

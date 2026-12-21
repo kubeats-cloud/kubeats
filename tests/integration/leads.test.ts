@@ -5816,7 +5816,11 @@ suite("0099 the rep-wise x source-wise leads report", () => {
           payment_status: "Payment Approved",
           verification_status: "BOTH VERIFIED",
           form_initiated: "FORM INITIATED",
-          counsellor_status: "Interested",
+          // ⚠ MERITTO'S UPPERCASE, which is what their file actually carries.
+          // The Counsellor Status band is an ALLOWLIST since 0105 and
+          // `public.lead_counsellor_bucket()` case-folds, so this must land in
+          // the "Interested" column rather than in the remainder.
+          counsellor_status: "INTERESTED",
           counsellor_name: "Nisha",
           registration_date: "05/09/2026",
         },
@@ -5832,7 +5836,9 @@ suite("0099 the rep-wise x source-wise leads report", () => {
           // Mixed case and padded. `replace_leads()` btrims; the count folds.
           verification_status: "  mobile verified ",
           form_initiated: "FORM INITIATED",
-          counsellor_status: "Not Interested",
+          // ⚠ ITS OWN COLUMN, NEVER MERGED INTO "Interested". Uppercase again,
+          // and the whole-value match is what keeps the two apart.
+          counsellor_status: "NOT INTERESTED",
           counsellor_name: "Nisha",
           registration_date: "15/09/2026",
         },
@@ -5849,8 +5855,10 @@ suite("0099 the rep-wise x source-wise leads report", () => {
           payment_status: "Refund Initiated",
           verification_status: "EMAIL VERIFIED",
           form_initiated: "",
-          // BLANK — reaches `(not set)` one way.
-          counsellor_status: "   ",
+          // ⚠ JUNK THE CLIENT NAMED. Nothing allowlists it, so it folds into
+          // "Other / Not Set" with no code change — which is the requirement.
+          // It still appears in the FILTER picker, which lists raw values.
+          counsellor_status: "Prospect 2027",
           registration_date: "#N/A",
         },
         {
@@ -5866,9 +5874,10 @@ suite("0099 the rep-wise x source-wise leads report", () => {
           // `verification_not_set` and nowhere else, or the five buckets stop
           // adding up to `total`.
           verification_status: "PARTIALLY VERIFIED",
-          // `counsellor_status` MISSING entirely — reaches `(not set)` the
-          // other way, and proves the sentinel is about the VALUE rather than
-          // about the cell being present.
+          // ⚠ `counsellor_status` MISSING entirely. It reaches "Other / Not
+          // Set" by the OTHER route — an absent cell rather than an
+          // unrecognised value — so that one column holds both, which is what
+          // its name says and what the client asked for.
           registration_date: "01/10/2026",
         },
         // SOLO — two leads, rep A only, NOT masked.
@@ -5882,7 +5891,10 @@ suite("0099 the rep-wise x source-wise leads report", () => {
           programs: "B.Sc",
           payment_status: "Payment Pending",
           verification_status: "NOT VERIFIED",
-          counsellor_status: "Interested",
+          // ⚠ MERITTO'S SPACE FORM of the client's "Follow-up". Space and
+          // hyphen are equivalent to the normaliser, so this is the Follow-up
+          // column and not the remainder.
+          counsellor_status: "FOLLOW UP",
           registration_date: "20/09/2026",
         },
         {
@@ -5895,7 +5907,11 @@ suite("0099 the rep-wise x source-wise leads report", () => {
           programs: "B.Sc",
           payment_status: "Payment Approved",
           verification_status: "NOT VERIFIED",
-          counsellor_status: "Interested",
+          // ⚠ THE PREFIX TRAP, END TO END. "Interested Lead" is a column of its
+          // own; a `like 'Interested%'` match would put it under "Interested"
+          // and the band would still add up, so nothing would say it was wrong.
+          // SOLO's Interested column must read 0 because of this row.
+          counsellor_status: "Interested Lead",
           registration_date: "25/09/2026",
         },
         // RETIRED — one lead, mapped to rep A, and the source switched off
@@ -6037,13 +6053,26 @@ suite("0099 the rep-wise x source-wise leads report", () => {
     expect(shared).toBeDefined();
     if (!shared) return;
 
+    /*
+     * ⚠ COUNSELLOR STATUS IS BUCKETED AND LEAD DISPOSITION IS NOT. Since 0105
+     * the first map's keys are the five names `lead_counsellor_bucket()` emits
+     * and a blank is INSIDE the remainder; the second is still one key per
+     * distinct value with `(not set)` for a blank. Both are asserted here so
+     * the asymmetry is deliberate rather than discovered.
+     */
     expect(shared.counsellor_statuses).toEqual({
+      // "INTERESTED", upper-cased in the file.
       Interested: 1,
+      // "NOT INTERESTED" — its own column, never merged with the above.
       "Not Interested": 1,
-      // ⚠ TWO ROWS REACH THIS ONE KEY BY DIFFERENT ROUTES: one carried "   "
-      // and one carried no counsellor_status cell at all. Both are "not set".
-      "(not set)": 2,
+      // ⚠ TWO ROWS REACH THIS ONE KEY BY DIFFERENT ROUTES: one carried the junk
+      // value "Prospect 2027" and one carried no counsellor_status cell at all.
+      // Both are "Other / Not Set", and no junk value has a column of its own.
+      "Other / Not Set": 2,
     });
+    expect(Object.keys(shared.counsellor_statuses)).not.toContain(
+      "Prospect 2027",
+    );
 
     // The map's values add up to the row's own total, always — it is a
     // partition of the same leads by a different column.
@@ -6057,6 +6086,66 @@ suite("0099 the rep-wise x source-wise leads report", () => {
       "FORM INITIATED": 2,
       "(not set)": 2,
     });
+  });
+
+  /*
+   * ⚠ THE FOUR KEPT BUCKETS ARE FOUR, AND "Interested" IS NOT A PREFIX. SOLO
+   * carries one "FOLLOW UP" and one "Interested Lead". If the normaliser ever
+   * matched a prefix, SOLO's Interested would read 1 or 2 and the band would
+   * STILL add up to the total — the figures would reconcile and be wrong, which
+   * is the one failure this grid is built not to have.
+   */
+  it("keeps Interested, Interested Lead and Follow-up as separate buckets", async () => {
+    const solo = ours(await grid(admin)).find(
+      (r) => r.source_name === V2_SOLO && r.rep_id === repAId,
+    );
+    expect(solo).toBeDefined();
+    if (!solo) return;
+
+    expect(solo.counsellor_statuses).toEqual({
+      "Follow-up": 1,
+      "Interested Lead": 1,
+    });
+    // Neither row reached "Interested", which is the assertion with teeth.
+    expect(solo.counsellor_statuses.Interested).toBeUndefined();
+
+    const mapTotal = Object.values(solo.counsellor_statuses).reduce(
+      (sum, n) => sum + n,
+      0,
+    );
+    expect(mapTotal).toBe(solo.total);
+  });
+
+  /*
+   * ⚠ THE BAND RECONCILES EVERYWHERE THE SCREEN PRINTS A FIGURE. The five
+   * buckets partition the leads because the fold's `else` claims everything the
+   * four do not — so this holds per (rep, source), for a rep's All-sources row
+   * and for the grand total, and it cannot be broken by a value nobody has seen
+   * yet.
+   */
+  it("makes the five counsellor buckets partition every row of the grid", async () => {
+    const BUCKETS = [
+      "Interested",
+      "Not Interested",
+      "Follow-up",
+      "Interested Lead",
+      "Other / Not Set",
+    ];
+    const rows = await grid(admin);
+    expect(rows.length).toBeGreaterThan(0);
+
+    for (const row of rows) {
+      // Nothing outside the allowlist ever appears as a key, which is what lets
+      // the UI render a FIXED five columns.
+      for (const key of Object.keys(row.counsellor_statuses)) {
+        expect(BUCKETS, `${row.source_name} key`).toContain(key);
+      }
+      const summed = BUCKETS.reduce(
+        (total, key) => total + (row.counsellor_statuses[key] ?? 0),
+        0,
+      );
+      expect(summed, `${row.source_name} reconciliation`).toBe(row.total);
+    }
   });
 
   it("shows a mapped source with no leads as zero rather than dropping it", async () => {
@@ -6257,7 +6346,17 @@ suite("0099 the rep-wise x source-wise leads report", () => {
     expect(narrowed.filter_options.source).toContain(V2_SHARED);
     // MBA appears only on SHARED, which the filter excluded.
     expect(narrowed.filter_options.program).toContain("MBA");
-    expect(narrowed.filter_options.counsellorStatus).toContain("Not Interested");
+    /*
+     * ⚠ THE PICKER STILL OFFERS RAW VALUES, ALLOWLIST OR NO ALLOWLIST. 0105
+     * decides which values get a COLUMN, never which values exist — so the junk
+     * the band folds away is still something a reader can filter the whole
+     * report to. The spellings here are the file's own, not the buckets'.
+     */
+    expect(narrowed.filter_options.counsellorStatus).toContain("NOT INTERESTED");
+    expect(narrowed.filter_options.counsellorStatus).toContain("Prospect 2027");
+    expect(narrowed.filter_options.counsellorStatus).not.toContain(
+      "Other / Not Set",
+    );
 
     // A retired source is in neither the figures nor the options: it reaches
     // nobody, so offering it would be offering an always-empty report.
@@ -6431,7 +6530,7 @@ suite("0099 the rep-wise x source-wise leads report", () => {
     }
   });
 
-  it("opens a dynamic column by its raw value, and the blank one by the flag", async () => {
+  it("opens a counsellor column by its BUCKET NAME, remainder included", async () => {
     const row = ours(await grid(admin)).find(
       (r) => r.source_name === V2_SHARED && r.rep_id === repAId,
     );
@@ -6446,16 +6545,77 @@ suite("0099 the rep-wise x source-wise leads report", () => {
       p_limit: 100,
     });
     expect(named).toHaveLength(row.counsellor_statuses["Not Interested"]);
+    // The lead whose cell says "NOT INTERESTED" — the panel resolves through
+    // the same fold the count did, so the two cannot disagree.
+    expect(named.map((r) => r.name)).toEqual(["Shared Binod"]);
 
     /*
-     * ⚠ THE BLANK COLUMN OPENS ON THE FLAG AND NOT ON THE SENTINEL. Passing
-     * "(not set)" as a value must find NOTHING — it is a label, and matching it
-     * would be matching a counsellor status literally spelled that way.
+     * ⚠ "Other / Not Set" OPENS EVERY NON-ALLOWLISTED AND BLANK LEAD, which is
+     * the requirement in one assertion. Chandni carries the junk value and Dev
+     * carries no cell at all; both are behind this one column, and the panel's
+     * length is the figure that was clicked.
      */
-    const bySentinel = await drill(admin, {
+    const remainder = await drill(admin, {
       p_rep: repAId,
       p_source: V2_SHARED,
       p_field: "counsellor_status",
+      p_value: "Other / Not Set",
+      p_limit: 100,
+    });
+    expect(remainder).toHaveLength(row.counsellor_statuses["Other / Not Set"]);
+    expect(remainder.map((r) => r.name).sort()).toEqual(
+      ["Shared Chandni", "Shared Dev"].sort(),
+    );
+    expect(Number(remainder[0].total_count)).toBe(
+      row.counsellor_statuses["Other / Not Set"],
+    );
+
+    /*
+     * ⚠ AND A RAW SPELLING IS NOT A DOOR. The grid returns bucket names, so a
+     * click can only ever carry one; sending the FILE's own value must find
+     * nothing rather than quietly opening a panel the grid has no column for.
+     */
+    const byRaw = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_field: "counsellor_status",
+      p_value: "Prospect 2027",
+      p_limit: 100,
+    });
+    expect(byRaw).toHaveLength(0);
+
+    /*
+     * ⚠ THE NULL FLAG IS NOT THE COUNSELLOR BAND'S DOOR ANY MORE. A blank is
+     * inside the remainder, so there is no blank column left to open on the
+     * predicate — and 0105 deliberately stopped consulting the flag on this
+     * branch rather than leaving a second, narrower way in. It is still the
+     * door for `form_initiated`, which the next test uses.
+     */
+    const byFlag = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_field: "counsellor_status",
+      p_value_null: true,
+      p_limit: 100,
+    });
+    expect(byFlag).toHaveLength(0);
+  });
+
+  it("still opens the Lead Disposition blank column on the flag", async () => {
+    // ⚠ UNCHANGED BY 0105, AND THAT IS THE POINT. The client asked for the
+    // counsellor band and only the counsellor band; `form_initiated` keeps its
+    // `(not set)` sentinel, so that column still opens on the PREDICATE and the
+    // sentinel is still not a value anything matches.
+    const row = ours(await grid(admin)).find(
+      (r) => r.source_name === V2_SHARED && r.rep_id === repAId,
+    );
+    expect(row).toBeDefined();
+    if (!row) return;
+
+    const bySentinel = await drill(admin, {
+      p_rep: repAId,
+      p_source: V2_SHARED,
+      p_field: "form_initiated",
       p_value: "(not set)",
       p_limit: 100,
     });
@@ -6464,15 +6624,11 @@ suite("0099 the rep-wise x source-wise leads report", () => {
     const byFlag = await drill(admin, {
       p_rep: repAId,
       p_source: V2_SHARED,
-      p_field: "counsellor_status",
+      p_field: "form_initiated",
       p_value_null: true,
       p_limit: 100,
     });
-    expect(byFlag).toHaveLength(row.counsellor_statuses["(not set)"]);
-    // Both routes to "not set" are in it: the padded cell and the absent one.
-    expect(byFlag.map((r) => r.name).sort()).toEqual(
-      ["Shared Chandni", "Shared Dev"].sort(),
-    );
+    expect(byFlag).toHaveLength(row.form_initiations["(not set)"]);
   });
 
   it("matches nothing when a dynamic click carries neither a value nor the flag", async () => {
@@ -6842,7 +6998,7 @@ suite("0099 the rep-wise x source-wise leads report", () => {
       expect(result.page.rows).toHaveLength(row.total);
     });
 
-    it("opens a dynamic column on the raw value and the blank one on the flag", async () => {
+    it("opens a counsellor column on its bucket name, through the module", async () => {
       const row = ours(await grid(admin)).find(
         (r) => r.source_name === V2_SHARED && r.rep_id === repAId,
       );
@@ -6871,28 +7027,43 @@ suite("0099 the rep-wise x source-wise leads report", () => {
       );
 
       /*
-       * ⚠ AND THE SENTINEL AS A VALUE FINDS NOTHING. "(not set)" is a LABEL;
-       * matching it would be matching a counsellor status literally spelled
-       * that way. This is the assertion that would fail if the panel ever sent
-       * the column's key instead of its `rawValue`.
+       * ⚠ THE REMAINDER OPENS THROUGH THE SAME PATH AS ANY OTHER COLUMN, which
+       * is the whole simplification 0105 buys: `counsellorColumnsFrom()` gives
+       * every bucket a `rawValue` and no `isNotSet`, so `scopeFor()` in the
+       * table sends a value and never the flag. This is the assertion that
+       * would fail if the panel went back to sending the flag for the blanks.
        */
-      const bySentinel = await getLeadRows(
+      const remainder = await getLeadRows(
         admin,
-        scope({ value: "(not set)" }),
+        scope({ value: "Other / Not Set" }),
         {},
         { limit: 100, offset: 0 },
       );
-      expect(bySentinel.ok && bySentinel.page.total).toBe(0);
+      expect(remainder.ok && remainder.page.total).toBe(
+        row.counsellor_statuses["Other / Not Set"],
+      );
 
+      /*
+       * ⚠ AND A RAW FILE SPELLING FINDS NOTHING. The grid emits bucket names,
+       * so that is the only thing a click can carry; this would fail if the
+       * panel ever sent the lead's own `counsellor_status` instead.
+       */
+      const byRaw = await getLeadRows(
+        admin,
+        scope({ value: "Prospect 2027" }),
+        {},
+        { limit: 100, offset: 0 },
+      );
+      expect(byRaw.ok && byRaw.page.total).toBe(0);
+
+      // The flag is `form_initiated`'s door now and not this band's.
       const byFlag = await getLeadRows(
         admin,
         scope({ valueNull: true }),
         {},
         { limit: 100, offset: 0 },
       );
-      expect(byFlag.ok && byFlag.page.total).toBe(
-        row.counsellor_statuses["(not set)"],
-      );
+      expect(byFlag.ok && byFlag.page.total).toBe(0);
     });
 
     it("pages on the server, carrying the whole total on every page", async () => {

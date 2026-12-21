@@ -58,11 +58,18 @@ export interface LeadsReportV2Row {
   not_verified: number;
   verification_not_set: number;
   /**
-   * {counsellor status: count}. Keys are the RAW, trimmed value; a blank cell
-   * is keyed `(not set)`.
+   * {counsellor BUCKET: count}. At most five keys, and they are the five names
+   * in `COUNSELLOR_BUCKETS` — `public.lead_counsellor_bucket()` (migration
+   * 0105) folds the 25+ raw spellings in the client's export into them, and the
+   * remainder "Other / Not Set" claims a blank and a null, so the keys PARTITION
+   * the row's `total`.
    *
-   * Typed as nullable even though 0099 `coalesce`s it to `{}`, because this is
-   * JSON arriving over the wire from a function that could be redefined
+   * ⚠ NOT THE RAW VALUE ANY MORE, AND NOT KEYED `(not set)` EITHER. 0099 keyed
+   * the raw trimmed spelling and gave a blank the sentinel; both of those moved
+   * with 0105. `form_initiations` below still does exactly what this used to.
+   *
+   * Typed as nullable even though the RPC `coalesce`s it to `{}`, because this
+   * is JSON arriving over the wire from a function that could be redefined
    * underneath a deployed build — and `Object.keys(null)` throws, which would
    * take the whole report down rather than lose one column.
    */
@@ -116,6 +123,54 @@ export const NOT_SET_KEY = "(not set)";
 export const NOT_SET_LABEL = "Not set";
 
 /* ------------------------------------------------------------------ */
+/* The counsellor-status allowlist                                      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * ⚠ THE COUNSELLOR STATUS COLUMN SET. THIS IS THE CONSTANT TO EDIT.
+ *
+ * Five columns, in this order, left to right. The client's export carries 25+
+ * distinct `counsellor_status` values and 0099 gave every one of them a column;
+ * four of those values are the pipeline and the rest are data-entry noise
+ * (Invalid, Duplicate Lead, Prospect 2027, Lateral Entry), so the band now
+ * shows the four and folds everything else into one remainder.
+ *
+ * ⚠ THE FOLDING ITSELF IS IN SQL AND IS NOT HERE. `public.lead_counsellor_bucket()`
+ * (migration 0105) is the only normaliser: the grid returns a map already keyed
+ * by these five names, and the drill-down sends one of them back as `p_value`
+ * and matches through the same function. So this list is a COLUMN ORDER, not a
+ * second copy of the rule — there is nothing here to drift from the predicate,
+ * which is the whole reason the bucketing went into the database rather than
+ * into a `.filter()` in a React render.
+ *
+ * ⚠ "Other / Not Set" IS A REMAINDER AND MUST STAY LAST. It claims every value
+ * the four do not, a blank and a null included, which is what makes the band
+ * partition the row total — Interested + Not Interested + Follow-up +
+ * Interested Lead + Other / Not Set = Total, per source, per rep and in the
+ * grand total.
+ *
+ * ⚠ "Interested" AND "Interested Lead" ARE SEPARATE COLUMNS AND ARE NEVER
+ * MERGED, and so is "Not Interested". The SQL matches the WHOLE normalised
+ * value for exactly this reason; 0105 §5b asserts that "Interested Lead" and
+ * "Interested in KU Course" do not land under "Interested".
+ *
+ * TO ADD A STATUS THE CLIENT PROMOTES FROM NOISE TO PIPELINE: add a `when` to
+ * `public.lead_counsellor_bucket()` in a new migration, add the same bucket
+ * name to this array BEFORE the remainder, and extend that migration's
+ * five-bucket assertion. Three lines, deliberately in two places that a
+ * migration ties together — a bucket is a column on a report the client prints,
+ * not a setting.
+ */
+export const COUNSELLOR_BUCKETS = [
+  "Interested",
+  "Not Interested",
+  "Follow-up",
+  "Interested Lead",
+  /** The remainder. Everything not above, blank and null included. Last. */
+  "Other / Not Set",
+] as const;
+
+/* ------------------------------------------------------------------ */
 /* The shaped model                                                     */
 /* ------------------------------------------------------------------ */
 
@@ -165,7 +220,7 @@ export interface LeadsReportV2Counts {
    */
   totalVerified: number;
 
-  /** {counsellor status: count} for this row. Keys are raw; blank is the sentinel. */
+  /** {counsellor BUCKET: count} for this row. Five keys at most — see `COUNSELLOR_BUCKETS`. */
   counsellorStatuses: Record<string, number>;
   /** {form initiated: count} for this row. */
   formInitiations: Record<string, number>;
@@ -258,8 +313,12 @@ export interface LeadsReportV2Model {
    * failure worth preventing is a footer that re-sums `reps` itself and drifts.
    */
   cardSum: LeadsReportV2Counts;
-  /** The dynamic column set, from the UNION of keys across ALL rows. */
+  /**
+   * The counsellor band: the FIXED five-bucket allowlist, in order, always all
+   * five. See `COUNSELLOR_BUCKETS` and `counsellorColumnsFrom()`.
+   */
   counsellorColumns: LeadsReportDynamicColumn[];
+  /** Lead Disposition: still one column per distinct value, from the UNION of keys across ALL rows. */
   formColumns: LeadsReportDynamicColumn[];
   summary: LeadsReportV2Summary;
 }
@@ -347,7 +406,60 @@ export function countsFromRow(row: LeadsReportV2Row): LeadsReportV2Counts {
 }
 
 /**
+ * The COUNSELLOR band's columns: the allowlist, fixed, in order.
+ *
+ * ⚠ FIXED RATHER THAN DISCOVERED, WHICH IS THE OPPOSITE OF `dynamicColumnsFrom()`
+ * BELOW. That function reads the UNION of keys in the data and sorts descending
+ * by total, because 25 columns are only readable with the big ones at the left.
+ * Five are readable in any order, and a FIXED order is worth more than a sorted
+ * one: the client prints this grid, and a band whose columns reorder between
+ * two filtered views — or between two weeks — cannot be read against last
+ * month's copy. That is also why the remainder is pinned last here while the
+ * sentinel deliberately is not pinned anywhere in the dynamic band.
+ *
+ * ⚠ AND A BUCKET WITH NO LEADS STILL GETS A COLUMN. The SQL map carries only
+ * the buckets a source actually has, so a sparse map reads 0 through the
+ * accessor — `dynamicGroup()`'s is `mapOf(counts)[column.key] ?? 0`. Building
+ * the list from the keys PRESENT would mean the column set moving as the
+ * filters move; "exactly the four plus Other / Not Set, always" is what the
+ * client asked for and what a reader can check a total against.
+ *
+ * `total` is summed across every row, for parity with the dynamic columns. It
+ * orders nothing here and is not a distinct-lead figure.
+ *
+ * ⚠ `isNotSet` IS FALSE ON ALL FIVE, THE REMAINDER INCLUDED, and that is not an
+ * oversight. There is no blank column any more: a blank counsellor status is
+ * INSIDE "Other / Not Set", which opens its drill-down on its NAME like the
+ * other four. `p_value_null` stays the blank door for Lead Disposition, which
+ * is still fully dynamic. See `COUNSELLOR_BUCKETS`.
+ */
+export function counsellorColumnsFrom(
+  rows: readonly LeadsReportV2Row[],
+): LeadsReportDynamicColumn[] {
+  const totals = new Map<string, number>();
+  for (const row of rows) {
+    for (const [key, n] of Object.entries(asMap(row.counsellor_statuses))) {
+      totals.set(key, (totals.get(key) ?? 0) + n);
+    }
+  }
+
+  return COUNSELLOR_BUCKETS.map((key) => ({
+    key,
+    label: key,
+    isNotSet: false,
+    rawValue: key,
+    total: totals.get(key) ?? 0,
+  }));
+}
+
+/**
  * The column set for one dynamic group: the UNION of keys across ALL rows.
+ *
+ * ⚠ LEAD DISPOSITION ONLY, SINCE 0105. The counsellor band was the other caller
+ * and is now a FIXED allowlist — see `counsellorColumnsFrom()` above. This is
+ * still a general function and is still exported, because `form_initiated` is
+ * deliberately unchanged: the client asked for the counsellor band and only the
+ * counsellor band.
  *
  * ⚠ THE UNION ACROSS EVERY ROW, NEVER PER REP. Built per rep, two reps' tables
  * would carry different columns and could not be read side by side — and on
@@ -475,7 +587,10 @@ export function shapeLeadsReportV2(
   return {
     reps: [...byRep.values()],
     cardSum,
-    counsellorColumns: dynamicColumnsFrom(rows, (row) => row.counsellor_statuses),
+    // ⚠ TWO DIFFERENT FUNCTIONS, DELIBERATELY. Counsellor Status is the fixed
+    // five-bucket allowlist; Lead Disposition is still one column per distinct
+    // value. See `counsellorColumnsFrom()` and `COUNSELLOR_BUCKETS`.
+    counsellorColumns: counsellorColumnsFrom(rows),
     formColumns: dynamicColumnsFrom(rows, (row) => row.form_initiations),
     summary,
   };
@@ -762,13 +877,18 @@ export interface LeadsReportColumnGroup {
  * whole point is that the bands reconcile. It is also the only way a reader
  * reaches the drill-down for an unrecognised payment status.
  *
- * ⚠ VERIFICATION LEADS WITH THE DERIVED TOTAL, THEN THE FIVE THAT PARTITION THE
- * ROW. "Total verified" first because it is the figure the client reads, and
- * the five after it in the order their own BR-06 truth table lists them. The
- * five sum to `total` and NOT to Total verified — `Not verified` and `Not set`
- * are in the partition and not in the derived figure — so the band deliberately
- * does not add up to its own first column. That is why that header reads "Total
- * verified" rather than anything suggesting a subtotal of what follows it.
+ * ⚠ VERIFICATION LEADS WITH THE DERIVED TOTAL, THEN THE FOUR THE CLIENT READS.
+ * "Total verified" first because it is the figure they read, and the rest in
+ * the order their own BR-06 truth table lists them. Those four do NOT sum to
+ * Total verified — `Not verified` is in the partition and not in the derived
+ * figure — so the band deliberately does not add up to its own first column.
+ * That is why that header reads "Total verified" rather than anything
+ * suggesting a subtotal of what follows it.
+ *
+ * ⚠ AND THE PARTITION IS FIVE BUCKETS WHILE THE BAND IS FOUR COLUMNS. The
+ * client asked for the "Not set" column off the grid; the COUNT behind it stays
+ * everywhere it was, because it is the remainder that makes the four add up to
+ * `total`. The note where that column used to sit is the long version.
  */
 export const LEADS_REPORT_GROUPS: readonly LeadsReportColumnGroup[] = [
   {
@@ -842,13 +962,33 @@ export const LEADS_REPORT_GROUPS: readonly LeadsReportColumnGroup[] = [
         tone: "text-muted-foreground",
         field: "verified_not",
       },
-      {
-        key: "verified_unset",
-        label: "Not set",
-        value: (c) => c.verificationNotSet,
-        tone: "text-muted-foreground",
-        field: "verification_not_set",
-      },
+      /*
+       * ⚠ THERE IS NO "Not set" COLUMN, AND THE COUNT BEHIND IT IS STILL THERE.
+       *
+       * The client asked for it off the grid and off the sheet. On their data it
+       * is a structural zero: BR-06 derives `verification_status` from an Email
+       * flag and a Mobile flag and its truth table is exhaustive, so a blank
+       * cell happens only if their report writer emits a fifth value or nothing
+       * at all.
+       *
+       * ⚠ BUT `verificationNotSet` STAYS ON `LeadsReportV2Counts`, STAYS IN
+       * `leads_report_v2()` AND STAYS IN `lead_rows()`' BUCKET LIST, and
+       * removing any of those is the mistake to avoid. It is the REMAINDER that
+       * makes the other four partition `total` — `reconcilesVerification()` is
+       * the assertion, the page prints a notice when it fails, and 0099 writes
+       * the bucket as a `not in` precisely so it holds whatever arrives in the
+       * column. Drop the count as well as the column and the day their report
+       * does emit a fifth value, the four remaining figures silently stop adding
+       * up to Total with nothing on screen to account for the gap — which is
+       * exactly how 0082's broken Verified predicate read a wrong figure for two
+       * migrations.
+       *
+       * So the leads are still in Total, still counted, still reconciled, and
+       * `verification_not_set` is still a `p_field` the RPC accepts — a
+       * bookmarked drill-down URL for that bucket still opens. What changed is
+       * that nothing on the grid links to it any more. Putting the column back
+       * is this object literal and nothing else.
+       */
     ],
   },
 ];
@@ -906,6 +1046,13 @@ function dynamicGroup(
  * `colSpan` of zero is invalid markup and would collapse the header row — and
  * it happens whenever the report is empty, which is the first thing anybody
  * sees on a fresh database.
+ *
+ * ⚠ SINCE 0105 THAT CAN ONLY EVER FIRE FOR LEAD DISPOSITION. `COUNSELLOR_BUCKETS`
+ * is a fixed five, so the counsellor band is never empty and the guard on it is
+ * now a formality — kept, rather than replaced by an unconditional push,
+ * because the two bands are deliberately pushed the same way and the day the
+ * allowlist is read from somewhere else the guard is the thing already standing
+ * there.
  */
 export function leadsReportGroups(
   model: Pick<LeadsReportV2Model, "counsellorColumns" | "formColumns">,
