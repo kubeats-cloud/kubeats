@@ -14,7 +14,8 @@ export const metadata = { title: "More" };
  *
  * ⚠ IT IS WHAT THE THUMB BAR GAVE UP, AND NOTHING ELSE. The bar drew nine tabs
  * at 390px — about 43px each, which is a glyph and three ellipsised characters.
- * It draws five now, and the other five rep routes plus `/report` are here:
+ * It draws five now, and the other five rep routes plus the two reports are
+ * here:
  * `REP_MORE_NAV` in nav.ts is the single list, so the bar's "More is active for
  * what it opens" rule and this page's contents cannot disagree about what counts
  * as being under More.
@@ -54,7 +55,7 @@ export default function MorePage() {
 
           return (
             /*
-              A full-width labelled row at 48px, not a tile grid. These are six
+              A full-width labelled row at 48px, not a tile grid. These are
               destinations with nothing to compare between them, so a list reads
               faster than a grid and each row is a comfortable thumb target with
               its whole label visible — which is the entire reason these moved

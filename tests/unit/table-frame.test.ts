@@ -204,6 +204,16 @@ const TABLES = [
   "components/report/registered-institutes-rep-summary.tsx",
   "components/report/registered-institutes-table.tsx",
   "components/report/rep-institute-table.tsx",
+  /*
+   * 0106. The rep's Visit Activity Report: ten columns, with Rep Name and
+   * Institute Name both frozen. The pair is the same shape the Registered
+   * Institutes Report uses and is here for the same reason — the column that
+   * must stay put is the NAME, and the frame measures the second column's
+   * offset from the first's width, so freezing column 2 means freezing column 1
+   * too. Its `stickyWidths` makes the first one narrow, because a rep's own name
+   * is the same on every row.
+   */
+  "components/report/visit-activity-table.tsx",
   "components/settings/team-panel.tsx",
   "components/weekly/admin-target-roster.tsx",
 ].sort();

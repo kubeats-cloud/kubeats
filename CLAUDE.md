@@ -310,7 +310,10 @@ Concretely, and true as of Phase 9:
 ## Deployment ceiling
 
 **The client is on the Workers Paid plan: 10 MiB gzipped**, and this app is at
-**3585 KiB** — about 35% of the ceiling, re-measured when the rep's student-lead
+**3608 KiB** — about 35% of the ceiling, re-measured when the rep's Visit
+Activity Report landed (it read 3585 before it; the new route, its ten-column
+table, the drill-down sheet, the filter bar and the one-sheet export are the
+23 KiB between the two). 3585 was the figure when the rep's student-lead
 import was relaxed (it read 3580 before it; the programme matcher, the two
 heading-alias tables and the compact summary are the 5 KiB between the two).
 3580 was the figure when the rep's consolidated institute-activity report
@@ -1007,6 +1010,71 @@ faster. See README for both.
   string in the middle. The epoch offset is right from 1 March 1900 onwards,
   which is where Excel's own count rejoins the real calendar; nothing this app
   can produce is earlier.
+
+- **The rep's VISIT ACTIVITY REPORT is a different report from the rep's
+  ACTIVITY REPORT, and the two sit beside each other under More.** `/report`
+  counts a rep's activity over a period against their targets; `/visit-activity`
+  (migration 0106, `public.rep_visit_activity_report()`) is their institute-wise
+  VISIT HISTORY — ten columns, one row per institute, every visit date in one
+  cell, defaulting to ALL TIME. Neither is derivable from the other, which is
+  why a seventh More row earns its place in a list that is one tap deep rather
+  than on the five-tab bar.
+
+  ⚠ **0106 IS A SECOND FUNCTION AND NOT A PARAMETER ON 0103's, WHICH IS THE
+  OPPOSITE CALL FROM 0103's OWN.** 0103 extended
+  `audit_rep_institute_activity()` because the consolidated download answered
+  the SAME question as the screen it sits on. This asks a different one with a
+  different inclusion rule: 0103 reports EVERY institute the rep holds and
+  refuses an export range over 31 days, this reports only institutes they have
+  VISITED and has no ceiling at all. One function covering both would have a
+  registry that is sometimes an inner join and sometimes a left one, and an
+  export mode that sometimes requires a range and sometimes refuses one.
+
+  ⚠ **A COMPLETED VISIT IS A `public.visits` ROW, AND THAT IS THREE RULES
+  RATHER THAN A CONVENTION.** A plan row with no visit logged against it is
+  PLANNED, has no activity and no status, and is read by nothing here —
+  `daily_plans` is reached only through `visits.daily_plan_id`. A CALL is a
+  `follow_up_tasks` row (0064) and that table is read for exactly one thing,
+  the open task behind column 10, where it touches no count and no date; 0106
+  §3f refuses to apply if the body so much as matches `kind = 'call'`. And a
+  visit row is PROOF the visit happened: FO009 refuses one with no check-in and
+  FO024 one that says nothing about where it left the institute. A visit whose
+  check-out was never stamped IS counted, with its check-out reading "—" —
+  dropping a real visit out of a history because of a button nobody pressed is
+  the one thing a history must not do.
+
+  **One row per institute means one row per VISITED institute.** `per_institute`
+  is joined INNER, so an institute held and never visited is ABSENT rather than
+  a row of dashes under a Total Visits of 0 that would open an empty
+  drill-down. That is the deliberate difference from 0103's export, whose
+  subject is the pipeline and which therefore carries every institute.
+
+  ⚠ **THE STATUS FILTER NARROWS ROWS, NEVER HISTORY.** It is applied over the
+  LAST visit's status, after the aggregation — filtering the visits themselves
+  would change what Total Visits counts and which dates column 4 lists, so
+  "institutes whose status is Session scheduled" would come back with a visit
+  count that is not the institute's, and the drill-down would disagree with the
+  figure that opened it. First Check-in and Last Check-out are aggregates over
+  the COUNTED visits for the same reason: under All Time they are literally the
+  earliest and latest ever, and under a range every column in a row answers the
+  same question. Column 10 is the one exception and says so — "next" is about
+  the future, so no window may hide it.
+
+  ⚠ **THE TWO "Date & Time" COLUMNS ARE SORTABLE TEXT IN THE .xlsx, NOT A
+  SERIAL, AND THAT IS `xlsx.ts`'s LIMIT RATHER THAN A PREFERENCE.** None of its
+  three formats renders a date AND a time in one cell — `date` hides the time,
+  `time` hides the date — and a fourth `numFmt` would change `styles.xml`,
+  which is a PACKAGE PART, so every format-using export in the app would move
+  and `xlsx-formats.test.ts`'s pinned `<numFmts count="3">` and
+  `<cellXfs count="8">` would both break. So those cells carry
+  `YYYY-MM-DD HH:MM` from `istFields()`, which is the one text spelling that
+  still sorts chronologically; Last Visit Date and Next Follow-up Date are real
+  Excel dates and Total Visits is a real number. Adding the fourth format is the
+  extension point if a client ever asks for a true date-time cell.
+
+  **0106 is deploy-coupled MIGRATION-FIRST, and applied early it is inert:** a
+  function nothing calls yet, reachable from no existing screen. Code first, and
+  every rep who taps the new More row gets PGRST202 rendered as a load failure.
 
 - **The app and its schema ship separately, and something has to watch the gap.**
   `npm run check:schema` asks a database which column-bearing migrations it

@@ -28,7 +28,7 @@ const CENTRE_HREF = "/log";
  * ⚠ FIVE ITEMS, WHERE THIS USED TO DRAW NINE. The nine were legal by the letter
  * of the 44px tap-target rule and unreadable in practice: at 390px each tab got
  * about 43px, which is a glyph and two or three characters of an ellipsised
- * word. Five give each about 78px and a whole label. The other five rep routes
+ * word. Five give each about 78px and a whole label. The other rep routes
  * did not lose their place — they moved one tap deeper, to `/more`, together
  * with `/report`, which had never been in a bar at all.
  *

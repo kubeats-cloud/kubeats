@@ -11,6 +11,7 @@ import {
   GaugeIcon,
   GraduationCapIcon,
   LayersIcon,
+  MapPinnedIcon,
   LayoutDashboardIcon,
   PlusIcon,
   SendIcon,
@@ -58,6 +59,13 @@ export const NAV_ICONS: Record<NavIconName, LucideIcon> = {
   slabs: LayersIcon,
   // The activity report: bars, because that is what it shows.
   report: ChartColumnIcon,
+  /*
+   * The VISIT history, which is the other report on a rep's More list. A pinned
+   * map, because the subject is where the rep went and when — where `report` is
+   * how much they did. Two reports in one list need two glyphs a thumb can tell
+   * apart.
+   */
+  "visit-activity": MapPinnedIcon,
   // Leads: people, because that is what a lead is — an individual enquirer,
   // not a school. `UsersIcon` is already the Team row, so the rounded variant
   // keeps the two distinguishable at the only size either is drawn at.

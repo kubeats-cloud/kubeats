@@ -36,7 +36,14 @@ export type NavIconName =
   | "leads-manage"
   | "leads-targets"
   | "student-leads-report"
-  | "more";
+  | "more"
+  /*
+   * The rep's own institute-wise VISIT HISTORY, which is a different screen from
+   * `report` (their activity totals) and from `student-leads-report` (their
+   * enquiry pipeline). All three sit in the same More list, so the glyph has to
+   * tell them apart at 20px: bars, a document with bars, and a map pin.
+   */
+  | "visit-activity";
 
 export interface NavItem {
   href: string;
@@ -272,8 +279,9 @@ const REP_FIELDWORK: NavItem[] = [
  * `REP_NAV` is nine items because nine is what a 390px bar can draw at the
  * 44px tap-target floor — and the comment on it says plainly that a tenth
  * would break the rule rather than stretch it. The bar is five now, so the
- * other five rep routes plus `/report` sit here: all six are screens a rep
- * opens a few times a week rather than a few times an hour.
+ * other five rep routes plus `/report` sit here, and the Visit Activity Report
+ * joined them: all seven are screens a rep opens a few times a week rather than
+ * a few times an hour.
  *
  * ⚠ `/report` IS THE ONE ROUTE HERE THAT WAS IN NO BAR AT ALL. It was reached
  * from Targets and from the admin Overview and nowhere else, which is exactly
@@ -285,6 +293,25 @@ export const REP_MORE_NAV: NavItem[] = [
   { href: "/pending", label: "Pending Follow-ups", icon: "pending" },
   { href: "/targets", label: "My Targets", icon: "weekly" },
   { href: "/report", label: "Activity Report", icon: "report" },
+  /*
+   * ⚠ A SEVENTH ROW, AND IT IS BESIDE `/report` DELIBERATELY. The two are both
+   * "what have I done" screens and a reader looking for one will scan for the
+   * other, so they sit together — but they answer different questions:
+   * `/report` counts a rep's activity over a period against their targets, and
+   * this is the institute-wise VISIT HISTORY, one row per institute, defaulting
+   * to all time. Neither is derivable from the other.
+   *
+   * ⚠ IT IS IN NO PATH LIST, like every other row here. The `(app)` layout's
+   * `getCurrentUser()` is the session gate and migration 0106's `is_rep()` guard
+   * is the role gate, so `nav-groups.test.ts`'s "offers nothing a rep would be
+   * redirected off" still holds — which it would not if this were added to
+   * `REP_ONLY_PATHS`, because `isRepOnlyPath` is not what that test asserts.
+   */
+  {
+    href: "/visit-activity",
+    label: "Visit Activity Report",
+    icon: "visit-activity",
+  },
   { href: "/student-leads", label: "Student Leads", icon: "student-leads" },
   { href: "/slabs", label: "Slabs", icon: "slabs" },
   { href: "/materials", label: "Materials Library", icon: "materials" },

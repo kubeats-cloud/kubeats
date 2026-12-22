@@ -266,11 +266,21 @@ describe("the rep bottom bar", () => {
 });
 
 describe("the More page", () => {
-  it("holds the six routes that left the bar, Student Leads among them", () => {
+  it("holds the routes that left the bar, Student Leads among them", () => {
+    /*
+     * ⚠ AN EXACT LIST, AND IT IS MEANT TO FAIL WHEN A ROW IS ADDED. A More row
+     * is a destination a rep is expected to find, so adding one is a decision
+     * somebody writes a sentence about rather than a diff nobody notices — the
+     * same reason `lead-parse.test.ts` pins its alias count. `/visit-activity`
+     * is the seventh: the institute-wise visit history, which sits beside
+     * `/report` because both answer "what have I done" and neither is derivable
+     * from the other.
+     */
     expect(REP_MORE_NAV.map((item) => item.href)).toEqual([
       "/pending",
       "/targets",
       "/report",
+      "/visit-activity",
       "/student-leads",
       "/slabs",
       "/materials",
