@@ -463,6 +463,17 @@ faster. See README for both.
   `->>` read in `replace_leads()` and an out-column in `my_leads()`, which is a
   migration by construction.
 
+  **DAAT and KUAT attendance (migration 0108) sit BESIDE those nineteen, not
+  among them.** They are two optional columns LeadOps writes, held in
+  `ATTENDANCE_COLUMNS` and matched with separators removed as well as case and
+  spacing — still the WHOLE heading, never a part of one, and that looser match
+  is theirs alone. `leadFieldFor()` is the one lookup over both tables. Present
+  is stored verbatim, absent is null, and neither can refuse a file. They are
+  not contact detail, so not masked. The report's drill-down is the only screen
+  that shows them, and only when set: `my_leads()` deliberately does not return
+  them, so a rep does not see them. **Migration first** — code first is not an
+  error but a silent one, an upload committing with both values dropped.
+
   ⚠ **0097 is deploy-coupled, and the reverted CODE must go live FIRST.** It
   DROPS `lead_header_overrides`, which the 0096 build reads at Manage-leads
   load. Code, wait for the build, then the migration. 0097 also pins

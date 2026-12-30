@@ -100,6 +100,9 @@ export interface LeadDrillRow {
   registration_date: string | null;
   application_id: string | null;
   admission_status: string | null;
+  /** Migration 0108. Null unless the uploaded file carried the column. */
+  daat_attendance: string | null;
+  kuat_attendance: string | null;
   masked: boolean;
   /** `bigint` over the wire — PostgREST sends it as a number or a string. */
   total_count: number | string;

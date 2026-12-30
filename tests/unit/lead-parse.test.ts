@@ -15,6 +15,7 @@ import {
   leadChunkSchema,
   leadRowSchema,
   leadUploadSchema,
+  leadFieldFor,
   normaliseHeader,
   oversizedRowIn,
   parseLeadSheet,
@@ -1094,6 +1095,8 @@ describe("parseLeadSheet", () => {
        * which would then be skipped and counted as a blank row.
        */
       ...NO_FORMAT,
+      daat_attendance: null,
+      kuat_attendance: null,
     });
     expect(result.sources).toEqual(["Google Ads"]);
   });
@@ -1273,6 +1276,8 @@ describe("parseLeadSheet", () => {
       counsellor_name: "Priya Nair",
       exam_given: "Yes",
       interview_given: "No",
+      daat_attendance: null,
+      kuat_attendance: null,
     });
   });
 
@@ -1828,7 +1833,11 @@ describe("sliceLeadRows", () => {
    * out, so a twentieth column added to the import is covered by the
    * pathological case below without anybody remembering to add it here.
    */
-  const LEAD_FIELDS = [...new Set(Object.values(LEAD_COLUMNS))] as LeadField[];
+  const LEAD_FIELDS = [
+    ...new Set(Object.values(LEAD_COLUMNS)),
+    "daat_attendance",
+    "kuat_attendance",
+  ] as LeadField[];
 
   const fill = (over: Partial<Record<LeadField, string | null>> = {}): LeadRow =>
     ({
@@ -1851,6 +1860,8 @@ describe("sliceLeadRows", () => {
     counsellor_name: "Priyanka Deshmukh",
     exam_given: "Yes",
     interview_given: "No",
+    daat_attendance: "Present",
+    kuat_attendance: "Absent",
     ...over,
   });
 
@@ -2657,5 +2668,77 @@ describe("stagedBatchIsComplete", () => {
     }
     expect(staged.size).toBe(parts - 1);
     expect(stagedBatchIsComplete(staged.size, parts)).toBe(false);
+  });
+});
+
+/**
+ * Migration 0108. Two OPTIONAL columns from LeadOps: present is carried
+ * verbatim, absent is null, and neither ever refuses or changes a file.
+ */
+describe("DAAT and KUAT attendance", () => {
+  it("matches the heading whatever its case, spacing or separators", () => {
+    for (const exam of ["DAAT", "KUAT"] as const) {
+      const field = `${exam.toLowerCase()}_attendance`;
+      for (const heading of [
+        `${exam} Attendance`,
+        `${exam.toLowerCase()} attendance`,
+        `  ${exam}   ATTENDANCE : `,
+        `${exam}_Attendance`,
+        `${exam}-attendance`,
+        `${exam} - Attendance`,
+        `${exam}Attendance`,
+        `${exam}\u00A0Attendance`,
+        exam,
+      ]) {
+        expect(leadFieldFor(heading), heading).toBe(field);
+      }
+    }
+  });
+
+  it("matches the whole heading and never a part of one", () => {
+    for (const heading of [
+      "DAAT Score",
+      "KUAT Attendance Date",
+      "Attendance",
+      "Pre DAAT",
+      "",
+    ]) {
+      expect(leadFieldFor(heading), heading).toBeUndefined();
+    }
+    // The looser match is these two columns' alone.
+    expect(leadFieldFor("Registered_Name")).toBeUndefined();
+    expect(leadFieldFor("Payment-Status")).toBeUndefined();
+  });
+
+  it("carries each value as-is, on its own row, and leaves the other null", () => {
+    const result = parseLeadSheet([
+      [...HEADER, "DAAT Attendance", "KUAT_Attendance"],
+      [...ELEVEN_ROW, "Present", ""],
+      [...ELEVEN_ROW, "", "absent (Slot 2)"],
+      [...ELEVEN_ROW, "", ""],
+    ]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(
+      result.rows.map((row) => [row.daat_attendance, row.kuat_attendance]),
+    ).toEqual([
+      ["Present", null],
+      [null, "absent (Slot 2)"],
+      [null, null],
+    ]);
+    expect(result.unrecognisedHeadings).toEqual([]);
+  });
+
+  it("changes nothing about a file that has neither column", () => {
+    const without = parseLeadSheet([HEADER, ELEVEN_ROW]);
+    const withBoth = parseLeadSheet([
+      [...HEADER, "DAAT Attendance", "KUAT Attendance"],
+      [...ELEVEN_ROW, "", ""],
+    ]);
+    expect(without.ok).toBe(true);
+    if (!without.ok) return;
+    expect(without.rows[0].daat_attendance).toBeNull();
+    expect(without.rows[0].kuat_attendance).toBeNull();
+    expect(without).toEqual(withBoth);
   });
 });

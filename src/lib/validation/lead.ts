@@ -161,7 +161,42 @@ export const LEAD_COLUMNS = {
   "application status": "payment_status",
 } as const satisfies Record<string, keyof LeadRow>;
 
-export type LeadField = (typeof LEAD_COLUMNS)[keyof typeof LEAD_COLUMNS];
+/**
+ * The two OPTIONAL attendance columns (migration 0108), written by LeadOps.
+ *
+ * ⚠ A SECOND TABLE BECAUSE IT IS MATCHED MORE LOOSELY, and only these two are.
+ * The keys are the heading with every separator removed, so "DAAT Attendance",
+ * "DAAT_Attendance", "daat-attendance" and "DAATAttendance" are one entry. It is
+ * still an exact match on the whole folded heading and never a prefix: "DAAT
+ * Score" matches nothing and is reported as unrecognised like any other column.
+ *
+ * `LEAD_COLUMNS` above keeps its exact aliases. Folding those too would change
+ * which columns every existing export maps, which is not this feature's to do.
+ *
+ * Neither is in `REQUIRED_COLUMNS`: a file without them imports as it always did.
+ */
+const ATTENDANCE_COLUMNS = new Map([
+  ["daatattendance", "daat_attendance"],
+  ["daat", "daat_attendance"],
+  ["kuatattendance", "kuat_attendance"],
+  ["kuat", "kuat_attendance"],
+] as const);
+
+export type LeadField =
+  | (typeof LEAD_COLUMNS)[keyof typeof LEAD_COLUMNS]
+  | "daat_attendance"
+  | "kuat_attendance";
+
+/** The field a heading means, or undefined. The one lookup both readers use. */
+export function leadFieldFor(heading: string): LeadField | undefined {
+  const key = normaliseHeader(heading);
+  return (
+    (LEAD_COLUMNS as Record<string, LeadField>)[key] ??
+    (ATTENDANCE_COLUMNS as ReadonlyMap<string, LeadField>).get(
+      key.replace(/[^a-z0-9]+/g, ""),
+    )
+  );
+}
 
 /**
  * The columns an upload cannot proceed without.
@@ -221,6 +256,8 @@ const CLIENT_HEADINGS: Record<LeadField, string> = {
   counsellor_name: "Counsellor Name",
   exam_given: "Exam Given",
   interview_given: "Interview Given",
+  daat_attendance: "DAAT Attendance",
+  kuat_attendance: "KUAT Attendance",
 };
 
 /**
@@ -585,6 +622,9 @@ export const leadRowSchema = z.object({
   counsellor_name: cell,
   exam_given: cell,
   interview_given: cell,
+  // Migration 0108. Optional like the eight above, and carried as-is.
+  daat_attendance: cell,
+  kuat_attendance: cell,
 });
 
 export type LeadRow = {
@@ -607,6 +647,8 @@ export type LeadRow = {
   counsellor_name: string | null;
   exam_given: string | null;
   interview_given: string | null;
+  daat_attendance: string | null;
+  kuat_attendance: string | null;
 };
 
 /**
@@ -835,7 +877,7 @@ export function sliceLeadRows(
 }
 
 /**
- * The widest `{"key":"value",...}` scaffolding the nineteen fields can produce,
+ * The widest `{"key":"value",...}` scaffolding the twenty-one fields can produce,
  * rounded up generously. Only ever ADDED to a bound that is already loose, so
  * being approximate costs nothing and being wrong in the safe direction is
  * free.
@@ -1100,9 +1142,7 @@ const HEADER_SCAN_ROWS = 20;
 function headerColumnsIn(row: readonly string[]): Map<number, LeadField> {
   const found = new Map<number, LeadField>();
   row.forEach((raw, column) => {
-    const field = (LEAD_COLUMNS as Record<string, LeadField>)[
-      normaliseHeader(raw)
-    ];
+    const field = leadFieldFor(raw);
     // First wins: a file with the same heading twice (a merged cell leaves a
     // copy behind) must not have the second, usually empty, column override
     // the first.
@@ -1230,7 +1270,7 @@ export function parseLeadSheet(grid: readonly (readonly string[])[]): SheetParse
     if (text === "") return;
     const key = normaliseHeader(raw);
     if (key === "") return;
-    if ((LEAD_COLUMNS as Record<string, LeadField>)[key]) return;
+    if (leadFieldFor(raw)) return;
     // One mention per distinct heading, so a sheet with six blank-but-styled
     // "Unnamed: 7"-style columns does not print six lines of the same thing.
     if (seenHeading.has(key)) return;

@@ -330,6 +330,23 @@ export function LeadsDrilldownPanel({
                       label="Application ID"
                       value={text(row.application_id)}
                     />
+                    {/*
+                      Only when set, unlike the facts above. A lead has one of
+                      the two at most, and an upload without the columns has
+                      neither, so a dash would sit on every row saying nothing.
+                    */}
+                    {row.daat_attendance?.trim() && (
+                      <Fact
+                        label="DAAT Attendance"
+                        value={row.daat_attendance.trim()}
+                      />
+                    )}
+                    {row.kuat_attendance?.trim() && (
+                      <Fact
+                        label="KUAT Attendance"
+                        value={row.kuat_attendance.trim()}
+                      />
+                    )}
                     <Contact label="Mobile" value={row.mobile} />
                     <Contact label="Email" value={row.email} />
                   </dl>

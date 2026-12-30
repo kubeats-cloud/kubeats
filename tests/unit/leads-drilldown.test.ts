@@ -58,6 +58,8 @@ const drillRow = (over: Partial<LeadDrillRow> = {}): LeadDrillRow => ({
   registration_date: "05/09/2026",
   application_id: "APP1",
   admission_status: null,
+  daat_attendance: null,
+  kuat_attendance: null,
   masked: false,
   total_count: 80,
   ...over,

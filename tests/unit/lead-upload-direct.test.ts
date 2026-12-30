@@ -33,13 +33,16 @@ import {
  */
 
 /*
- * The nineteen field names, taken from `LEAD_COLUMNS` rather than written out,
- * so a twentieth column added to the import is covered here without anybody
- * remembering to add it — the same bargain `lead-parse.test.ts` strikes.
+ * The nineteen `LEAD_COLUMNS` fields, plus migration 0108's two attendance
+ * columns, which are matched by a table of their own.
  */
-const LEAD_FIELDS = [...new Set(Object.values(LEAD_COLUMNS))] as LeadField[];
+const LEAD_FIELDS = [
+  ...new Set(Object.values(LEAD_COLUMNS)),
+  "daat_attendance",
+  "kuat_attendance",
+] as LeadField[];
 
-/** A row with every one of the nineteen fields set, so nothing is incidental. */
+/** A row with every field set, so nothing is incidental. */
 const row = (overrides: Partial<LeadRow> = {}): LeadRow =>
   ({
     ...Object.fromEntries(LEAD_FIELDS.map((field) => [field, "x"])),

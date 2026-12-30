@@ -69,6 +69,7 @@ import {
   getLeadRows,
   type LeadDrillScope,
 } from "@/lib/leads-drilldown";
+import { stageSliceDirect } from "@/lib/lead-upload-direct";
 import { buildLeadsDetailExport } from "@/lib/exports/leads-detail-export";
 import { buildLeadsReportExport } from "@/lib/exports/leads-report-export";
 import {
@@ -7397,5 +7398,175 @@ suite("0099 the rep-wise x source-wise leads report", () => {
       "total",
       "verified",
     ]);
+  });
+});
+
+/**
+ * Migration 0108's behavioural half: DAAT and KUAT attendance, from a sheet to
+ * the drill-down panel, through the path the form really uses - parse, begin,
+ * the browser's direct slice insert, commit, `lead_rows()`.
+ *
+ * In this file because it replaces the snapshot; see the block above.
+ */
+suite("0108 DAAT and KUAT attendance", () => {
+  const UID = `${tag} att UID`;
+  const KU = `${tag} att KU`;
+  const HEAD = ["Registered Name", "Registered Email", "Registered Mobile", "SOU"];
+
+  const users: string[] = [];
+  const clients = {} as Record<"admin" | "team_lead" | "rep", SupabaseClient>;
+
+  const upload = async (grid: string[][], masked: string[] = []) => {
+    const parsed = parseLeadSheet(grid);
+    if (!parsed.ok) throw new Error(parsed.error);
+    const begun = await clients.admin.rpc("lead_upload_begin");
+    if (begun.error) throw begun.error;
+    const batch = begun.data as string;
+    const slices = sliceLeadRows(parsed.rows);
+    for (const [index, slice] of slices.entries()) {
+      const staged = await stageSliceDirect(clients.admin, batch, slice, index);
+      expect(staged.ok).toBe(true);
+    }
+    const committed = await clients.admin.rpc("lead_upload_commit", {
+      p_batch: batch,
+      p_masked_sources: masked,
+    });
+    if (committed.error) throw committed.error;
+    return committed.data as LeadReceipt;
+  };
+
+  const panel = async (client: SupabaseClient, source: string) => {
+    const result = await getLeadRows(
+      client,
+      {
+        title: "",
+        rep: null,
+        source,
+        field: null,
+        value: null,
+        valueNull: false,
+        expected: 0,
+      },
+      leadsReportRpcArgs(emptyLeadsReportFilters(), null),
+      { limit: 25, offset: 0 },
+    );
+    if (!result.ok) throw new Error(result.error);
+    return result.page.rows;
+  };
+
+  beforeAll(async () => {
+    const campuses = await service.from("campuses").select("id").limit(1);
+    if (campuses.error) throw campuses.error;
+    const campus = campuses.data[0].id as string;
+    const ids = {} as Record<keyof typeof clients, string>;
+
+    for (const role of ["admin", "team_lead", "rep"] as const) {
+      const email = `${crypto.randomUUID()}@example.test`;
+      const password = `Test-${crypto.randomUUID()}-aA1!`;
+      const created = await service.auth.admin.createUser({
+        email,
+        password,
+        email_confirm: true,
+      });
+      if (created.error || !created.data.user) throw created.error;
+      ids[role] = created.data.user.id;
+      users.push(ids[role]);
+      const profile = await service.from("profiles").upsert({
+        id: ids[role],
+        name: `${tag} att ${role}`,
+        role,
+        campus_id: role === "admin" ? null : campus,
+      });
+      if (profile.error) throw profile.error;
+      clients[role] = createClient(url!, anon!, {
+        auth: { persistSession: false },
+      });
+      const signedIn = await clients[role].auth.signInWithPassword({
+        email,
+        password,
+      });
+      if (signedIn.error) throw signedIn.error;
+    }
+
+    const led = await service
+      .from("profiles")
+      .update({ team_lead_id: ids.team_lead })
+      .eq("id", ids.rep);
+    if (led.error) throw led.error;
+
+    // First upload creates the two sources, so they can be mapped to the rep.
+    await upload([HEAD, ["Seed UID", "", "", UID], ["Seed KU", "", "", KU]]);
+    const mapped = await clients.admin.from("lead_source_reps").insert(
+      [UID, KU].map((source_name) => ({ source_name, rep_id: ids.rep })),
+    );
+    if (mapped.error) throw mapped.error;
+  });
+
+  afterAll(async () => {
+    if (!configured) return;
+    await service.from("leads").delete().in("source_name", [UID, KU]);
+    await service.from("lead_sources").delete().in("name", [UID, KU]);
+    for (const id of users) await service.auth.admin.deleteUser(id);
+  });
+
+  it("lands each value on its own lead and shows it in the panel", async () => {
+    const receipt = await upload(
+      [
+        [...HEAD, "DAAT Attendance", "kuat_attendance"],
+        ["Asha", "asha@example.test", "9111100001", UID, "Present", ""],
+        ["Binod", "binod@example.test", "9111100002", UID, "ABSENT - slot 2", ""],
+        ["Chandni", "chandni@example.test", "9111100003", KU, "", "Present"],
+      ],
+      [UID],
+    );
+    expect(receipt).toEqual({ total: 3, unassigned: 0, new_sources: 0 });
+
+    const seen = (rows: Awaited<ReturnType<typeof panel>>) =>
+      rows.map((r) => [r.name, r.daat_attendance, r.kuat_attendance]);
+    const uid = await panel(clients.admin, UID);
+    expect(seen(uid)).toEqual([
+      ["Asha", "Present", null],
+      ["Binod", "ABSENT - slot 2", null],
+    ]);
+    const ku = await panel(clients.admin, KU);
+    expect(seen(ku)).toEqual([["Chandni", null, "Present"]]);
+
+    // The mask is where it was: over contact detail, and not over attendance.
+    expect(uid.every((r) => r.masked && !r.email && !r.mobile)).toBe(true);
+    expect(ku[0]).toMatchObject({
+      email: "chandni@example.test",
+      mobile: "9111100003",
+    });
+  });
+
+  it("keeps the roles it had", async () => {
+    // A supervisor sees attendance and still never a phone number.
+    const [led] = await panel(clients.team_lead, KU);
+    expect(led).toMatchObject({
+      name: "Chandni",
+      kuat_attendance: "Present",
+      email: null,
+      mobile: null,
+    });
+    // A rep still may not open the panel, and their own list has not moved.
+    expect((await clients.rep.rpc("lead_rows")).error?.code).toBe("42501");
+    const mine = await clients.rep.rpc("my_leads");
+    expect(mine.error).toBeNull();
+    expect(mine.data).toHaveLength(3);
+    expect(Object.keys(mine.data[0]).join()).not.toContain("attendance");
+  });
+
+  it("stores nothing, and still imports, when the file has neither column", async () => {
+    const receipt = await upload([
+      HEAD,
+      ["Asha", "asha@example.test", "9111100001", UID],
+      ["Chandni", "chandni@example.test", "9111100003", KU],
+    ]);
+    expect(receipt).toEqual({ total: 2, unassigned: 0, new_sources: 0 });
+    for (const source of [UID, KU]) {
+      const [row] = await panel(clients.admin, source);
+      expect(row.daat_attendance).toBeNull();
+      expect(row.kuat_attendance).toBeNull();
+    }
   });
 });

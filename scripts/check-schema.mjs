@@ -154,6 +154,9 @@ const PROBES = [
    * institute_statuses_select and status_fields_select were rewritten.
    */
   { id: "0086", table: "institute_statuses", column: "is_global", needs: true },
+  // Nothing errors without 0108, which is why it is `needs`: an upload carrying
+  // the attendance columns would commit with both values silently dropped.
+  { id: "0108", table: "leads", column: "daat_attendance", needs: true },
 ];
 
 /*
